@@ -381,7 +381,7 @@ export const useLiveSession = () => {
         chunkIdx,
         customPromptRef.current,
         (failedModel, nextModel, reason) => {
-          setStatus(`⚡ Auto-failover: ${getModelDisplayLabel(failedModel)} (${reason}) — switching to ${getModelDisplayLabel(nextModel)}...`);
+          setStatus(`⚡ Switching backup model: ${getModelDisplayLabel(failedModel)} (${reason}) — using ${getModelDisplayLabel(nextModel)}...`);
           onActiveModelChangeRef.current?.(nextModel, requestedModelRef.current, {
             isFailover: true,
             reason,
@@ -524,7 +524,7 @@ export const useLiveSession = () => {
     const initialModel = resolveApiTargetModel(model || DEFAULT_LIVE_MODEL || DEFAULT_SELECTED_MODEL);
     if (isPaidDirectActive() && !hasUserApiKeys()) {
       const msg =
-        "Paid Mode is active, but no Paid Gemini API key is saved yet. Click 'API Keys' to add your Google AI Studio Paid key, or switch back to Free Mode.";
+        "Paid Google Key is active, but no paid key is saved yet. Click the Key icon (Billing & API Keys) at the top to add your key, or switch to Free Mode (₹0).";
       setError(msg);
       setStatus(msg);
       return;

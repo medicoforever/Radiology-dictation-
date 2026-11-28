@@ -231,6 +231,7 @@ export const safeLocalStorage = {
         'user_api_keys',
         'raddoc_user_gemini_api_keys',
         'raddoc_builtin_keys_unlocked',
+        'raddoc_builtin_keys_vault',
         'raddoc_strict_selected_model_only',
         'raddoc_medium_prose_polish',
         'raddoc_retry_top_tier_all_keys_on_503',
@@ -314,7 +315,7 @@ export const safeLocalStorage = {
         const upiRaw = window.localStorage.getItem('raddoc_upi_gateway_config_v1');
         if (upiRaw !== null) {
           const parsed = JSON.parse(upiRaw);
-          const validProviders = new Set(['openrouter', 'aicredits', 'airouter', 'custom_openai']);
+          const validProviders = new Set(['openrouter']);
           if (
             !parsed ||
             typeof parsed !== 'object' ||
@@ -324,13 +325,34 @@ export const safeLocalStorage = {
             typeof parsed.baseUrl !== 'string' ||
             typeof parsed.apiKey !== 'string'
           ) {
-            console.warn('safeLocalStorage: Removing invalid UPI gateway config');
+            console.warn('safeLocalStorage: Removing invalid or legacy UPI gateway config');
             window.localStorage.removeItem('raddoc_upi_gateway_config_v1');
           }
         }
       } catch (e) {
         console.warn('safeLocalStorage: Removing corrupted UPI gateway config:', e);
         window.localStorage.removeItem('raddoc_upi_gateway_config_v1');
+      }
+
+      try {
+        const vaultRaw = window.localStorage.getItem('raddoc_builtin_keys_vault');
+        if (vaultRaw !== null) {
+          const parsed = JSON.parse(vaultRaw);
+          if (
+            !parsed ||
+            typeof parsed !== 'object' ||
+            Array.isArray(parsed) ||
+            parsed.v !== 2 ||
+            typeof parsed.token !== 'string' ||
+            parsed.token.length < 16
+          ) {
+            console.warn('safeLocalStorage: Removing invalid vault token');
+            window.localStorage.removeItem('raddoc_builtin_keys_vault');
+          }
+        }
+      } catch (e) {
+        console.warn('safeLocalStorage: Removing corrupted vault token:', e);
+        window.localStorage.removeItem('raddoc_builtin_keys_vault');
       }
 
       try {

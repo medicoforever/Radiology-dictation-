@@ -709,7 +709,7 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
       const modelDisplayName = getModelDisplayLabel(selectedModel);
       setExecutionStep(
         isExperimentalAudioFilterEnabled
-          ? `Pre-trimming audio (VAD Ogg/Opus 32 kbps) & analyzing with ${modelDisplayName}...`
+          ? `Trimming silent pauses & analyzing with ${modelDisplayName}...`
           : `Analyzing spoken audio with ${modelDisplayName}...`
       );
       const handleSessionRoutingUpdate = (u: RoutingProgressUpdate) => {
@@ -1046,15 +1046,15 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
     };
   };
 
-  // Riley Brown Agent-Readable State generators (Plain JSON & Markdown)
+  // Session summary generators (Structured JSON & Markdown)
   const generateStateJson = (): string => {
     if (lastPlan) {
       return JSON.stringify(lastPlan, null, 2);
     }
 
     return JSON.stringify({
-      superapp: "Radiology Autonomous Superapp",
-      architecture: "Riley Brown Superapp Blueprint (Shell + Slices, Agent-Readable State)",
+      workspaceType: "Radiology Autonomous Workspace",
+      summaryFormat: "Structured Clinical & Workspace Summary (.json / .md)",
       activeModel: selectedModel,
       workspace: {
         singleMode: {
@@ -1134,8 +1134,8 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
       return md;
     }
 
-    let md = `# Radiology Superapp Workspace State\n\n`;
-    md += `*Riley Brown Architecture: Rule 1 — Agent-Readable State (Everything is JSON or Markdown)*\n\n`;
+    let md = `# Radiology Autonomous Session Summary\n\n`;
+    md += `*Structured summary of your workspace, cases, templates, and attached files (.json / .md)*\n\n`;
     md += `- **Active AI Model:** \`${selectedModel}\`\n`;
     md += `- **Single Mode Status:** ${singleModeStatus}\n`;
     md += `- **Batch Queue:** ${batchCount} cases queued\n`;
@@ -1153,11 +1153,11 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
       md += `\n`;
     }
     
-    md += `## Slices Overview\n`;
-    md += `- **Slice 1 (Single Mode):** Active instant dictation with RTF format support\n`;
-    md += `- **Slice 2 (Batch Queue):** Multi-patient queuing and parallel dispatch\n`;
-    md += `- **Slice 3 (Template System):** ${templateStats.totalCount} authoritative templates (${templateStats.builtInCount} built-in docx templates${templateStats.customCount > 0 ? ` + ${templateStats.customCount} custom user templates` : ''}) and variable injection\n`;
-    md += `- **Slice 4 (Agent Bridge):** Zero-Read file & text note router, spoken macro creator, and auto-export\n`;
+    md += `## Active Capabilities Overview\n`;
+    md += `- **Single Dictation:** Individual case reporting with Word / RTF formatting\n`;
+    md += `- **Batch Mode:** Multi-patient queuing and parallel processing\n`;
+    md += `- **Template System:** ${templateStats.totalCount} authoritative templates (${templateStats.builtInCount} built-in docx templates${templateStats.customCount > 0 ? ` + ${templateStats.customCount} custom user templates` : ''}) and variable auto-fill\n`;
+    md += `- **Voice & File Assistant:** Attached file & clinical note router, spoken macro creator, and auto-export\n`;
 
     return md;
   };
@@ -1205,7 +1205,7 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
                 type="button"
                 onClick={handleDownloadCompactedAudio}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 border border-amber-500 text-xs font-semibold text-white transition-colors cursor-pointer shadow-sm"
-                title="Download VAD-trimmed Ogg/Opus (32 kbps) compacted audio"
+                title="Download compacted audio (silent pauses removed)"
               >
                 <DownloadIcon className="w-4 h-4 text-white" />
                 <span>Compacted Audio</span>
@@ -1215,10 +1215,10 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
               type="button"
               onClick={() => setShowAgentStateModal(true)}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-200 transition-colors cursor-pointer shadow-sm"
-              title="Inspect Riley Brown's Agent-Readable State (Manifest & Markdown)"
+              title="View structured session summary (.md / .json)"
             >
               <span className="font-mono text-indigo-400 font-bold">&lt;/&gt;</span>
-              <span>Agent State (.md / .json)</span>
+              <span>Session Summary (.md / .json)</span>
             </button>
           </div>
         </div>
@@ -1260,7 +1260,7 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
           <button
             type="button"
             onClick={isRecording ? handleStopRecording : handleStartRecording}
-            disabled={isProcessing || (!isRecording && billingStatus.isUpiMicBlocked)}
+            disabled={isProcessing}
             className={`w-full sm:w-auto px-7 py-3.5 rounded-xl font-bold text-sm sm:text-base flex items-center justify-center gap-2.5 transition-all shadow-lg cursor-pointer ${
               isRecording
                 ? 'bg-red-600 hover:bg-red-700 text-white ring-4 ring-red-500/30 animate-pulse'
@@ -1275,7 +1275,7 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
             ) : (
               <>
                 <MicIcon className="w-5 h-5 text-indigo-200" />
-                <span>{billingStatus.isUpiMicBlocked ? 'Mic Blocked (Text / Files Only)' : 'Start Autonomous Dictation'}</span>
+                <span>Start Autonomous Dictation</span>
               </>
             )}
           </button>
@@ -1317,7 +1317,7 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
             {prefilterStats?.applied && compactedAudioBlob && (
               <div className="w-full flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-amber-950/50 border border-amber-700/60 text-[11px] text-amber-200">
                 <span className="font-semibold">
-                  VAD Compacted (32 kbps): {formatPrefilterDuration(prefilterStats.originalDurationSec)} → {formatPrefilterDuration(prefilterStats.keptDurationSec)}
+                  Silence Trimmed: {formatPrefilterDuration(prefilterStats.originalDurationSec)} → {formatPrefilterDuration(prefilterStats.keptDurationSec)}
                 </span>
                 <span className="font-mono text-amber-300">
                   {compactedAudioBlob.type || prefilterStats.outputMimeType} • {(compactedAudioBlob.size / (1024 * 1024) >= 1 ? `${(compactedAudioBlob.size / (1024 * 1024)).toFixed(2)} MB` : `${Math.max(1, Math.round(compactedAudioBlob.size / 1024))} KB`)}
@@ -1349,7 +1349,7 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
                   type="button"
                   onClick={handleDownloadCompactedAudio}
                   className="py-3 px-3.5 rounded-xl bg-amber-600 hover:bg-amber-500 border border-amber-500 text-white font-semibold text-xs transition-colors cursor-pointer flex items-center justify-center gap-1.5"
-                  title="Download VAD-trimmed Ogg/Opus (32 kbps) compacted audio"
+                  title="Download compacted audio (silent pauses removed)"
                 >
                   <DownloadIcon className="w-4 h-4 text-white" />
                   <span>Compacted Audio</span>
@@ -1677,7 +1677,7 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
             {executionResult.handedOverFilesSummary && executionResult.handedOverFilesSummary.length > 0 && (
               <div className="p-3.5 rounded-lg bg-indigo-950/40 border border-indigo-800/60 text-xs space-y-1">
                 <p className="font-bold text-indigo-300 flex items-center gap-1.5">
-                  <span>📎 Handed Over Files &amp; Notes (Zero-Read Principle):</span>
+                  <span>📎 Attached Reference Files &amp; Notes (Say file name to attach):</span>
                 </p>
                 {executionResult.handedOverFilesSummary.map((item, idx) => (
                   <p key={idx} className="text-slate-300 pl-2">
@@ -1972,12 +1972,12 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
                   <div className="flex flex-col sm:flex-row items-center gap-3">
                     <button
                       type="button"
-                      disabled={isProcessingFeedback || billingStatus.isUpiMicBlocked}
+                      disabled={isProcessingFeedback}
                       onClick={handleStartFeedbackRecording}
                       className="w-full sm:w-auto flex-1 py-3 px-4 rounded-xl bg-gradient-to-r from-indigo-600 to-indigo-700 hover:from-indigo-500 hover:to-indigo-600 text-white font-bold text-xs sm:text-sm shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       <MicPencilIcon className="w-4 h-4" />
-                      <span>{billingStatus.isUpiMicBlocked ? 'Mic Blocked — Type Written Feedback Below' : 'Start Dictating Changes'}</span>
+                      <span>Start Dictating Changes</span>
                     </button>
 
                     {(feedbackRecordedBlob || feedbackAudioUrl) && (
@@ -2313,7 +2313,7 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
         </div>
       )}
 
-      {/* Riley Brown Agent State Modal (JSON Manifest / Markdown) */}
+      {/* Session Summary Modal (Structured JSON / Markdown) */}
       {showAgentStateModal && (
         <div className="fixed inset-0 bg-black/80 backdrop-blur-xs z-50 flex items-center justify-center p-3 sm:p-5 animate-fadeIn">
           <div className="bg-slate-900 border border-slate-700/80 rounded-2xl max-w-3xl w-full max-h-[85vh] flex flex-col shadow-2xl text-slate-100 overflow-hidden">
@@ -2323,10 +2323,10 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
                 <span className="font-mono text-indigo-400 font-bold text-lg">&lt;/&gt;</span>
                 <div>
                   <h3 className="text-base font-bold text-white">
-                    Agent-Readable State (.json / .md)
+                    Session Summary &amp; Export Data (.json / .md)
                   </h3>
                   <p className="text-xs text-slate-400">
-                    Riley Brown Architecture: Plain-text state allowing autonomous agents to inspect and manipulate slices.
+                    View your structured patient &amp; file summary as formatted Markdown or technical data (.json).
                   </p>
                 </div>
               </div>
@@ -2351,7 +2351,7 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
                       : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  JSON Manifest
+                  Structured Data (.json)
                 </button>
                 <button
                   type="button"
@@ -2362,7 +2362,7 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
                       : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  Markdown Summary
+                  Summary (.md)
                 </button>
               </div>
 

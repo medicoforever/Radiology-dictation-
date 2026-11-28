@@ -7,7 +7,7 @@ import DownloadIcon from './icons/DownloadIcon';
 import ResultsDisplay, { TieredModelOptgroups, BillingMicGuardBanner, useBillingAndGatewayStatus } from './ResultsDisplay';
 import CustomPromptInput, { DocxTemplateData } from './ui/CustomPromptInput';
 import type { HelpGuideTab } from './HelpGuideModal';
-import { DEFAULT_LIVE_MODEL, LIVE_DICTATION_MODELS, ModelFallbackPolicy, getLiveModelFallbackChain, getModelDisplayLabel } from '../constants';
+import { DEFAULT_LIVE_MODEL, LIVE_DICTATION_MODELS, ModelFallbackPolicy, ROUTING_POLICY_LABELS, getLiveModelFallbackChain, getModelDisplayLabel } from '../constants';
 import {
     API_KEYS_UPDATED_EVENT,
     API_KEY_SETTINGS_UPDATED_EVENT,
@@ -17,7 +17,6 @@ import {
 import {
     isUpiGatewayModelSupported,
     getUpiGatewayUnsupportedModelReason,
-    getUpiGatewayAudioLimitationReason,
 } from '../services/upiGatewayService';
 import { safeLocalStorage } from '../services/storageService';
 import { getIncompleteLiveAudioSessions, recoverLiveSessionAudioAsBlob, clearSessionAudioCache } from '../services/audioCacheService';
@@ -157,23 +156,19 @@ const LiveDictation: React.FC<LiveDictationProps> = ({
         const chosen = selectedModelRef.current;
 
         if (billingStatus.isPaidMissingKeys) {
-            setLiveGuardError('Paid Google Mode is active with 0 Paid keys saved. Add your Paid Google API key or switch to Free Mode before starting Live Dictation.');
+            setLiveGuardError('Paid Google Key is active with 0 Paid keys saved. Open Billing & API Keys at the top to add your key or switch to Free Mode (₹0) before starting Live Dictation.');
             return;
         }
         if (billingStatus.tierMode === 'upi_gateway') {
-            if (!billingStatus.upiPreset.supportsBrowserAudio) {
-                setLiveGuardError(getUpiGatewayAudioLimitationReason(billingStatus.upiConfig));
-                return;
-            }
             if (!isUpiGatewayModelSupported(chosen, billingStatus.upiConfig)) {
                 setLiveGuardError(
                     getUpiGatewayUnsupportedModelReason(chosen, billingStatus.upiConfig) ||
-                        `${getModelDisplayLabel(chosen)} is unsupported on ${billingStatus.upiPreset.displayName}.`
+                        `${getModelDisplayLabel(chosen)} is unsupported on OpenRouter (UPI).`
                 );
                 return;
             }
             setLiveGuardError(
-                `Live Stream requires Google AI Studio (Free Mode or Paid Google Key). ${billingStatus.upiPreset.displayName} does not support Gemini Live WebSocket streaming.`
+                'Live Dictation requires Free Mode (₹0) or Paid Google Key. OpenRouter (UPI) works in Single, Batch, and Autonomous modes.'
             );
             return;
         }
@@ -285,9 +280,6 @@ const LiveDictation: React.FC<LiveDictationProps> = ({
     const isLiveBlockedByBilling =
         billingStatus.isPaidMissingKeys ||
         billingStatus.tierMode === 'upi_gateway';
-    const isUpiModelUnsupported =
-        billingStatus.tierMode === 'upi_gateway' &&
-        !isUpiGatewayModelSupported(selectedModel, billingStatus.upiConfig);
 
     if (!isSessionActive) {
         return (
@@ -301,7 +293,7 @@ const LiveDictation: React.FC<LiveDictationProps> = ({
                                     Interrupted Live Dictation Detected
                                 </p>
                                 <p className="text-xs sm:text-sm text-amber-700 dark:text-amber-300">
-                                    Found unfinalized live session from {new Date(interruptedSession.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })} ({interruptedSession.totalChunks} audio chunks preserved in browser cache).
+                                    Found unfinalized live session from {new Date(interruptedSession.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })} ({interruptedSession.totalChunks} saved audio segments recovered from this browser).
                                 </p>
                             </div>
                         </div>
@@ -343,20 +335,23 @@ const LiveDictation: React.FC<LiveDictationProps> = ({
                         aria-label="Start Live Dictation"
                         title={
                             isLiveBlockedByBilling
-                                ? 'Live Dictation unavailable under current billing/gateway selection'
-                                : 'Click logo to start live dictation'
+                                ? 'Live Dictation requires Free Mode (₹0) or Paid Google Key'
+                                : 'Tap to start live dictation'
                         }
                     >
                         <div className="w-full h-full rounded-full overflow-hidden flex items-center justify-center bg-[#0A0B0E] p-1 border-2 border-slate-700/50 dark:border-slate-600 shadow-inner">
                             <YinYangMicIcon className="w-full h-full transform transition-transform duration-300 group-hover:rotate-6" />
                         </div>
                     </button>
+                    <span className="mt-2 text-[11px] font-medium text-slate-400 dark:text-slate-500">
+                        {isLiveBlockedByBilling ? 'Switch billing mode below to start' : 'Tap icon above or Start Live Dictation below'}
+                    </span>
                 </div>
                 <h2 className="text-2xl font-semibold text-slate-700 dark:text-slate-200 mb-2 text-center">
-                    Live Dictation Mode
+                    Live Dictation
                 </h2>
                 <p className="text-slate-500 dark:text-slate-400 mb-4 text-center max-w-lg text-sm sm:text-base">
-                    Real-time speech recognition and continuous medical transcription powered by <strong className="text-emerald-700 dark:text-emerald-400">{getModelDisplayLabel(selectedModel)}</strong>. Features smart acoustic voice detection, custom instruction &amp; template enforcement, and {liveFallbackChain.length > 1 ? `automatic ${liveFallbackChain.length}-model backup protection when a model is busy` : 'strict selected-model-only routing'}.
+                    Real-time speech recognition and continuous medical transcription powered by <strong className="text-emerald-700 dark:text-emerald-400">{getModelDisplayLabel(selectedModel)}</strong>. Features smart voice activity detection, custom instruction &amp; template enforcement, and {liveFallbackChain.length > 1 ? `automatic ${liveFallbackChain.length}-model backup switching when a model is busy` : ROUTING_POLICY_LABELS.selected_only.plainDescription.replace(/\.$/, '').toLowerCase()}.
                 </p>
 
                 <div className="w-full max-w-md mb-4 space-y-2">
@@ -367,11 +362,6 @@ const LiveDictation: React.FC<LiveDictationProps> = ({
                         onOpenHelpGuide={onOpenHelpGuide}
                         isLiveMode={true}
                     />
-                    {isUpiModelUnsupported && (
-                        <div className="p-2.5 rounded-xl border border-rose-300 dark:border-rose-700/80 bg-rose-50 dark:bg-rose-950/35 text-xs text-rose-800 dark:text-rose-200 font-semibold">
-                            {getUpiGatewayUnsupportedModelReason(selectedModel, billingStatus.upiConfig)}
-                        </div>
-                    )}
                 </div>
 
                 {/* Model Selector Card */}
@@ -391,7 +381,7 @@ const LiveDictation: React.FC<LiveDictationProps> = ({
                         </div>
                         <p className="text-[11px] text-emerald-700/80 dark:text-emerald-400/80 mt-1.5 leading-snug">
                             {fallbackPolicy === 'selected_only' || liveFallbackChain.length <= 1 ? (
-                                <>Routing: <span className="font-semibold">{getModelDisplayLabel(selectedModel)}</span> (selected model only)</>
+                                <>Backup switching disabled: <span className="font-semibold">{getModelDisplayLabel(selectedModel)}</span> ({ROUTING_POLICY_LABELS.selected_only.shortBadge.toLowerCase()})</>
                             ) : (
                                 <>Automatic backup order: <span className="font-semibold">{liveFallbackChain.map(getModelDisplayLabel).join(' → ')}</span></>
                             )}
@@ -399,8 +389,8 @@ const LiveDictation: React.FC<LiveDictationProps> = ({
                     </div>
                     <span className="inline-flex items-center self-start sm:self-center px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-100 text-emerald-800 dark:bg-emerald-800/50 dark:text-emerald-200 whitespace-nowrap">
                         {fallbackPolicy === 'selected_only' || liveFallbackChain.length <= 1
-                            ? '🎯 Selected Model Only'
-                            : `🛡️ ${liveFallbackChain.length}-Model Backup Safe`}
+                            ? `🎯 ${ROUTING_POLICY_LABELS.selected_only.shortBadge}`
+                            : `🛡️ ${ROUTING_POLICY_LABELS[fallbackPolicy]?.shortBadge || 'Auto Backup Safe'} (${liveFallbackChain.length})`}
                     </span>
                 </div>
 

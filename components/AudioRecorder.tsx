@@ -385,7 +385,7 @@ const AudioRecorder: React.FC<AudioRecorderProps> = ({ status, setStatus, onReco
   };
 
   const recordingText = isPaused ? 'Recording Paused' : 'Recording in Progress...';
-  const recordingSubtext = isPaused ? 'Click the resume button to continue.' : 'Click the stop button when you are finished.';
+  const recordingSubtext = isPaused ? 'Click the resume button to continue.' : 'Click Stop Recording when you are finished.';
 
   const formattedTime = unsavedSession
     ? new Date(unsavedSession.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
@@ -450,7 +450,7 @@ const AudioRecorder: React.FC<AudioRecorderProps> = ({ status, setStatus, onReco
                 Interrupted Audio Recording Detected
               </p>
               <p className="text-xs sm:text-sm text-amber-700 dark:text-amber-300">
-                Found audio chunks auto-saved at {formattedTime} ({formattedSize}). Restore, Save, or Discard it before recording the next dictation.
+                Found an unsaved dictation recording from {formattedTime} ({formattedSize}). Restore, Save, or Discard it before starting the next case.
               </p>
             </div>
           </div>
@@ -552,7 +552,7 @@ const AudioRecorder: React.FC<AudioRecorderProps> = ({ status, setStatus, onReco
         {isRecording && !isStagedMode ? recordingText : isStagedMode ? 'Review & Finish Dictation' : 'Ready to Dictate or Upload'}
       </h2>
       <p className="text-slate-500 dark:text-slate-400 mb-6 text-center">
-        {isRecording && !isStagedMode ? recordingSubtext : isStagedMode ? 'Review staged items, add optional audio or more files/text, then click Finish.' : 'Click below to start recording, or upload any number of files (Audio, PDF, Images, DOCX, Video, etc.) as context or dictation.'}
+        {isRecording && !isStagedMode ? recordingSubtext : isStagedMode ? 'Review staged items, add optional audio or more files/text, then click Create Report.' : 'Click below to start recording, or upload any number of files (Audio, PDF, Images, DOCX, Video, etc.) as context or dictation.'}
       </p>
       
       {error && <p className="text-red-500 mb-4">{error}</p>}
@@ -569,7 +569,7 @@ const AudioRecorder: React.FC<AudioRecorderProps> = ({ status, setStatus, onReco
                 </span>
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Record accompanying audio (or skip), add more files or text, then click Finish when ready.
+                Record accompanying audio (or skip), add more files or text, then click Create Report when ready.
               </p>
             </div>
           </div>
@@ -671,10 +671,10 @@ const AudioRecorder: React.FC<AudioRecorderProps> = ({ status, setStatus, onReco
                       type="button"
                       onClick={handleDownloadAndStopStaged}
                       className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-700 hover:bg-slate-800 text-white transition-colors flex items-center gap-1.5 cursor-pointer shadow-xs"
-                      title="Download full dictated audio and process immediately"
+                      title="Stop recording, download audio, and process immediately"
                     >
                       <DownloadIcon className="w-3.5 h-3.5 text-emerald-400" />
-                      Download Audio
+                      Save &amp; Process Audio
                     </button>
                     <button
                       type="button"
@@ -748,7 +748,7 @@ const AudioRecorder: React.FC<AudioRecorderProps> = ({ status, setStatus, onReco
               className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-green-600 hover:bg-green-700 text-white font-bold text-sm shadow-md transition-all hover:scale-[1.02] disabled:opacity-50 disabled:hover:scale-100"
             >
               <CheckCircle2 className="w-4 h-4" />
-              <span>Finish</span>
+              <span>Create Report</span>
             </button>
           </div>
         </div>
@@ -820,11 +820,11 @@ const AudioRecorder: React.FC<AudioRecorderProps> = ({ status, setStatus, onReco
             onClick={handleDownloadAndStop}
             disabled={!isRecording}
             className="w-full sm:w-auto flex items-center justify-center gap-2 bg-slate-700 hover:bg-slate-800 text-white font-bold py-3.5 px-6 rounded-full focus:outline-none focus:ring-4 focus:ring-slate-400 transition-all duration-300 ease-in-out transform hover:scale-105 shadow-lg min-h-[48px] cursor-pointer"
-            aria-label="Download audio and process dictation"
-            title="Download full dictated audio and process immediately"
+            aria-label="Save audio and process dictation"
+            title="Stop recording, download audio, and process immediately"
           >
             <DownloadIcon className="w-5 h-5 text-emerald-400" />
-            Download Audio
+            Save &amp; Process Audio
           </button>
           <button
             onClick={handleStop}

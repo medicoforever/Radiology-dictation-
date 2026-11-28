@@ -15,6 +15,8 @@ import {
   DEFAULT_SELECTED_MODEL,
   GEMINI_FLASH_LITE_MODEL,
   ROBOTICS_SYSTEM_INSTRUCTION,
+  ROUTING_POLICY_FIELD_LABEL,
+  ROUTING_POLICY_LABELS,
   getModelDisplayLabel,
   getModelQualityTier,
   getOptimalTemperature,
@@ -607,7 +609,7 @@ const FLEX_INTERACTION_TIMEOUT_MS = 15 * 60_000;
 export function assertPaidPoolHasKeys(): void {
   if (isPaidDirectActive() && !hasUserApiKeys()) {
     throw new Error(
-      "Paid Mode is active, but no Paid Gemini API key is saved yet. Click 'API Keys' to add your Google AI Studio Paid key, or switch back to Free Mode."
+      "Paid Google Key is active, but no paid key is saved yet. Click the Key icon (Billing & API Keys) at the top to add your key, or switch to Free Mode (₹0)."
     );
   }
 }
@@ -995,7 +997,7 @@ export async function callInteractionsWithFlex(params: {
   }
 
   if (!supportsFlexServiceTier(cleanModel)) {
-    const unsupportedMsg = `${modelLabel} does not support 50% Flex — running Standard Paid Mode`;
+    const unsupportedMsg = `${modelLabel} does not support 50% Flex — running at Instant Speed`;
     onFlexProgress?.({
       stage: 'fallback_standard',
       model: cleanModel,
@@ -1012,7 +1014,7 @@ export async function callInteractionsWithFlex(params: {
   }
 
   if (isSwitchToInstant()) {
-    const switchMsg = 'Switched to Instant Paid Mode';
+    const switchMsg = 'Switched to Instant Speed';
     onFlexProgress?.({
       stage: 'fallback_standard',
       model: cleanModel,
@@ -1030,7 +1032,7 @@ export async function callInteractionsWithFlex(params: {
 
   if (!apiKey) {
     throw new Error(
-      "Paid Mode is active, but no Paid Gemini API key is saved yet. Click 'API Keys' to add your Google AI Studio Paid key, or switch back to Free Mode."
+      "Paid Google Key is active, but no paid key is saved yet. Click the Key icon (Billing & API Keys) at the top to add your key, or switch to Free Mode (₹0)."
     );
   }
 
@@ -1084,7 +1086,7 @@ export async function callInteractionsWithFlex(params: {
       signal: flexController.signal,
     });
     if (!res.ok) {
-      throw await buildGeminiHttpError(res, 'Interactions Flex');
+      throw await buildGeminiHttpError(res, '50% Flex request');
     }
     return await res.json();
   };
@@ -1134,7 +1136,7 @@ export async function callInteractionsWithFlex(params: {
         break;
       }
       if (Date.now() >= deadline) {
-        const timeoutErr: any = new Error('Paid Flex interaction timed out after 15 minutes');
+        const timeoutErr: any = new Error('50% Flex report request timed out after 15 minutes');
         timeoutErr.status = 504;
         throw timeoutErr;
       }
@@ -1144,7 +1146,7 @@ export async function callInteractionsWithFlex(params: {
         stage: 'polling',
         model: cleanModel,
         elapsedSeconds: elapsed,
-        message: `Half-Price Flex Mode is processing your report (${modelLabel})... Elapsed: ${elapsed}s`,
+        message: `50% Off Flex is processing your report (${modelLabel})... Elapsed: ${elapsed}s`,
       });
 
       await new Promise<void>((resolve, reject) => {
@@ -1180,7 +1182,7 @@ export async function callInteractionsWithFlex(params: {
         }
       );
       if (!pollRes.ok) {
-        throw await buildGeminiHttpError(pollRes, 'Interactions Flex poll');
+        throw await buildGeminiHttpError(pollRes, '50% Flex status check');
       }
       interaction = await pollRes.json();
       status = String(interaction?.status || '').toLowerCase();
@@ -1188,7 +1190,7 @@ export async function callInteractionsWithFlex(params: {
 
     if (isSwitchToInstant()) {
       deleteInteractionBestEffort(interactionId, apiKey);
-      const switchMsg = 'Flex queue was busy — automatically switched to Instant Paid Mode';
+      const switchMsg = '50% Flex queue was busy — automatically switched to Instant Speed';
       onFlexProgress?.({
         stage: 'fallback_standard',
         model: cleanModel,
@@ -1206,7 +1208,7 @@ export async function callInteractionsWithFlex(params: {
 
     if (status === 'failed' || status === 'cancelled' || status === 'expired') {
       deleteInteractionBestEffort(interactionId, apiKey);
-      const errMsg = interaction?.error?.message || `Flex interaction ended with status: ${status}`;
+      const errMsg = interaction?.error?.message || `50% Flex report request ended with status: ${status}`;
       const err: any = new Error(errMsg);
       err.status = interaction?.error?.code === 429 ? 429 : 503;
       throw err;
@@ -1225,12 +1227,12 @@ export async function callInteractionsWithFlex(params: {
       });
       return text;
     }
-    throw new Error('Flex interaction completed without text output.');
+    throw new Error('50% Flex report request completed without report text.');
   } catch (err: any) {
     deleteInteractionBestEffort(interactionId, apiKey);
 
     if (isSwitchToInstant()) {
-      const switchMsg = 'Flex queue was busy — automatically switched to Instant Paid Mode';
+      const switchMsg = '50% Flex queue was busy — automatically switched to Instant Speed';
       onFlexProgress?.({
         stage: 'fallback_standard',
         model: cleanModel,
@@ -1270,8 +1272,8 @@ export async function callInteractionsWithFlex(params: {
       status === 504;
 
     if (isPaidFlexFallbackToStandardEnabled() && isFlexShedOrUnsupported) {
-      const fallbackMsg = 'Flex queue was busy — automatically switched to Instant Paid Mode';
-      console.warn(`[Paid Flex] ${modelLabel} Flex shed/failed (${err?.message || err}); switching to Instant Paid Mode...`);
+      const fallbackMsg = '50% Flex queue was busy — automatically switched to Instant Speed';
+      console.warn(`[Paid Flex] ${modelLabel} Flex shed/failed (${err?.message || err}); switching to Instant Speed...`);
       onFlexProgress?.({
         stage: 'fallback_standard',
         model: cleanModel,
@@ -1673,7 +1675,7 @@ export async function uploadBlobViaFilesApi(
   abortSignal?: AbortSignal
 ): Promise<{ name: string; uri: string; mimeType: string; state?: string }> {
   if (!apiKey) {
-    throw new Error('Gemini API key is required for Files API upload.');
+    throw new Error('A Google Gemini API key is required to upload large audio or attachment files.');
   }
 
   const startRes = await fetch('https://generativelanguage.googleapis.com/upload/v1beta/files', {
@@ -1691,14 +1693,14 @@ export async function uploadBlobViaFilesApi(
   });
 
   if (!startRes.ok) {
-    throw await buildGeminiHttpError(startRes, 'Files API upload start');
+    throw await buildGeminiHttpError(startRes, 'Large file upload start');
   }
 
   const uploadUrl =
     startRes.headers.get('x-goog-upload-url') ||
     startRes.headers.get('X-Goog-Upload-URL');
   if (!uploadUrl) {
-    throw new Error('Files API did not return a resumable upload URL.');
+    throw new Error('Large file upload did not return an upload link. Please try again.');
   }
 
   const uploadRes = await fetch(uploadUrl, {
@@ -1714,7 +1716,7 @@ export async function uploadBlobViaFilesApi(
   });
 
   if (!uploadRes.ok) {
-    throw await buildGeminiHttpError(uploadRes, 'Files API upload transfer');
+    throw await buildGeminiHttpError(uploadRes, 'Large file upload transfer');
   }
 
   const payload = await uploadRes.json();
@@ -1748,12 +1750,12 @@ export async function waitForUploadedFileActive(
       signal: abortSignal,
     });
     if (!res.ok) {
-      throw await buildGeminiHttpError(res, 'Files API status');
+      throw await buildGeminiHttpError(res, 'Uploaded file status check');
     }
     const payload = await res.json();
     current = payload?.file || payload;
     if (current?.state === 'FAILED') {
-      throw new Error('Gemini Files API processing failed for uploaded file.');
+      throw new Error('Large uploaded audio or document could not be processed by Google servers.');
     }
     if (current?.state !== 'PROCESSING') {
       return {
@@ -1847,7 +1849,7 @@ export async function resolveBlobDescriptorPartsForAttempt(params: {
         readyFile = await waitForUploadedFileActive(readyFile.name, apiKey, abortSignal);
       }
       if (!readyFile.uri) {
-        throw new Error('Gemini Files API upload completed without a valid file URI.');
+        throw new Error('Large file upload finished without a valid file link. Please try again.');
       }
       ref = {
         name: readyFile.name || '',
@@ -1946,7 +1948,7 @@ export async function executeWithFreeTierModelFallbackMeta<T>(
       const chainLabels = chain.map(getModelDisplayLabel).join(' → ');
       if (userStrictOnly) {
         throw new DailyQuotaExhaustedError(
-          `${getModelDisplayLabel(resolvedPrimary)} reached its daily quota across all ${dailyStatus.totalActiveKeys} active API key(s) until 1:30 PM IST while "Selected Model Only" is enabled. Switch Backup Model Routing to "Auto (Top + Backup)" or add another API key.`,
+          `${getModelDisplayLabel(resolvedPrimary)} reached its daily limit across all ${dailyStatus.totalActiveKeys} active API key(s) until 1:30 PM IST while "${ROUTING_POLICY_LABELS.selected_only.optionLabel}" is enabled. Switch ${ROUTING_POLICY_FIELD_LABEL} to "${ROUTING_POLICY_LABELS.top_and_medium.optionLabel}" or add another API key in Billing & API Keys.`,
           {
             poolModel: dailyStatus.poolModel,
             resetAt: dailyStatus.earliestResetAt ?? Date.now() + 60_000,
@@ -1957,13 +1959,13 @@ export async function executeWithFreeTierModelFallbackMeta<T>(
       if (!strictOnly) {
         if (sawNonDailyError && lastErr) {
           const mixedErr: any = new Error(
-            `All available models (${chainLabels}) are currently busy or reached their daily quota until 1:30 PM IST. Please try again shortly or add another API key.`
+            `All available models (${chainLabels}) are currently busy or reached their daily limit until 1:30 PM IST. Please try again shortly or add another API key in Billing & API Keys.`
           );
           mixedErr.status = getErrorStatusCode(lastErr) ?? 429;
           throw mixedErr;
         }
         throw new DailyQuotaExhaustedError(
-          `All available models (${chainLabels}) reached their daily quota across active keys until 1:30 PM IST.`,
+          `All available models (${chainLabels}) reached their daily limit across active keys until 1:30 PM IST.`,
           {
             poolModel: dailyStatus.poolModel,
             resetAt: dailyStatus.earliestResetAt ?? Date.now() + 60_000,
@@ -1972,7 +1974,7 @@ export async function executeWithFreeTierModelFallbackMeta<T>(
         );
       }
       throw new DailyQuotaExhaustedError(
-        `${getModelDisplayLabel(modelName)} reached its daily quota across active keys until 1:30 PM IST.`,
+        `${getModelDisplayLabel(modelName)} reached its daily limit across active keys until 1:30 PM IST.`,
         {
           poolModel: dailyStatus.poolModel,
           resetAt: dailyStatus.earliestResetAt ?? Date.now() + 60_000,
@@ -2089,12 +2091,12 @@ export async function executeWithFreeTierModelFallbackMeta<T>(
         const primaryLabel = getModelDisplayLabel(resolvedPrimary);
         const strictErr: any = new Error(
           isDailyQuotaErr
-            ? `${primaryLabel} reached its daily quota across active API key(s) until 1:30 PM IST while "Selected Model Only" is enabled. Switch Backup Model Routing to "Auto (Top + Backup)" or add another API key.`
+            ? `${primaryLabel} reached its daily limit across active API key(s) until 1:30 PM IST while "${ROUTING_POLICY_LABELS.selected_only.optionLabel}" is enabled. Switch ${ROUTING_POLICY_FIELD_LABEL} to "${ROUTING_POLICY_LABELS.top_and_medium.optionLabel}" or add another API key in Billing & API Keys.`
             : isQuotaErr
-            ? `${primaryLabel} reached its daily/minute usage limit across ${triedCount} API key(s) while "Selected Model Only" is enabled. Switch Backup Model Routing to "Auto (Top + Backup)" to let a backup model finish.`
+            ? `${primaryLabel} reached its daily/minute usage limit across ${triedCount} API key(s) while "${ROUTING_POLICY_LABELS.selected_only.optionLabel}" is enabled. Switch ${ROUTING_POLICY_FIELD_LABEL} to "${ROUTING_POLICY_LABELS.top_and_medium.optionLabel}" to let a backup model finish.`
             : isNetworkErr
-            ? `${primaryLabel} could not reach Google servers across ${triedCount} API key(s) while "Selected Model Only" is enabled. Please check your connection or switch Backup Model Routing to "Auto (Top + Backup)".`
-            : `${primaryLabel} is currently busy across ${triedCount} API key(s) while "Selected Model Only" is enabled. Switch Backup Model Routing to "Auto (Top + Backup)" or try again shortly.`
+            ? `${primaryLabel} could not reach Google servers across ${triedCount} API key(s) while "${ROUTING_POLICY_LABELS.selected_only.optionLabel}" is enabled. Please check your connection or switch ${ROUTING_POLICY_FIELD_LABEL} to "${ROUTING_POLICY_LABELS.top_and_medium.optionLabel}".`
+            : `${primaryLabel} is currently busy across ${triedCount} API key(s) while "${ROUTING_POLICY_LABELS.selected_only.optionLabel}" is enabled. Wait ~1 minute, switch ${ROUTING_POLICY_FIELD_LABEL} to "${ROUTING_POLICY_LABELS.top_and_medium.optionLabel}", or add another API key in Billing & API Keys.`
         );
         strictErr.status = getErrorStatusCode(err) ?? (isQuotaErr ? 429 : 503);
         if (isDailyQuotaErr) strictErr.isDailyQuotaExhausted = true;
@@ -2104,9 +2106,9 @@ export async function executeWithFreeTierModelFallbackMeta<T>(
         const chainLabels = chain.map(getModelDisplayLabel).join(' → ');
         const exhaustedErr: any = new Error(
           isDailyQuotaErr && !sawNonDailyError
-            ? `All available models (${chainLabels}) reached their daily quota across active keys until 1:30 PM IST.`
+            ? `All available models (${chainLabels}) reached their daily limit across active keys until 1:30 PM IST.`
             : isQuotaErr
-            ? `All available models (${chainLabels}) reached their usage limits across your active API key(s). Please wait a minute and try again, or add another API key.`
+            ? `All available models (${chainLabels}) reached their usage limits across your active API key(s). Please wait a minute and try again, or add another API key in Billing & API Keys.`
             : isNetworkErr
             ? `Could not connect to Google AI across available models (${chainLabels}). Please check your internet connection and try again.`
             : `All available models (${chainLabels}) are currently busy right now. Please try again in a moment.`
@@ -2180,7 +2182,7 @@ export async function generateContentWithJsonFallbackMeta(
       const cfgCheck = canUpiGatewayHandleInputs({ model: resolvedModel });
       throw new UpiGatewayError(
         cfgCheck.reason ||
-          "No Indian UPI Gateway API key or endpoint URL is configured yet. Click 'API Keys' → Indian UPI Gateway to enter your key, or switch to Google AI Studio Free/Paid mode.",
+          "No OpenRouter API key is saved yet. Open Billing & API Keys at the top → OpenRouter (UPI) to paste your sk-or-v1-... key, or switch to Free Mode (₹0) / Paid Google Key.",
         { status: 401, isNonRetryable: true }
       );
     }
@@ -2927,7 +2929,7 @@ export const processAudio = async (
     if (findings && findings.length > 0) {
       return await finalizeProcessAudioFindings(findings, winningModel);
     } else {
-      throw new Error("Invalid data structure in API response. Expected a 'findings' array.");
+      throw new Error("The AI returned an unexpected report format. Please click Retry.");
     }
   } catch (error: any) {
     if (error?.name === 'AbortError' || abortSignal?.aborted) {
@@ -2945,7 +2947,9 @@ export const processAudio = async (
     const isSchemaOrParseError =
       !isMediaOrNonRetryable &&
       (isJsonModeUnsupportedError(error) ||
-        (error instanceof Error && error.message.includes("Expected a 'findings' array")));
+        (error instanceof Error &&
+          (error.message.includes("unexpected report format") ||
+            error.message.includes("Expected a 'findings' array"))));
     if (templateInfo.isTemplateMode && isSchemaOrParseError) {
       try {
         const { text: retryText, winningModel } = await generateContentWithJsonFallbackMeta(
@@ -3952,7 +3956,7 @@ ${JSON.stringify({ findings: currentFindings })}
         requestedModel: targetModel,
       });
     } else {
-      throw new Error("Invalid data structure in API response. Expected a 'findings' array.");
+      throw new Error("The AI returned an unexpected report format. Please click Retry.");
     }
   } catch (error) {
     if (error instanceof UpiGatewayError) {
@@ -4124,7 +4128,7 @@ export async function sendChatMessageWithFailover(
       const cfgCheck = canUpiGatewayHandleInputs({ model: targetModel });
       throw new UpiGatewayError(
         cfgCheck.reason ||
-          "No Indian UPI Gateway API key or endpoint URL is configured yet. Click 'API Keys' → Indian UPI Gateway to enter your key, or switch to Google AI Studio Free/Paid mode.",
+          "No OpenRouter API key is saved yet. Open Billing & API Keys at the top → OpenRouter (UPI) to paste your sk-or-v1-... key, or switch to Free Mode (₹0) / Paid Google Key.",
         { status: 401, isNonRetryable: true }
       );
     }
@@ -5070,7 +5074,7 @@ function parseImpressionJsonResponse(rawText: string): string[] {
         } catch (e) {}
     }
 
-    throw new Error("Could not parse valid findings array from complex impression response.");
+    throw new Error("Could not read a valid report format from the complex impression response. Please try again.");
 }
 
 export async function runAgenticAnalysis(
@@ -5346,7 +5350,7 @@ export const processLiveAudioChunk = async (
       failoverOccurred: false,
       failedModels: [],
       error:
-        "Paid Mode is active, but no Paid Gemini API key is saved yet. Click 'API Keys' to add your Google AI Studio Paid key, or switch back to Free Mode.",
+        "Paid Google Key is active, but no paid key is saved yet. Click the Key icon (Billing & API Keys) at the top to add your key, or switch to Free Mode (₹0).",
     };
   }
 
@@ -5840,7 +5844,7 @@ function parseBatchItemResponses(
       return {
         id: itemId,
         findings: [],
-        error: 'Batch item completed without parseable findings.',
+        error: 'Batch finished, but no readable findings were returned.',
       };
     }
     return {
@@ -5882,7 +5886,7 @@ export async function downloadGeminiBatchResults(
 ): Promise<PaidBatchJobItemResult[]> {
   const cleanTarget = (responsesFileOrJobName || '').replace(/^\/+/, '').trim();
   if (!cleanTarget) {
-    throw new Error('A batch job name or responses file resource name is required to download results.');
+    throw new Error('A batch job reference is required to download results.');
   }
 
   const lookupJobName = (options?.jobName || (cleanTarget.startsWith('batches/') ? cleanTarget : '')).replace(/^\/+/, '').trim();
@@ -5899,7 +5903,7 @@ export async function downloadGeminiBatchResults(
     if (polled.results) {
       return polled.results;
     }
-    throw new Error(polled.error || `Batch job ${cleanTarget} has no downloadable results yet (state: ${polled.state}).`);
+    throw new Error(polled.error || 'This batch job does not have downloadable results ready yet.');
   }
 
   const cleanFile = cleanTarget.replace(/:download$/i, '');
@@ -5913,7 +5917,7 @@ export async function downloadGeminiBatchResults(
         signal: options?.abortSignal,
       });
       if (!res.ok) {
-        throw await buildGeminiHttpError(res, 'Batch API download');
+        throw await buildGeminiHttpError(res, 'Batch result download');
       }
       const jsonlText = await res.text();
       return parseBatchJsonlText(jsonlText, itemIds);
@@ -5943,12 +5947,12 @@ export async function submitGeminiBatchJob(
   }
 ): Promise<PaidBatchJobStatus> {
   if (!items || items.length === 0) {
-    throw new Error('No batch items provided for Async Batch API submission.');
+    throw new Error('No cases were provided to queue for Offline Batch.');
   }
 
   const targetModel = resolveApiTargetModel(model || DEFAULT_SELECTED_MODEL);
   if (!supportsBatchServiceTier(targetModel)) {
-    throw new Error(`${getModelDisplayLabel(targetModel)} does not support Paid Async Batch mode.`);
+    throw new Error(`${getModelDisplayLabel(targetModel)} does not support Offline Queue Batch mode.`);
   }
 
   const pinned = resolvePaidKeyByFingerprint();
@@ -6054,7 +6058,7 @@ export async function submitGeminiBatchJob(
             );
           }
           if (!uploadedJsonl.name) {
-            throw new Error('Files API upload for batch JSONL file did not return a file name.');
+            throw new Error('Large batch upload failed before submission (missing server file reference). Please try again.');
           }
           uploadedBatchJsonlName = uploadedJsonl.name;
           submitBody = {
@@ -6081,7 +6085,7 @@ export async function submitGeminiBatchJob(
         });
 
         if (!res.ok) {
-          const err = await buildGeminiHttpError(res, 'Batch API submit');
+          const err = await buildGeminiHttpError(res, 'Batch queue submission');
           if (res.status === 400 || res.status === 401 || res.status === 402 || res.status === 403) {
             err.isNonRetryable = true;
           }
@@ -6091,7 +6095,7 @@ export async function submitGeminiBatchJob(
         const data = await res.json();
         const jobName: string = String(data?.name || '').replace(/^\/+/, '').trim();
         if (!jobName) {
-          throw new Error('Gemini Batch API did not return a job name.');
+          throw new Error('Google Batch queue did not return a valid job reference. Please try again.');
         }
 
         const state: string = data?.metadata?.state || data?.state || 'JOB_STATE_PENDING';
@@ -6175,7 +6179,7 @@ export async function pollGeminiBatchJob(
   options?: { abortSignal?: AbortSignal; autoDownload?: boolean }
 ): Promise<PaidBatchJobStatus> {
   if (!jobName || !jobName.trim()) {
-    throw new Error('Batch job name is required for polling.');
+    throw new Error('A batch job reference is required to check status.');
   }
 
   const cleanJobName = jobName.replace(/^\/+/, '').trim();
@@ -6192,7 +6196,7 @@ export async function pollGeminiBatchJob(
         signal: options?.abortSignal,
       });
       if (!res.ok) {
-        throw await buildGeminiHttpError(res, 'Batch API poll');
+        throw await buildGeminiHttpError(res, 'Batch status check');
       }
       return await res.json();
     },
@@ -6229,6 +6233,12 @@ export async function pollGeminiBatchJob(
   });
 
   if (state === 'JOB_STATE_FAILED' || state === 'JOB_STATE_CANCELLED' || state === 'JOB_STATE_EXPIRED') {
+    const plainStateLabel =
+      state === 'JOB_STATE_FAILED'
+        ? 'Failed'
+        : state === 'JOB_STATE_CANCELLED'
+        ? 'Cancelled'
+        : 'Expired';
     return {
       jobName: cleanJobName,
       model: targetModel,
@@ -6239,7 +6249,7 @@ export async function pollGeminiBatchJob(
       maskedKey: pinned.maskedKey,
       itemIds,
       ...(extractBatchStats(data) ? { batchStats: extractBatchStats(data) } : {}),
-      error: data?.error?.message || `Batch job ended in state ${state}`,
+      error: data?.error?.message || `Batch finished with status: ${plainStateLabel} (no reports generated).`,
       createdAt: meta?.createdAt,
       updatedAt,
     };
@@ -6289,7 +6299,7 @@ export async function cancelGeminiBatchJob(
   options?: { abortSignal?: AbortSignal; removeFromStorage?: boolean }
 ): Promise<PaidBatchJobStatus> {
   if (!jobName || !jobName.trim()) {
-    throw new Error('Batch job name is required for cancellation.');
+    throw new Error('A batch job reference is required to cancel.');
   }
 
   const cleanJobName = jobName.replace(/^\/+/, '').trim();
@@ -6310,7 +6320,7 @@ export async function cancelGeminiBatchJob(
         signal: options?.abortSignal,
       });
       if (!res.ok) {
-        throw await buildGeminiHttpError(res, 'Batch API cancel');
+        throw await buildGeminiHttpError(res, 'Batch cancellation');
       }
       return await res.json().catch(() => ({}));
     },

@@ -6,7 +6,6 @@ import {
   Trash2,
   CheckCircle2,
   AlertCircle,
-  AlertTriangle,
   RefreshCw,
   Shield,
   ShieldCheck,
@@ -19,11 +18,8 @@ import {
   ChevronUp,
   Clock,
   HelpCircle,
-  Globe,
   Mic,
-  MicOff,
   Zap,
-  Check,
 } from 'lucide-react';
 import {
   ApiKeyTierMode,
@@ -38,7 +34,6 @@ import {
   addUserApiKey,
   removeUserApiKey,
   clearUserApiKeys,
-  getDefaultApiKeys,
   getCandidateKeysForOperation,
   getTotalActiveApiKeyCount,
   maskApiKey,
@@ -69,11 +64,9 @@ import {
 import {
   UPI_GATEWAY_UPDATED_EVENT,
   UPI_GATEWAY_MAX_INLINE_BYTES,
-  UpiGatewayProviderId,
   UpiGatewayConfig,
   UpiGatewayConnectionTestResult,
   UPI_GATEWAY_PRESETS,
-  getUpiGatewayPresetList,
   getUpiGatewayConfig,
   saveUpiGatewayConfig,
   clearUpiGatewayConfig,
@@ -85,6 +78,7 @@ import {
 } from '../services/upiGatewayService';
 import {
   AVAILABLE_MODELS,
+  USD_TO_INR_BASE,
   getModelDisplayLabel,
   supportsFlexServiceTier,
   supportsBatchServiceTier,
@@ -126,11 +120,9 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
   const [showUpiPrepayChecklist, setShowUpiPrepayChecklist] = useState<boolean>(true);
 
   const [upiConfig, setUpiConfig] = useState<UpiGatewayConfig>(() => getUpiGatewayConfig());
-  const [upiProviderId, setUpiProviderId] = useState<UpiGatewayProviderId>(() => getUpiGatewayConfig().providerId);
-  const [upiBaseUrl, setUpiBaseUrl] = useState<string>(() => getUpiGatewayConfig().baseUrl);
   const [upiApiKeyInput, setUpiApiKeyInput] = useState<string>(() => getUpiGatewayConfig().apiKey);
-  const [upiCustomDisplayName, setUpiCustomDisplayName] = useState<string>(() => getUpiGatewayConfig().customDisplayName || '');
   const [showUpiKeyInput, setShowUpiKeyInput] = useState<boolean>(false);
+  const [showOpenRouterSteps, setShowOpenRouterSteps] = useState<boolean>(true);
   const [isTestingUpi, setIsTestingUpi] = useState<boolean>(false);
   const [upiTestResult, setUpiTestResult] = useState<UpiGatewayConnectionTestResult | null>(null);
 
@@ -147,7 +139,6 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
   } | null>(null);
   const [isTestingFailover, setIsTestingFailover] = useState(false);
   const [failoverTestResult, setFailoverTestResult] = useState<string | null>(null);
-  const [secretKeyInput, setSecretKeyInput] = useState('');
   const [isUnlocked, setIsUnlocked] = useState(() => isBuiltinKeysUnlocked());
   const [showGuide, setShowGuide] = useState(false);
 
@@ -187,14 +178,10 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
     if (isOpen) {
       refreshState();
       const cfg = getUpiGatewayConfig();
-      setUpiProviderId(cfg.providerId);
-      setUpiBaseUrl(cfg.baseUrl);
       setUpiApiKeyInput(cfg.apiKey);
-      setUpiCustomDisplayName(cfg.customDisplayName || '');
       setBannerMessage(null);
       setFailoverTestResult(null);
       setUpiTestResult(null);
-      setSecretKeyInput('');
       syncApiKeysWithGoogleDrive()
         .then(() => refreshState())
         .catch(() => {});
@@ -238,8 +225,8 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
 
   if (!isOpen) return null;
 
-  const defaultKeysCount = getDefaultApiKeys().length;
   const isUsingCustomKeys = userKeys.length > 0;
+  const openRouterPreset = UPI_GATEWAY_PRESETS.openrouter;
 
   const handleSelectTierMode = (nextMode: ApiKeyTierMode) => {
     setApiKeyTierMode(nextMode);
@@ -250,20 +237,11 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
     refreshState();
   };
 
-  const handleSelectUpiPreset = (providerId: UpiGatewayProviderId) => {
-    const preset = UPI_GATEWAY_PRESETS[providerId];
-    setUpiProviderId(providerId);
-    setUpiBaseUrl(preset.baseUrl);
-    setUpiTestResult(null);
-    setBannerMessage(null);
-  };
-
   const handleSaveUpiGateway = () => {
     const saved = saveUpiGatewayConfig({
-      providerId: upiProviderId,
-      baseUrl: upiProviderId === 'custom_openai' ? upiBaseUrl.trim() : UPI_GATEWAY_PRESETS[upiProviderId].baseUrl,
+      providerId: 'openrouter',
+      baseUrl: openRouterPreset.baseUrl,
       apiKey: upiApiKeyInput.trim(),
-      customDisplayName: upiProviderId === 'custom_openai' ? upiCustomDisplayName.trim() : undefined,
     });
     setApiKeyTierMode('upi_gateway');
     setTierMode('upi_gateway');
@@ -272,8 +250,8 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
     setBannerMessage({
       type: hasUpiGatewayKey(saved) ? 'success' : 'info',
       text: hasUpiGatewayKey(saved)
-        ? `${UPI_GATEWAY_PRESETS[saved.providerId].displayName} gateway saved and activated.`
-        : `${UPI_GATEWAY_PRESETS[saved.providerId].displayName} preset selected. Paste your gateway API key to send requests.`,
+        ? 'OpenRouter (UPI) saved and activated.'
+        : 'OpenRouter (UPI) selected. Paste your OpenRouter (sk-or-v1-...) key to send requests.',
     });
   };
 
@@ -281,13 +259,10 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
     clearUpiGatewayConfig();
     const resetCfg = getUpiGatewayConfig();
     setUpiConfig(resetCfg);
-    setUpiProviderId(resetCfg.providerId);
-    setUpiBaseUrl(resetCfg.baseUrl);
     setUpiApiKeyInput('');
-    setUpiCustomDisplayName('');
     setUpiTestResult(null);
     refreshState();
-    setBannerMessage({ type: 'info', text: 'UPI gateway configuration cleared.' });
+    setBannerMessage({ type: 'info', text: 'OpenRouter configuration cleared.' });
   };
 
   const handleTestUpiGateway = async () => {
@@ -295,10 +270,9 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
     setUpiTestResult(null);
     try {
       const res = await testUpiGatewayConnection({
-        providerId: upiProviderId,
-        baseUrl: upiProviderId === 'custom_openai' ? upiBaseUrl.trim() : UPI_GATEWAY_PRESETS[upiProviderId].baseUrl,
+        providerId: 'openrouter',
+        baseUrl: openRouterPreset.baseUrl,
         apiKey: upiApiKeyInput.trim(),
-        customDisplayName: upiProviderId === 'custom_openai' ? upiCustomDisplayName.trim() : undefined,
       });
       setUpiTestResult(res);
     } finally {
@@ -310,6 +284,17 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
     if (e) e.preventDefault();
     const raw = newKeyInput.trim();
     if (!raw) return;
+
+    if (!isPaidDirectActive() && raw.length < 12 && !/^(?:AQ\.|AIza)/i.test(raw) && !/[\n,;]/.test(raw)) {
+      const accessRes = unlockBuiltinKeys(raw);
+      if (accessRes.success) {
+        setIsUnlocked(true);
+        setNewKeyInput('');
+        refreshState();
+        setBannerMessage({ type: 'success', text: 'Access activated.' });
+        return;
+      }
+    }
 
     const keysToProcess = raw
       .split(/[\n,;]+/)
@@ -344,11 +329,11 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
       type: 'success',
       text: isPaidDirectActive()
         ? addedCount === 1
-          ? 'Paid Google API Key added! Strictly isolated to your billed key(s) — 9 free keys are excluded.'
-          : `${addedCount} Paid Google API Keys added! Strictly isolated to your billed keys.`
+          ? 'Paid Google API Key added! Strictly isolated to your own billed key(s).'
+          : `${addedCount} Paid Google API Keys added! Strictly isolated to your own billed keys.`
         : addedCount === 1
-          ? 'API Key added! Custom keys are prioritized first with LRU + 60s RPM rotation.'
-          : `${addedCount} API Keys added! LRU rotation & automatic failover will run across your keys.`,
+          ? 'API Key added! Automatically prioritized with healthy rotation across your keys.'
+          : `${addedCount} API Keys added! Automatic key rotation and busy-model switching will run across your keys.`,
     });
   };
 
@@ -363,28 +348,15 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
       clearUserApiKeys();
       refreshState();
       setKeyValidationStatus({});
-      setBannerMessage({ type: 'info', text: 'All custom keys cleared.' });
+      setBannerMessage({ type: 'info', text: 'All API keys cleared.' });
     }
   };
 
-  const handleUnlockSecretKey = (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    const res = unlockBuiltinKeys(secretKeyInput);
-    if (res.success) {
-      setIsUnlocked(true);
-      setSecretKeyInput('');
-      refreshState();
-      setBannerMessage({ type: 'success', text: res.message });
-    } else {
-      setBannerMessage({ type: 'error', text: res.message });
-    }
-  };
-
-  const handleLockSecretKey = () => {
+  const handleDeactivateDefaultAccess = () => {
     lockBuiltinKeys();
     setIsUnlocked(false);
     refreshState();
-    setBannerMessage({ type: 'info', text: 'Built-in 9-key pool deactivated.' });
+    setBannerMessage({ type: 'info', text: 'Default access deactivated.' });
   };
 
   const handleTestKey = async (key: string) => {
@@ -411,14 +383,14 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
         if (activeCount > 0 && dailyBlockedCount > 0) {
           const resetCountdown = formatRemainingMs(Math.max(0, (earliestDailyResetAt || getNextDailyQuotaResetAt()) - Date.now()));
           setFailoverTestResult(
-            `All ${activeCount} configured key(s) reached daily quota for ${getModelDisplayLabel(targetModel)} until 1:30 PM IST (reset in ${resetCountdown}). Choose a backup model or reset the ledger.`
+            `All ${activeCount} configured key(s) reached daily quota for ${getModelDisplayLabel(targetModel)} until 1:30 PM IST (reset in ${resetCountdown}). Choose a backup model or reset Daily Free Limit Status.`
           );
           return;
         }
         setFailoverTestResult(
           tierMode === 'paid'
-            ? 'No Paid Google API key configured. Add your billed AI Studio key above (the 9 free built-in keys are never used in Paid Mode).'
-            : 'No API keys configured. Add a free Gemini API key or unlock the 9-key pool.'
+            ? 'No Paid Google API key configured. Add your billed Google AI Studio key above.'
+            : 'No API keys configured. Add a free Gemini API key above.'
         );
         return;
       }
@@ -429,10 +401,10 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
       if (res.valid) {
         setFailoverTestResult(
           tierMode === 'paid'
-            ? `Success! Paid Google key ${maskApiKey(firstKeyToTry)} verified in ${elapsed}ms. Active model: ${getModelDisplayLabel(targetModel)} (9 free keys excluded).`
+            ? `Success! Paid Google key ${maskApiKey(firstKeyToTry)} verified in ${elapsed}ms. Active model: ${getModelDisplayLabel(targetModel)}.`
             : isCustom
               ? `Success! Custom key ${maskApiKey(firstKeyToTry)} verified in ${elapsed}ms. Active model: ${getModelDisplayLabel(targetModel)}.`
-              : `Success! Built-in key ${maskApiKey(firstKeyToTry)} verified in ${elapsed}ms. Pool has ${defaultKeysCount} keys.`
+              : `Success! Active key ${maskApiKey(firstKeyToTry)} verified in ${elapsed}ms. Active model: ${getModelDisplayLabel(targetModel)}.`
         );
       } else {
         setFailoverTestResult(`Key ${maskApiKey(firstKeyToTry)} responded: ${res.error}.`);
@@ -444,23 +416,19 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
     }
   };
 
-  const activeUpiPreset = UPI_GATEWAY_PRESETS[upiConfig.providerId];
-  const draftUpiPreset = UPI_GATEWAY_PRESETS[upiProviderId];
-  const draftUpiConfig: UpiGatewayConfig = {
-    providerId: upiProviderId,
-    baseUrl: upiProviderId === 'custom_openai' ? upiBaseUrl.trim() : draftUpiPreset.baseUrl,
+  const draftOpenRouterConfig: UpiGatewayConfig = {
+    providerId: 'openrouter',
+    baseUrl: openRouterPreset.baseUrl,
     apiKey: upiApiKeyInput.trim(),
-    customDisplayName: upiProviderId === 'custom_openai' ? upiCustomDisplayName.trim() : undefined,
   };
-  const upiPresets = getUpiGatewayPresetList();
   const isUpiConfigured = hasUpiGatewayKey(upiConfig);
 
   const renderCustomKeysManager = (isPaidSection: boolean) => (
     <div className="space-y-3">
-      {/* Add Custom API Key Form */}
+      {/* Add API Key Form */}
       <div className="space-y-2.5">
         <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-          {isPaidSection ? 'Add Paid Google AI Studio API Key(s)' : 'Add Custom Gemini API Key(s)'}
+          {isPaidSection ? 'Add Paid Google AI Studio API Key(s)' : 'Add Gemini API Key'}
         </label>
         <div className="relative">
           <input
@@ -501,11 +469,11 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
         <p className="text-[11px] text-slate-500 dark:text-slate-400">
           {isPaidSection ? (
             <>
-              Stored locally in browser <code className="font-mono">localStorage</code> (and your Google Drive if signed in). Never shares requests with the 9 free keys.
+              Saved privately on this device in your browser (and your Google Drive if signed in). Strictly isolated to your own billed key(s).
             </>
           ) : (
             <>
-              Accepts any format (<code className="font-mono">AQ....</code>, <code className="font-mono">AIzaSy...</code>). Keys stay in browser <code className="font-mono">localStorage</code> (and your Google Drive if connected).
+              Accepts any format (<code className="font-mono">AQ....</code>, <code className="font-mono">AIzaSy...</code>). Saved privately on this device in your browser (and your Google Drive if connected).
             </>
           )}
         </p>
@@ -608,10 +576,10 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
             </div>
             <div className="min-w-0">
               <h2 id="api-keys-modal-title" className="text-base sm:text-lg font-bold text-slate-900 dark:text-white truncate">
-                API Billing Mode &amp; Routing
+                Billing &amp; API Keys
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                Free (₹0), Paid Google Key (UPI Prepay + 50% Flex &amp; Batch), or Indian UPI Gateways
+                Free Mode (₹0), Paid Google Key (UPI Prepay + 50% Flex &amp; Offline Batch), or OpenRouter (UPI)
               </p>
             </div>
           </div>
@@ -664,7 +632,7 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
             <span className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
               Select Active Billing &amp; Key Mode
             </span>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2" role="tablist" aria-label="API Billing Modes">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2" role="tablist" aria-label="Billing & API Key Modes">
               <button
                 type="button"
                 role="tab"
@@ -683,7 +651,7 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
                   {tierMode === 'free' && <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />}
                 </div>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
-                  Free Google keys + 9-key backup pool
+                  Free Google AI Studio API key(s)
                 </p>
               </button>
 
@@ -722,12 +690,12 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
               >
                 <div className="flex items-center justify-between gap-1.5">
                   <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
-                    Indian UPI Gateways
+                    OpenRouter (UPI)
                   </span>
                   {tierMode === 'upi_gateway' && <CheckCircle2 className="w-4 h-4 text-teal-600 dark:text-teal-400 shrink-0" />}
                 </div>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
-                  OpenRouter / AICredits / AIRouter
+                  via upi.rozo.ai • Voice + Text
                 </p>
               </button>
             </div>
@@ -744,10 +712,8 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
                 ? isUpiConfigured
                   ? 'bg-gradient-to-br from-teal-500/5 to-emerald-500/10 border-teal-500/30 dark:border-teal-500/20'
                   : 'bg-gradient-to-br from-amber-500/5 to-orange-500/10 border-amber-500/30 dark:border-amber-500/20'
-                : isUsingCustomKeys
+                : isUsingCustomKeys || isUnlocked
                 ? 'bg-gradient-to-br from-emerald-500/5 to-teal-500/10 border-emerald-500/30 dark:border-emerald-500/20'
-                : isUnlocked
-                ? 'bg-gradient-to-br from-purple-500/5 to-indigo-500/10 border-purple-500/30 dark:border-purple-500/20'
                 : 'bg-gradient-to-br from-amber-500/5 to-orange-500/10 border-amber-500/30 dark:border-amber-500/20'
             }`}
           >
@@ -763,10 +729,8 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
                       ? isUpiConfigured
                         ? 'bg-teal-500'
                         : 'bg-amber-500'
-                      : isUsingCustomKeys
+                      : isUsingCustomKeys || isUnlocked
                       ? 'bg-emerald-500'
-                      : isUnlocked
-                      ? 'bg-purple-500'
                       : 'bg-amber-500'
                   }`}
                 />
@@ -784,31 +748,21 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
                     ? isUpiConfigured
                       ? 'bg-teal-100 text-teal-800 dark:bg-teal-900/50 dark:text-teal-200'
                       : 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300'
-                    : isUsingCustomKeys
+                    : isUsingCustomKeys || isUnlocked
                     ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-300'
-                    : isUnlocked
-                    ? 'bg-purple-100 text-purple-800 dark:bg-purple-900/50 dark:text-purple-300'
                     : 'bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300'
                 }`}
               >
                 {tierMode === 'paid'
                   ? userKeys.length > 0
-                    ? `Paid Google (${userKeys.length} key${userKeys.length === 1 ? '' : 's'}) • ${paidFlexMode ? '50% Flex ON' : 'Instant Speed'}`
-                    : 'Paid Mode — Add Your Billed Key'
+                    ? `Paid Google (${userKeys.length} key${userKeys.length === 1 ? '' : 's'}) • ${paidFlexMode ? '50% Off Flex ON' : 'Instant Speed'}`
+                    : 'Paid Google Key — Add Your Billed Key'
                   : tierMode === 'upi_gateway'
-                  ? `${activeUpiPreset.displayName} • ${
-                      isUpiConfigured
-                        ? activeUpiPreset.supportsBrowserAudio
-                          ? 'Voice + Text Ready'
-                          : 'Text / Notes Only'
-                        : 'Key Required'
-                    }`
-                  : isUsingCustomKeys && isUnlocked
-                  ? `Custom (${userKeys.length}) + 9 Backup Keys`
+                  ? `OpenRouter (UPI) • ${isUpiConfigured ? 'Voice + Text Ready' : 'Key Required'}`
                   : isUsingCustomKeys
-                  ? `Custom Free Keys Active (${userKeys.length})`
+                  ? `Free Keys Active (${userKeys.length})`
                   : isUnlocked
-                  ? 'Built-In Pool Active (9 Keys)'
+                  ? 'Default Access Active'
                   : 'No API Key Configured'}
               </span>
             </div>
@@ -816,48 +770,41 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
               {tierMode === 'paid' ? (
                 userKeys.length > 0 ? (
                   <>
-                    Strictly using <strong>ONLY your Paid Google key(s)</strong> (9 free keys are excluded). Google Paid Tier sets{' '}
+                    Strictly using <strong>ONLY your Paid Google key(s)</strong>. Google Paid Tier sets{' '}
                     <strong>Used to improve our products: No</strong>.{' '}
                     {paidFlexMode
-                      ? '50% Off Flex Mode is ON for 6/7 models (Robotics ER-2 and Live Stream run Instant Paid).'
-                      : 'Running at Instant Standard Paid speed across all 7 models.'}
+                      ? '50% Off Flex is ON for 6/7 models (Robotics ER-2 and Live Dictation run at Instant Speed).'
+                      : 'Running at Instant Speed across all 7 models.'}
                   </>
                 ) : (
                   <>
-                    Paid Mode never falls back to the 9 shared free keys. Add your billed Google AI Studio API key below or switch back to Free Mode.
+                    Paid Google Key uses only your billed Google AI Studio API key. Add your billed key below or switch back to Free Mode (₹0).
                   </>
                 )
               ) : tierMode === 'upi_gateway' ? (
                 isUpiConfigured ? (
-                  activeUpiPreset.supportsBrowserAudio ? (
-                    <>
-                      Using <strong>{activeUpiPreset.displayName}</strong> ({getMaskedUpiGatewayKey(upiConfig)}). Supports{' '}
-                      <strong>Voice Audio + Text on 6/7 models</strong> (keep Silence Trim ON, max{' '}
-                      <strong>{(UPI_GATEWAY_MAX_INLINE_BYTES / (1024 * 1024)).toFixed(1)} MB</strong>; excludes Robotics ER-2).
-                    </>
-                  ) : (
-                    <>
-                      Using <strong>{activeUpiPreset.displayName}</strong> ({getMaskedUpiGatewayKey(upiConfig)}). This gateway supports{' '}
-                      <strong>Text / Pasted Notes / .txt / .docx / Image Templates / Q&amp;A Only</strong> — live microphone recording is blocked.
-                    </>
-                  )
+                  <>
+                    Using <strong>OpenRouter (UPI)</strong> ({getMaskedUpiGatewayKey(upiConfig)}). Supports{' '}
+                    <strong>Voice Audio + Text on 6/7 models</strong> (keep Silence Trim ON so recordings stay within{' '}
+                    <strong>{(UPI_GATEWAY_MAX_INLINE_BYTES / (1024 * 1024)).toFixed(1)} MB</strong>; excludes Robotics ER-2 Preview).
+                  </>
                 ) : (
                   <>
-                    Select a UPI gateway preset below, paste your gateway API key, and click <strong>Save &amp; Activate Gateway</strong>.
+                    Paste your OpenRouter (<code className="font-mono">sk-or-v1-...</code>) API key below and click{' '}
+                    <strong>Save &amp; Activate</strong>.
                   </>
                 )
               ) : isUsingCustomKeys ? (
                 <>
-                  Your custom keys are prioritized <strong>strictly first</strong> using LRU + 60s request pacing
-                  {isUnlocked ? ' with the 9 built-in keys available automatically as backup.' : '.'}
+                  Your Gemini API keys are active with automatic request pacing and busy-model failover.
                 </>
               ) : isUnlocked ? (
                 <>
-                  The 9 built-in rotating keys are active with automatic busy-model backup switching and 60s request pacing.
+                  Default access is active with automatic busy-model backup switching and request pacing.
                 </>
               ) : (
                 <>
-                  Add your free Gemini API key or unlock the 9-key pool to start dictating.
+                  Add your free Google AI Studio Gemini API key below to start dictating.
                 </>
               )}
             </p>
@@ -977,7 +924,7 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
               )}
             </div>
 
-            {/* Daily Quota Ledger Panel (Resets 1:30 PM IST) */}
+            {/* Daily Free Limit Status Panel (Resets 1:30 PM IST) */}
             {(() => {
               const nextResetAt = getNextDailyQuotaResetAt(nowTs);
               const resetCountdown = formatRemainingMs(Math.max(0, nextResetAt - nowTs));
@@ -987,7 +934,7 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
                     <div className="flex items-center gap-2 flex-wrap">
                       <AlertCircle className="w-4 h-4 text-rose-500 shrink-0" />
                       <span className="text-xs sm:text-sm font-bold text-slate-800 dark:text-slate-100">
-                        Daily Quota Ledger (Resets 1:30 PM IST)
+                        Daily Free Limit Status (Resets 1:30 PM IST)
                       </span>
                       <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-rose-100 text-rose-800 dark:bg-rose-900/60 dark:text-rose-200">
                         Reset in {resetCountdown}
@@ -1001,19 +948,19 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
                           setDailyQuotaEntries([]);
                           setBannerMessage({
                             type: 'info',
-                            text: 'Daily Quota Ledger reset. All key + model pairs are eligible to be tried again.',
+                            text: 'Daily Free Limit Status reset. All keys and models can be tried again.',
                           });
                         }}
                         className="px-2.5 py-1 rounded-lg text-xs font-bold bg-rose-100 hover:bg-rose-200 text-rose-900 dark:bg-rose-900/60 dark:hover:bg-rose-800/80 dark:text-rose-200 transition-colors cursor-pointer"
                       >
-                        Reset Daily Quota Ledger
+                        Reset Daily Limit Status
                       </button>
                     )}
                   </div>
                   {dailyQuotaEntries.length === 0 ? (
                     <p className="text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5 font-medium">
                       <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                      No daily quota blocks recorded — exhausted (Key, Model) pairs automatically skip until 1:30 PM IST with 0 wasted calls.
+                      All keys &amp; models are ready — if any key reaches Google&apos;s daily free limit, it pauses until 1:30 PM IST automatically.
                     </p>
                   ) : (
                     <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
@@ -1062,11 +1009,11 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
                     htmlFor="modal-retry-top-tier-toggle"
                     className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white block cursor-pointer"
                   >
-                    Try All Keys on Top Models When Busy (Uses Extra Quota)
+                    Retry All Keys on Top Models (Uses Extra Quota)
                   </label>
                   <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
-                    You have <strong>{totalActiveKeys} active keys</strong>. If you only dictate a few cases a day, turning this on keeps trying{' '}
-                    <strong>Gemini 4 Hydrogen</strong> and <strong>Gemini 3.8 Flash</strong> across all {totalActiveKeys} keys when Google is busy before switching to a backup model, even though it uses extra daily quota.
+                    When 2 or more keys are active, turning this on keeps trying{' '}
+                    <strong>Gemini 4 Hydrogen</strong> and <strong>Gemini 3.8 Flash</strong> across every available key when Google is busy before switching to a backup model, even though it uses extra daily quota.
                   </p>
                 </div>
                 <button
@@ -1094,69 +1041,29 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
 
               {renderCustomKeysManager(false)}
 
-              {/* Administrative Secret Key (1198 9-Key Backup Pool) */}
-              <div className="p-4 rounded-xl border border-purple-200 dark:border-purple-800/70 bg-purple-50/40 dark:bg-purple-950/20 space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <ShieldCheck className="w-4 h-4 text-purple-600 dark:text-purple-400" />
-                    <span className="text-xs sm:text-sm font-bold text-purple-900 dark:text-purple-200">
-                      Built-In 9-Key Backup Pool (Secret Code)
-                    </span>
-                  </div>
-                  {isUnlocked && (
-                    <span className="text-[10px] sm:text-xs font-bold px-2 py-0.5 rounded-full bg-purple-100 text-purple-800 dark:bg-purple-900/60 dark:text-purple-300">
-                      ✓ 9 Keys Active
-                    </span>
-                  )}
+              {isUnlocked && (
+                <div className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700/70 bg-slate-50/70 dark:bg-slate-800/40 flex items-center justify-between gap-2 text-xs">
+                  <span className="inline-flex items-center gap-2 font-medium text-emerald-700 dark:text-emerald-300">
+                    <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                    Default Access Active
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleDeactivateDefaultAccess}
+                    className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-200/80 hover:bg-slate-300 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
+                  >
+                    Deactivate
+                  </button>
                 </div>
+              )}
 
-                {isUnlocked ? (
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-purple-800 dark:text-purple-300">
-                    <p>
-                      9 built-in rotating keys are unlocked ({isUsingCustomKeys ? 'active as automatic backup after your custom keys' : 'active as primary pool'}).
-                    </p>
-                    <button
-                      type="button"
-                      onClick={handleLockSecretKey}
-                      className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-purple-200 dark:bg-purple-900/60 text-purple-900 dark:text-purple-200 hover:bg-purple-300 transition-colors shrink-0 cursor-pointer self-start sm:self-auto"
-                    >
-                      Lock / Deactivate
-                    </button>
-                  </div>
-                ) : (
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="password"
-                      value={secretKeyInput}
-                      onChange={(e) => setSecretKeyInput(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          handleUnlockSecretKey();
-                        }
-                      }}
-                      placeholder="Enter administrative passcode..."
-                      className="flex-1 px-3 py-2 text-xs sm:text-sm bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl focus:outline-none focus:ring-2 focus:ring-purple-500 font-mono"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => handleUnlockSecretKey()}
-                      disabled={!secretKeyInput.trim()}
-                      className="px-4 py-2 text-xs font-bold text-white bg-purple-600 hover:bg-purple-700 disabled:opacity-50 rounded-xl transition-colors cursor-pointer shrink-0"
-                    >
-                      Unlock 9 Keys
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              {/* Failover Engine Verification */}
+              {/* Connection & Backup Verification */}
               <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/30 border border-slate-200 dark:border-slate-800 space-y-2">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <Sparkles className="w-4 h-4 text-amber-500" />
                     <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
-                      Failover Engine Test
+                      Connection &amp; Backup Test
                     </span>
                   </div>
                   <button
@@ -1166,7 +1073,7 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
                     className="px-2.5 py-1 text-xs font-semibold rounded-lg bg-slate-200 dark:bg-slate-700 hover:bg-slate-300 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-200 transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                   >
                     <RefreshCw className={`w-3 h-3 ${isTestingFailover ? 'animate-spin' : ''}`} />
-                    Test Engine
+                    Test Connection
                   </button>
                 </div>
                 {failoverTestResult && (
@@ -1229,7 +1136,7 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
                 </div>
                 <ul className="text-xs text-slate-700 dark:text-slate-300 space-y-1 list-disc list-inside leading-relaxed">
                   <li>
-                    <strong>Uses ONLY your Paid Google key(s) below:</strong> Never falls back to or leaks into the 9 shared free built-in keys.
+                    <strong>Uses ONLY your Paid Google key(s) below:</strong> Strictly isolated to your own billed project and never mixes with Free Mode (₹0) keys.
                   </li>
                   <li>
                     <strong>Privacy Guarantee:</strong> Google Paid Tier sets <code className="font-mono font-semibold">Used to improve our products: No</code> so your dictation audio and radiology findings are not used for model training.
@@ -1276,8 +1183,8 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
                       50% Off Flex Mode (Default ON)
                     </label>
                     <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
-                      Runs <strong>6 of 7 models</strong> at half price via Gemini Interactions Flex (~10–40s wait, switchable to Instant anytime).{' '}
-                      <strong>Gemini Robotics ER-2</strong> and <strong>Live Stream</strong> automatically run in Instant Paid speed.
+                      Runs <strong>6 of 7 models</strong> at half price using Google&apos;s 50% Off Flex queue (~15–45s wait, switchable to Instant Speed anytime).{' '}
+                      <strong>Gemini Robotics ER-2</strong> and <strong>Live Dictation</strong> automatically run at Instant Speed.
                     </p>
                   </div>
                   <button
@@ -1311,12 +1218,12 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
                       Auto-Switch to Instant Paid if Flex is Busy
                     </label>
                     <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
-                      If the Flex queue takes too long or returns busy, automatically switch the report to Instant Paid speed without losing your recording.
+                      If the 50% Off Flex queue takes too long or returns busy, automatically switch the report to Instant Speed without losing your recording.
                     </p>
                   </div>
                   <button
-                    id="modal-paid-flex-fallback-toggle"
                     type="button"
+                    id="modal-paid-flex-fallback-toggle"
                     onClick={() => {
                       const next = !paidFlexFallback;
                       setPaidFlexFallbackToStandardEnabled(next);
@@ -1335,6 +1242,24 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
                     />
                   </button>
                 </div>
+
+                {/* Non-Stacking Flex vs Offline Queue Batch + ~75-85% Real Savings Clarity */}
+                <div className="p-4 rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/50 dark:bg-amber-950/20 space-y-2 text-xs">
+                  <div className="font-bold text-amber-950 dark:text-amber-200">
+                    Important: 50% Off Flex + Offline Queue Batch Do NOT Stack to 75% Off
+                  </div>
+                  <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
+                    Enabling both 50% Off Flex and Offline Queue Batch does not combine into a 75% discount — both are separate{' '}
+                    <strong>50%-off</strong> tiers (<strong>50% Off Flex</strong> = single fast-ish ~15–45s queue;{' '}
+                    <strong>Offline Queue Batch</strong> = background minutes–hours queue in Batch Mode, where switching back to Immediate Output gives instant/live results).
+                  </p>
+                  <div className="text-slate-700 dark:text-slate-300 leading-relaxed">
+                    <strong>How to actually save ~75–85% total:</strong>{' '}
+                    (1) Keep <strong>Silence Trim ON</strong> (₹0, trims 40–65% silent pauses before upload), (2) use{' '}
+                    <strong>50% Off Flex</strong> or <strong>Offline Queue Batch</strong>, (3) pick{' '}
+                    <strong>Gemini 3.8 Flash</strong> (~₹0.38/report vs ~₹0.77 on 4 Hydrogen), and (4) keep templates/custom instructions consistent (<strong>Repeat-Template Discount</strong>: Gemini 3+ automatically discounts repeated prompt text).
+                  </div>
+                </div>
               </div>
 
               {/* Live 2-Min Report Cost Table (Exact 7 Models) */}
@@ -1344,7 +1269,7 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
                     Estimated Cost per 2-Min Audio Report (All 7 Models)
                   </span>
                   <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
-                    6/7 Flex • 7/7 Async Batch
+                    6/7 Flex • 7/7 Offline Batch
                   </span>
                 </div>
                 <div className="overflow-x-auto">
@@ -1352,9 +1277,9 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
                     <thead>
                       <tr className="border-b border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400">
                         <th className="py-1.5 pr-2 font-bold">Model</th>
-                        <th className="py-1.5 px-2 font-bold">Instant Paid</th>
+                        <th className="py-1.5 px-2 font-bold">Instant Speed</th>
                         <th className="py-1.5 px-2 font-bold">50% Off Flex</th>
-                        <th className="py-1.5 pl-2 font-bold">50% Async Batch</th>
+                        <th className="py-1.5 pl-2 font-bold">50% Offline Batch</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200/70 dark:divide-slate-700/60">
@@ -1390,7 +1315,7 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
                                 </span>
                               ) : (
                                 <span className="text-[10px] font-sans font-semibold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-200">
-                                  Always Instant Paid
+                                  Always Instant Speed
                                 </span>
                               )}
                             </td>
@@ -1404,8 +1329,8 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
                   </table>
                 </div>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                  Estimates assume ~2 min dictation (~3,840 audio tokens + report output at ₹86/$).{' '}
-                  <strong>Gemini Robotics ER-2</strong> always runs Instant Paid for live single reports (supports 50% discount in Batch mode).
+                  Estimates assume ~2 min dictation (~3,840 audio tokens + report output at ₹{USD_TO_INR_BASE}/$ + 18% GST).{' '}
+                  <strong>Gemini Robotics ER-2</strong> always runs at Instant Speed for live single reports (supports 50% discount in Offline Batch mode).
                 </p>
               </div>
 
@@ -1466,153 +1391,35 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
 
           {tierMode === 'upi_gateway' && (
             <div className="space-y-5">
-              {/* Preset Selector */}
-              <div className="space-y-2">
-                <span className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  Choose Indian UPI Gateway Preset
-                </span>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  {upiPresets.map((preset) => {
-                    const isSelected = upiProviderId === preset.id;
-                    const isOpenRouter = preset.id === 'openrouter';
-                    return (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        onClick={() => handleSelectUpiPreset(preset.id)}
-                        className={`p-3 rounded-xl border text-left transition-all cursor-pointer space-y-1.5 ${
-                          isSelected
-                            ? isOpenRouter
-                              ? 'bg-emerald-50/80 dark:bg-emerald-950/35 border-emerald-500 ring-1 ring-emerald-500/40'
-                              : 'bg-teal-50/80 dark:bg-teal-950/35 border-teal-500 ring-1 ring-teal-500/40'
-                            : 'bg-slate-50/70 dark:bg-slate-800/40 border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600'
-                        }`}
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white leading-tight">
-                            {preset.displayName}
-                          </span>
-                          {isSelected && <Check className="w-4 h-4 text-teal-600 dark:text-teal-400 shrink-0" />}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-1">
-                          {preset.supportsBrowserAudio ? (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-900/60 dark:text-emerald-200">
-                              <Mic className="w-3 h-3" />
-                              Voice Audio + Text (6/7)
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 dark:bg-amber-900/60 dark:text-amber-200">
-                              <MicOff className="w-3 h-3" />
-                              Text / Notes / Templates / Q&amp;A Only
-                            </span>
-                          )}
-                          <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-200/70 dark:bg-slate-700/70 text-slate-700 dark:text-slate-200">
-                            {preset.id === 'aicredits'
-                              ? '₹50 UPI'
-                              : preset.id === 'airouter'
-                              ? '~$1 UPI'
-                              : preset.id === 'openrouter'
-                              ? 'upi.rozo.ai'
-                              : 'Custom CORS'}
-                          </span>
-                        </div>
-                        <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-snug">
-                          {preset.minTopUpSummary}
-                        </p>
-                      </button>
-                    );
-                  })}
+              {/* OpenRouter Voice Audio + Text Highlight */}
+              <div className="p-4 rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/70 dark:bg-emerald-950/30 text-xs text-emerald-950 dark:text-emerald-200 space-y-2">
+                <div className="font-bold text-xs sm:text-sm flex items-center gap-2">
+                  <Mic className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  <span>OpenRouter (UPI via upi.rozo.ai) — Voice Audio + Text Supported</span>
                 </div>
-              </div>
-
-              {/* Highlight OpenRouter Audio Rules OR Text-Only Warning OR Custom CORS Warning */}
-              <div
-                className={`p-3.5 rounded-xl border text-xs space-y-1.5 ${
-                  draftUpiPreset.supportsBrowserAudio
-                    ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200'
-                    : 'bg-amber-50/70 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200'
-                }`}
-              >
-                <div className="font-bold flex items-center gap-1.5">
-                  {draftUpiPreset.supportsBrowserAudio ? (
-                    <Mic className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                  ) : (
-                    <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-                  )}
-                  <span>
-                    {draftUpiPreset.supportsBrowserAudio
-                      ? 'Voice Audio + Text Enabled (Keep Silence Trim ON • Max 14.5 MB • Excludes Robotics ER-2)'
-                      : 'Text, Pasted Notes, .txt/.docx, Image Templates, QA & Q&A Only — Mic Recording Blocked'}
-                  </span>
-                </div>
-                <p className="leading-relaxed opacity-95">{draftUpiPreset.audioLimitationReason}</p>
-                <p className="text-[11px] opacity-90">
-                  <strong>Pricing &amp; Retention:</strong> {draftUpiPreset.pricingOverheadNote} • {draftUpiPreset.privacyRetentionNote}
+                <p className="leading-relaxed">
+                  Supports direct browser <strong>Voice Audio + Text</strong> on <strong>6/7 models</strong> (
+                  <em>Gemini 4 Hydrogen, Gemini 3.8 Flash, 3.6 Flash, 3 Flash Preview, 3.5 Flash, 3.5 Flash Lite</em> — excludes{' '}
+                  <strong>Gemini Robotics ER-2 Preview</strong>). Keep <strong>Silence Trim ON</strong> so recordings stay within{' '}
+                  <strong>{(UPI_GATEWAY_MAX_INLINE_BYTES / (1024 * 1024)).toFixed(1)} MB</strong>.
                 </p>
-                {draftUpiPreset.corsWarning && (
-                  <p className="text-[11px] font-semibold text-rose-700 dark:text-rose-300">
-                    CORS Warning: {draftUpiPreset.corsWarning}
-                  </p>
-                )}
+                <p className="text-[11px] opacity-90">
+                  <strong>Fees &amp; Limits:</strong> Top-ups via <code className="font-mono">upi.rozo.ai</code> carry ~11.3% combined bridge fees (+10% on 3.8 Flash) and do not include Google&apos;s 50% Off Flex or Offline Queue Batch tiers.
+                </p>
               </div>
 
-              {/* Explicit velona.in Exclusion Note */}
-              <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/40 text-xs text-slate-600 dark:text-slate-300 flex items-start gap-2">
-                <AlertCircle className="w-4 h-4 text-slate-500 shrink-0 mt-0.5" />
-                <div>
-                  <strong className="text-slate-800 dark:text-slate-100">Why velona.in is excluded:</strong>{' '}
-                  <code className="font-mono">velona.in</code> blocks browser CORS requests without a backend proxy server, and this dictation tool runs 100% locally in your browser with zero backend proxy.
-                </div>
-              </div>
-
-              {/* Gateway Endpoint & API Key Form */}
+              {/* Clean OpenRouter API Key Form (No Custom Base URL Textbox) */}
               <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900/40 space-y-3">
-                {upiProviderId === 'custom_openai' && (
-                  <div>
-                    <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
-                      Gateway Label (Optional)
-                    </label>
-                    <input
-                      type="text"
-                      value={upiCustomDisplayName}
-                      onChange={(e) => setUpiCustomDisplayName(e.target.value)}
-                      placeholder="e.g. Clinic OpenAI Gateway"
-                      className="w-full px-3 py-2 text-xs sm:text-sm bg-slate-50 dark:bg-slate-800/60 border border-slate-300 dark:border-slate-700 rounded-xl focus:outline-none focus:ring-2 focus:ring-teal-500"
-                    />
-                  </div>
-                )}
-
                 <div>
                   <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
-                    Gateway Base URL
-                  </label>
-                  <div className="relative">
-                    <Globe className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                    <input
-                      type="url"
-                      value={upiBaseUrl}
-                      onChange={(e) => setUpiBaseUrl(e.target.value)}
-                      readOnly={upiProviderId !== 'custom_openai'}
-                      placeholder="https://openrouter.ai/api/v1"
-                      className={`w-full pl-9 pr-3 py-2 text-xs sm:text-sm border border-slate-300 dark:border-slate-700 rounded-xl font-mono focus:outline-none focus:ring-2 focus:ring-teal-500 ${
-                        upiProviderId !== 'custom_openai'
-                          ? 'bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 cursor-not-allowed'
-                          : 'bg-slate-50 dark:bg-slate-800/60 text-slate-900 dark:text-slate-100'
-                      }`}
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
-                    Gateway API Key
+                    OpenRouter API Key (sk-or-v1-...)
                   </label>
                   <div className="relative">
                     <input
                       type={showUpiKeyInput ? 'text' : 'password'}
                       value={upiApiKeyInput}
                       onChange={(e) => setUpiApiKeyInput(e.target.value)}
-                      placeholder={`Paste your ${draftUpiPreset.displayName} API key`}
+                      placeholder="sk-or-v1-..."
                       className="w-full px-3.5 py-2.5 pr-10 text-xs sm:text-sm bg-slate-50 dark:bg-slate-800/60 border border-slate-300 dark:border-slate-700 rounded-xl focus:outline-none focus:ring-2 focus:ring-teal-500 font-mono"
                     />
                     <button
@@ -1642,7 +1449,7 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
                     className="px-3.5 py-2 text-xs font-semibold rounded-xl bg-teal-600 hover:bg-teal-700 text-white transition-colors flex items-center gap-1.5 cursor-pointer shadow-xs"
                   >
                     <CheckCircle2 className="w-3.5 h-3.5" />
-                    Save &amp; Activate Gateway
+                    Save &amp; Activate
                   </button>
                   <button
                     type="button"
@@ -1651,16 +1458,14 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
                   >
                     Clear
                   </button>
-                  {draftUpiPreset.docsUrl && (
-                    <a
-                      href={draftUpiPreset.docsUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="ml-auto inline-flex items-center gap-1 text-xs font-semibold text-blue-600 dark:text-blue-400 underline"
-                    >
-                      Docs <ExternalLink className="w-3 h-3" />
-                    </a>
-                  )}
+                  <a
+                    href="https://openrouter.ai/settings/keys"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="ml-auto inline-flex items-center gap-1 text-xs font-semibold text-blue-600 dark:text-blue-400 underline"
+                  >
+                    OpenRouter Keys <ExternalLink className="w-3 h-3" />
+                  </a>
                 </div>
 
                 {upiTestResult && (
@@ -1680,17 +1485,17 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
                       )}
                       {upiTestResult.corsBlocked && (
                         <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-200 text-rose-900 font-bold">
-                          CORS Blocked
+                          Browser Connection Blocked
                         </span>
                       )}
                       {upiTestResult.authFailed && (
                         <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-200 text-rose-900 font-bold">
-                          Auth Failed
+                          Key Not Accepted
                         </span>
                       )}
                       {upiTestResult.balanceLow && (
                         <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-200 text-amber-900 font-bold">
-                          Top Up UPI Balance (402)
+                          Add OpenRouter Credits (Empty Balance)
                         </span>
                       )}
                     </div>
@@ -1710,30 +1515,89 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
                 )}
               </div>
 
+              {/* Interactive Step-by-Step UPI via upi.rozo.ai Guide */}
+              <div className="p-4 rounded-xl border border-teal-200 dark:border-teal-800/70 bg-teal-50/40 dark:bg-teal-950/20 space-y-2.5">
+                <button
+                  type="button"
+                  onClick={() => setShowOpenRouterSteps((v) => !v)}
+                  className="w-full flex items-center justify-between text-left cursor-pointer"
+                >
+                  <div className="flex items-center gap-2">
+                    <BookOpen className="w-4 h-4 text-teal-600 dark:text-teal-400 shrink-0" />
+                    <span className="text-xs sm:text-sm font-bold text-teal-950 dark:text-teal-200">
+                      Step-by-Step UPI Top-Up Guide via upi.rozo.ai
+                    </span>
+                  </div>
+                  {showOpenRouterSteps ? (
+                    <ChevronUp className="w-4 h-4 text-teal-600" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-teal-600" />
+                  )}
+                </button>
+                {showOpenRouterSteps && (
+                  <ol className="space-y-1.5 text-xs text-slate-700 dark:text-slate-300 pt-1 list-decimal list-inside leading-relaxed">
+                    <li>
+                      Open{' '}
+                      <a
+                        href="https://openrouter.ai"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 font-bold text-blue-600 dark:text-blue-400 underline"
+                      >
+                        openrouter.ai <ExternalLink className="w-3 h-3" />
+                      </a>{' '}
+                      and create/sign in to your account.
+                    </li>
+                    <li>
+                      Go to <strong>Credits → Add Credits</strong>, enter an amount (e.g., <strong>$5</strong>), pick{' '}
+                      <strong>Crypto / Coinbase</strong>, and copy the generated Coinbase top-up link.
+                    </li>
+                    <li>
+                      Open{' '}
+                      <a
+                        href="https://upi.rozo.ai"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 font-bold text-blue-600 dark:text-blue-400 underline"
+                      >
+                        upi.rozo.ai <ExternalLink className="w-3 h-3" />
+                      </a>
+                      , paste that Coinbase link, verify OTP if asked, and pay using <strong>GPay, PhonePe, Paytm, or BHIM UPI</strong>.
+                    </li>
+                    <li>
+                      Once credits arrive in OpenRouter, visit <strong>Settings → Keys → Create API Key</strong> and copy your{' '}
+                      <code className="font-mono">sk-or-v1-...</code> key.
+                    </li>
+                    <li>
+                      Paste the <code className="font-mono">sk-or-v1-...</code> key above, click <strong>Test Connection</strong>, then{' '}
+                      <strong>Save &amp; Activate</strong>.
+                    </li>
+                    <li>
+                      Keep <strong>Silence Trim ON</strong> in the main Settings Bar (keeps files well under{' '}
+                      <strong>14.5 MB</strong>) and pick <strong>Gemini 4 Hydrogen</strong> or <strong>Gemini 3.8 Flash</strong>.
+                    </li>
+                  </ol>
+                )}
+              </div>
+
               {/* Visual Model Support Matrix (Exact 7 Models) */}
               <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-800/40 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-bold text-slate-800 dark:text-slate-100">
-                    Model Compatibility on {draftUpiPreset.displayName}
+                    Model Compatibility on OpenRouter (UPI)
                   </span>
-                  <span
-                    className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                      draftUpiPreset.supportsBrowserAudio
-                        ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
-                        : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-200'
-                    }`}
-                  >
-                    {draftUpiPreset.supportsBrowserAudio ? 'Voice Audio + Text' : 'Text / Notes / Templates / Q&A Only'}
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
+                    Voice Audio + Text (6/7 Models)
                   </span>
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   {AVAILABLE_MODELS.map((m) => {
-                    const supported = isUpiGatewayModelSupported(m.value, draftUpiConfig);
-                    const reason = supported ? null : getUpiGatewayUnsupportedModelReason(m.value, draftUpiConfig);
+                    const supported = isUpiGatewayModelSupported(m.value, draftOpenRouterConfig);
+                    const reason = supported ? null : getUpiGatewayUnsupportedModelReason(m.value, draftOpenRouterConfig);
                     return (
                       <span
                         key={m.value}
-                        title={reason || `${m.label} supported on ${draftUpiPreset.displayName}`}
+                        title={reason || `${m.label} supports Voice Audio + Text on OpenRouter`}
                         className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold border ${
                           supported
                             ? 'bg-emerald-50 text-emerald-800 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-200 dark:border-emerald-800/70'
@@ -1754,7 +1618,8 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
           <div className="p-3 rounded-xl bg-slate-100/70 dark:bg-slate-800/40 border border-slate-200/80 dark:border-slate-700/60 flex items-start gap-2.5 text-xs text-slate-500 dark:text-slate-400">
             <ShieldCheck className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
             <div>
-              <span className="font-semibold text-slate-700 dark:text-slate-300">Privacy &amp; Clinical Note:</span> Custom keys remain in browser <code className="font-mono text-[11px]">localStorage</code> (and your personal Google Drive if connected) and are sent directly to Google Gemini.
+              <span className="font-semibold text-slate-700 dark:text-slate-300">Privacy &amp; Clinical Note:</span> Custom keys remain privately on this device in your browser (and your personal Google Drive if connected) and are sent directly to{' '}
+              <strong>{tierMode === 'upi_gateway' ? 'OpenRouter' : 'Google Gemini'}</strong>.
             </div>
           </div>
         </div>

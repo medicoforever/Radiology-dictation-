@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -7,20 +8,29 @@ import {
   DEFAULT_SELECTED_MODEL,
   LIVE_DICTATION_MODELS,
   ROBOTICS_SYSTEM_INSTRUCTION,
+  ROUTING_POLICY_FIELD_LABEL,
+  ROUTING_POLICY_LABELS,
+  USD_TO_INR_BASE,
+  USD_TO_INR_WITH_GST,
   getEstimatedCostPer2MinInr,
   supportsBatchServiceTier,
   supportsFlexServiceTier,
 } from '../constants';
 import { safeLocalStorage } from '../services/storageService';
 import {
+  BUILTIN_VAULT_STORAGE_KEY,
   PAID_BATCH_JOBS_STORAGE_KEY,
+  SECRET_BUILTIN_KEYS_UNLOCKED_KEY,
+  deriveKeyBytes,
   executeWithApiKeyFailover,
   getApiKeyFingerprint,
   getApiKeyTierMode,
   getCandidateKeysForOperation,
   getDefaultApiKeys,
+  getPrimaryDefaultApiKey,
   getRandomAIClient,
   getRawCandidateKeyPools,
+  getSecondaryDefaultApiKeys,
   getStoredPaidBatchJob,
   getStoredPaidBatchJobs,
   getTotalActiveApiKeyCount,
@@ -32,6 +42,7 @@ import {
   removeStoredPaidBatchJob,
   resetApiKeyHealthState,
   setApiKeyTierMode,
+  setModelFallbackPolicy,
   setPaidFlexFallbackToStandardEnabled,
   setPaidFlexModeEnabled,
   setUserApiKeys,
@@ -42,21 +53,19 @@ import {
   callGenerateContentRawWithOptimalThinking,
   callInteractionsWithFlex,
   cancelGeminiBatchJob,
-  continueAudioDictation,
   downloadGeminiBatchResults,
+  executeWithFreeTierModelFallbackMeta,
   generateContentWithJsonFallbackMeta,
   mergeDictatedFindingsWithTemplate,
-  modifyFindingWithAudio,
-  modifyReportWithAudio,
   pollGeminiBatchJob,
   processAudio,
   processLiveAudioChunk,
   resolveApiTargetModel,
   sendChatMessageWithFailover,
   submitGeminiBatchJob,
-  transcribeAudioForPrompt,
 } from '../services/geminiService';
 import {
+  UPI_GATEWAY_CONFIG_KEY,
   UPI_GATEWAY_MAX_INLINE_BYTES,
   UPI_GATEWAY_PRESETS,
   UpiGatewayError,
@@ -64,6 +73,7 @@ import {
   canUpiGatewayHandleInputs,
   clearUpiGatewayConfig,
   deriveAudioFormat,
+  getUpiGatewayConfig,
   getUpiGatewayPresetList,
   getUpiGatewaySupportedModels,
   isUpiGatewayModelSupported,
@@ -158,6 +168,16 @@ function collectLiveSourceFiles(repoRoot: string): string[] {
 }
 
 test('exact 7-model invariant, Flex/Batch capability helpers, and 2-min INR cost estimators', () => {
+  assert.equal(USD_TO_INR_BASE, 93);
+  assert.equal(USD_TO_INR_WITH_GST, 93 * 1.18);
+  assert.equal(ROUTING_POLICY_FIELD_LABEL, 'Backup Model Switching');
+  assert.equal(ROUTING_POLICY_LABELS.top_and_medium.optionLabel, 'Auto Switch (Use Any Backup When Busy)');
+  assert.equal(
+    ROUTING_POLICY_LABELS.top_only.optionLabel,
+    'Chosen Model + Best 2 Backups (4 Hydrogen & 3.8 Flash)'
+  );
+  assert.equal(ROUTING_POLICY_LABELS.selected_only.optionLabel, 'Never Switch (Stay on Chosen Model Only)');
+
   assert.equal(AVAILABLE_MODELS.length, 7);
   assert.equal(LIVE_DICTATION_MODELS.length, 7);
   assert.deepEqual(
@@ -216,6 +236,8 @@ test('exact 7-model invariant, Flex/Batch capability helpers, and 2-min INR cost
       assert.equal(flexCost.inrPer2Min, stdCost.inrPer2Min);
       assert.ok(flexCost.fallbackNote && flexCost.fallbackNote.toLowerCase().includes('standard'));
       assert.equal(upiCost.supportsRequestedTier, false);
+      assert.match(upiCost.plainEnglishSummary, /OpenRouter \(UPI\)/);
+      assert.equal(/AICredits|AIRouter/i.test(upiCost.plainEnglishSummary), false);
     } else {
       assert.equal(flexCost.supportsRequestedTier, true);
       assert.ok(
@@ -223,11 +245,13 @@ test('exact 7-model invariant, Flex/Batch capability helpers, and 2-min INR cost
         `Expected 50% flex discount for ${m}`
       );
       assert.equal(upiCost.supportsRequestedTier, true);
+      assert.match(upiCost.discountLabel, /Voice Audio \+ Text/i);
+      assert.match(upiCost.plainEnglishSummary, /14\.5 MB/);
     }
   }
 });
 
-test('zero-exclusion filesystem check: no 3.1-pro (outside resolveApiTargetModel), carbon/argon/neon, cloudProxy, firestore billing, razorpay SDK, or functions/', () => {
+test('zero-exclusion & zero-leak filesystem check across live TS/TSX source files', () => {
   const repoRoot = path.resolve('.');
   const forbiddenRootEntries = [
     'functions',
@@ -270,7 +294,20 @@ test('zero-exclusion filesystem check: no 3.1-pro (outside resolveApiTargetModel
       false,
       `Forbidden firestore reference in ${rel}`
     );
-    // No Razorpay SDK / Cloud Wallet integration (only non-code prose explaining external gateway checkout like "Razorpay UPI" may appear)
+    // No plaintext vault passcode, static salt, removed UPI gateways, velona, or stale routing/UI jargon
+    assert.equal(/\b1198\b/.test(content), false, `Plaintext passcode leak in ${rel}`);
+    assert.equal(/cmFkZG9jX3NhbHRfMTE5OF9zZWM=|KEY_SALT/.test(content), false, `Static vault salt leak in ${rel}`);
+    assert.equal(
+      /aicredits|airouter|custom_openai|velona/i.test(content),
+      false,
+      `Removed UPI provider or velona reference in ${rel}`
+    );
+    assert.equal(
+      /9\s+built-in|Built-In\s+9-Key|Secret\s+Keys|secret\s+key|secret\s+code|Backup\s+Model\s+Routing|Auto\s+\(Top\s+\+\s+Backup\)|Riley\s+Brown|Zero-Read/i.test(content),
+      false,
+      `Stale secret/jargon leak in ${rel}`
+    );
+    // No Razorpay SDK / Cloud Wallet integration
     lines.forEach((line, idx) => {
       if (/razorpay/i.test(line)) {
         assert.equal(
@@ -287,7 +324,7 @@ test('zero-exclusion filesystem check: no 3.1-pro (outside resolveApiTargetModel
       if (/gemini-3\.1-pro|Gemini\s+3\.1\s+Pro/i.test(line)) {
         assert.equal(rel, 'services/geminiService.ts', `Unexpected 3.1-pro reference at ${rel}:${idx + 1}: ${line}`);
         assert.ok(
-          idx + 1 >= 235 && idx + 1 <= 260,
+          idx + 1 >= 235 && idx + 1 <= 265,
           `3.1-pro in services/geminiService.ts must only be inside resolveApiTargetModel migration (got line ${idx + 1})`
         );
       }
@@ -295,7 +332,7 @@ test('zero-exclusion filesystem check: no 3.1-pro (outside resolveApiTargetModel
   }
 });
 
-test('strict Paid Mode key pool isolation: excludes all 9 built-in keys and uses custom Paid keys only', async () => {
+test('strict Paid Mode key pool isolation: excludes all built-in keys and uses custom Paid keys only', async () => {
   const prevWindow = (globalThis as any).window;
   const prevFetch = globalThis.fetch;
   const mockEnv = createMockBrowserEnv();
@@ -313,7 +350,7 @@ test('strict Paid Mode key pool isolation: excludes all 9 built-in keys and uses
     assert.equal(isBuiltinKeysUnlocked(), true);
     assert.equal(getDefaultApiKeys().length, 9);
 
-    // Even with 9 built-in keys unlocked, Paid Mode exposes 0 candidate keys when no custom Paid key exists
+    // Even with vault unlocked, Paid Mode exposes 0 candidate keys when no custom Paid key exists
     const emptyPools = getRawCandidateKeyPools('gemini-4-hydrogen');
     assert.deepEqual(emptyPools, { customKeys: [], builtinKeys: [] });
     assert.equal(getTotalActiveApiKeyCount(), 0);
@@ -322,7 +359,7 @@ test('strict Paid Mode key pool isolation: excludes all 9 built-in keys and uses
     assert.deepEqual(emptyCandidates.candidateKeys, []);
     assert.equal(emptyCandidates.totalActiveKeys, 0);
     assert.equal(emptyCandidates.hasBuiltinBackup, false);
-    assert.throws(() => getRandomAIClient(), /Paid Mode is active, but no Paid Gemini API key/);
+    assert.throws(() => getRandomAIClient(), /Paid Google Key is active, but no paid key is saved/);
 
     let fetchCalls = 0;
     globalThis.fetch = (async () => {
@@ -332,11 +369,11 @@ test('strict Paid Mode key pool isolation: excludes all 9 built-in keys and uses
 
     await assert.rejects(
       () => processAudio(makeTinyOggBlob(), 'gemini-4-hydrogen'),
-      /Paid Mode is active, but no Paid Gemini API key/
+      /Paid Google Key is active, but no paid key is saved/
     );
     await assert.rejects(
       () => executeWithApiKeyFailover(async () => 'never', { selectedModel: 'gemini-4-hydrogen' }),
-      /Paid Mode is active, but no Paid Gemini API key/
+      /Paid Google Key is active, but no paid key is saved/
     );
     assert.equal(fetchCalls, 0);
 
@@ -801,10 +838,13 @@ test('Paid Async Batch (submit, poll, download, cancel): inline + >14.5MB JSONL 
     // If pinned keyA is removed, poll & download fail fast without calling fetch
     setUserApiKeys([keyB]);
     calls.length = 0;
-    await assert.rejects(() => pollGeminiBatchJob('batches/batch_inline_001'), /no longer saved in 'API Keys'/);
+    await assert.rejects(
+      () => pollGeminiBatchJob('batches/batch_inline_001'),
+      /missing from Billing & API Keys|no longer saved in Billing & API Keys/
+    );
     await assert.rejects(
       () => downloadGeminiBatchResults('files/batch_results_001', { jobName: 'batches/batch_inline_001' }),
-      /no longer saved in 'API Keys'/
+      /missing from Billing & API Keys|no longer saved in Billing & API Keys/
     );
     assert.equal(calls.length, 0);
 
@@ -913,7 +953,7 @@ test('Paid Async Batch (submit, poll, download, cancel): inline + >14.5MB JSONL 
   }
 });
 
-test('upiGatewayService + geminiService: excludes velona, routes openrouter inline audio <=14.5MB (ogg/wav) as input_audio on 4-hydrogen/3.8-flash (rejects robotics), and rejects browser audio on aicredits (6/7) & airouter (5/7) while running text/template/chat', async () => {
+test('upiGatewayService + geminiService: enforces OpenRouter-only preset, inline audio <=14.5MB (ogg/wav) on 6/7 models, rejects Robotics & >14.5MB upfront, cleans legacy providers, and runs text/template/chat', async () => {
   const prevWindow = (globalThis as any).window;
   const prevFetch = globalThis.fetch;
   const mockEnv = createMockBrowserEnv();
@@ -922,26 +962,31 @@ test('upiGatewayService + geminiService: excludes velona, routes openrouter inli
   try {
     resetApiKeyHealthState();
 
-    // 1) Preset exclusions & exact model coverage
-    assert.equal('velona' in UPI_GATEWAY_PRESETS, false);
+    // 1) OpenRouter-only preset & exact 6/7 model coverage
+    assert.deepEqual(Object.keys(UPI_GATEWAY_PRESETS), ['openrouter']);
     const presetIds = getUpiGatewayPresetList().map((p) => p.id);
-    assert.deepEqual(presetIds, ['openrouter', 'aicredits', 'airouter', 'custom_openai']);
-    for (const p of getUpiGatewayPresetList()) {
-      assert.equal(p.id.includes('velona'), false);
-      assert.equal(p.baseUrl.includes('velona'), false);
-    }
+    assert.deepEqual(presetIds, ['openrouter']);
+    assert.equal(UPI_GATEWAY_PRESETS.openrouter.supportsBrowserAudio, true);
+    assert.equal(UPI_GATEWAY_PRESETS.openrouter.displayName, 'OpenRouter (UPI)');
     assert.equal(UPI_GATEWAY_MAX_INLINE_BYTES, Math.floor(14.5 * 1024 * 1024));
 
-    assert.equal(UPI_GATEWAY_PRESETS.openrouter.supportsBrowserAudio, true);
-    assert.equal(UPI_GATEWAY_PRESETS.aicredits.supportsBrowserAudio, false);
-    assert.equal(UPI_GATEWAY_PRESETS.airouter.supportsBrowserAudio, false);
+    const openRouterConfig = {
+      providerId: 'openrouter' as const,
+      baseUrl: 'https://openrouter.ai/api/v1',
+      apiKey: 'sk-or-123456',
+    };
+    assert.equal(getUpiGatewaySupportedModels(openRouterConfig).length, 6);
+    assert.equal(isUpiGatewayModelSupported('gemini-robotics-er-2-preview', openRouterConfig), false);
+    assert.equal(isUpiGatewayModelSupported('gemini-4-hydrogen', openRouterConfig), true);
+    assert.equal(isUpiGatewayModelSupported('gemini-3.8-flash', openRouterConfig), true);
 
-    assert.equal(getUpiGatewaySupportedModels({ providerId: 'openrouter', baseUrl: 'https://openrouter.ai/api/v1', apiKey: 'sk-or-123456' }).length, 6);
-    assert.equal(getUpiGatewaySupportedModels({ providerId: 'aicredits', baseUrl: 'https://api.aicredits.in/v1', apiKey: 'sk-ac-123456' }).length, 6);
-    assert.equal(getUpiGatewaySupportedModels({ providerId: 'airouter', baseUrl: 'https://api.airouter.in/v1', apiKey: 'sk-ar-123456' }).length, 5);
-    assert.equal(isUpiGatewayModelSupported('gemini-robotics-er-2-preview', { providerId: 'openrouter', baseUrl: 'https://openrouter.ai/api/v1', apiKey: 'sk-or-123456' }), false);
-    assert.equal(isUpiGatewayModelSupported('gemini-3-flash-preview', { providerId: 'airouter', baseUrl: 'https://api.airouter.in/v1', apiKey: 'sk-ar-123456' }), false);
-    assert.equal(isUpiGatewayModelSupported('gemini-3-flash-preview', { providerId: 'aicredits', baseUrl: 'https://api.aicredits.in/v1', apiKey: 'sk-ac-123456' }), true);
+    // Storage cleanup strips removed legacy providers while preserving valid openrouter config
+    mockEnv.localMap.set(
+      UPI_GATEWAY_CONFIG_KEY,
+      JSON.stringify({ providerId: 'aicredits', baseUrl: 'https://api.aicredits.in/v1', apiKey: 'sk-legacy' })
+    );
+    safeLocalStorage.validateAndCleanStorage();
+    assert.equal(mockEnv.localMap.has(UPI_GATEWAY_CONFIG_KEY), false);
 
     assert.equal(deriveAudioFormat('audio/ogg; codecs=opus'), 'ogg');
     assert.equal(deriveAudioFormat('audio/wav'), 'wav');
@@ -953,20 +998,51 @@ test('upiGatewayService + geminiService: excludes velona, routes openrouter inli
       baseUrl: 'https://openrouter.ai/api/v1',
       apiKey: 'sk-or-test-key-123456',
     });
+    safeLocalStorage.validateAndCleanStorage();
+    assert.equal(getUpiGatewayConfig().providerId, 'openrouter');
 
-    const openRouterCalls: Array<{ url: string; body: any; auth: string }> = [];
+    const openRouterCalls: Array<{ method: string; url: string; body?: any; auth: string }> = [];
     globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      const method = (init?.method || 'GET').toUpperCase();
       const headers = (init?.headers || {}) as Record<string, string>;
       const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-      openRouterCalls.push({ url: String(url), body, auth: headers.Authorization || '' });
-      return new Response(
-        JSON.stringify({
-          choices: [{ message: { content: JSON.stringify({ findings: ['BOLD::OpenRouter audio ok.'] }) } }],
-        }),
-        { status: 200 }
-      );
+      openRouterCalls.push({ method, url: String(url), body, auth: headers.Authorization || '' });
+
+      if (method === 'GET' && String(url).endsWith('/models')) {
+        const rows = [
+          'google/gemini-4-hydrogen',
+          'google/gemini-3.8-flash',
+          'google/gemini-3.6-flash',
+          'google/gemini-3-flash-preview',
+          'google/gemini-3.5-flash',
+          'google/gemini-3.5-flash-lite',
+        ].map((id) => ({ id }));
+        return new Response(JSON.stringify({ data: rows }), { status: 200 });
+      }
+      if (method === 'POST' && String(url).endsWith('/chat/completions')) {
+        const msgText = JSON.stringify(body?.messages || '');
+        const hasAudio = msgText.includes('input_audio');
+        const reply = hasAudio
+          ? JSON.stringify({ findings: ['BOLD::OpenRouter audio ok.'] })
+          : msgText.includes('findings') || msgText.includes('template') || msgText.includes('Clinical')
+          ? JSON.stringify({ findings: ['BOLD::OpenRouter text report ok.', 'IMPRESSION:###Normal text note.'] })
+          : 'Follow-up chat answer from OpenRouter.';
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: reply } }] }),
+          { status: 200 }
+        );
+      }
+      throw new Error(`Unexpected OpenRouter fetch ${method} ${url}`);
     }) as any;
 
+    const conn = await testUpiGatewayConnection();
+    assert.equal(conn.ok, true);
+    assert.equal(conn.audioSupported, true);
+    assert.equal(conn.matchedAppModels.length, 6);
+    assert.match(conn.message, /6\/7 models ready/i);
+    assert.equal(/aicredits|airouter|velona/i.test(conn.message), false);
+
+    openRouterCalls.length = 0;
     const oggOut = await processAudio(makeTinyOggBlob(128), 'gemini-4-hydrogen');
     assert.deepEqual(Array.from(oggOut), ['BOLD::OpenRouter audio ok.']);
     const wavOut = await processAudio(makeTinyWavBlob(128), 'gemini-3.8-flash');
@@ -1012,107 +1088,32 @@ test('upiGatewayService + geminiService: excludes velona, routes openrouter inli
       () => processAudio(oversizedBlob, 'gemini-4-hydrogen'),
       (err: any) => err instanceof UpiGatewayError && /14\.5 MB/i.test(err.plainEnglishMessage)
     );
+    const liveRoboticsBlocked = await processLiveAudioChunk(makeTinyOggBlob(64), 'gemini-robotics-er-2-preview');
+    assert.ok(liveRoboticsBlocked.error && /Robotics/i.test(liveRoboticsBlocked.error));
     assert.equal(openRouterCalls.length, 0);
 
-    // 3) aicredits (6/7) & airouter (5/7): reject browser audio upfront cleanly with UpiGatewayError while succeeding on text/template/chat calls
-    for (const provider of [
-      { id: 'aicredits' as const, baseUrl: 'https://api.aicredits.in/v1', expectedModels: 6 },
-      { id: 'airouter' as const, baseUrl: 'https://api.airouter.in/v1', expectedModels: 5 },
-    ]) {
-      saveUpiGatewayConfig({
-        providerId: provider.id,
-        baseUrl: provider.baseUrl,
-        apiKey: `sk-${provider.id}-test-9999`,
-      });
+    // Text / Template / Chat calls succeed cleanly on OpenRouter /chat/completions
+    const textMeta = await generateContentWithJsonFallbackMeta('gemini-4-hydrogen', [
+      { text: 'Format clinical note: Normal brain.' },
+    ]);
+    assert.equal(textMeta.winningModel, 'gemini-4-hydrogen');
+    assert.ok(textMeta.text.includes('OpenRouter text report ok'));
 
-      const gwCalls: Array<{ method: string; url: string; body?: any }> = [];
-      globalThis.fetch = (async (url: string, init?: RequestInit) => {
-        const method = (init?.method || 'GET').toUpperCase();
-        const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-        gwCalls.push({ method, url: String(url), body });
+    const merged = await mergeDictatedFindingsWithTemplate(
+      ['BOLD::Small hepatic cyst.'],
+      { name: 'USG Abdomen', lines: ['USG ABDOMEN', 'Liver normal.', 'IMPRESSION:###Normal.'] },
+      'gemini-3.8-flash'
+    );
+    assert.ok(merged.length >= 1);
 
-        if (method === 'GET' && String(url).endsWith('/models')) {
-          const allGoogleRows = [
-            'google/gemini-4-hydrogen',
-            'google/gemini-3.8-flash',
-            'google/gemini-3.6-flash',
-            ...(provider.id === 'aicredits' ? ['google/gemini-3-flash-preview'] : []),
-            'google/gemini-3.5-flash',
-            'google/gemini-3.5-flash-lite',
-          ].map((id) => ({ id }));
-          return new Response(JSON.stringify({ data: allGoogleRows }), { status: 200 });
-        }
-        if (method === 'POST' && String(url).endsWith('/chat/completions')) {
-          const msgText = JSON.stringify(body?.messages || '');
-          const reply = msgText.includes('findings') || msgText.includes('template') || msgText.includes('Clinical')
-            ? JSON.stringify({ findings: ['BOLD::Gateway text report ok.', 'IMPRESSION:###Normal text note.'] })
-            : 'Follow-up chat answer from gateway.';
-          return new Response(
-            JSON.stringify({ choices: [{ message: { content: reply } }] }),
-            { status: 200 }
-          );
-        }
-        throw new Error(`Unexpected ${provider.id} fetch ${method} ${url}`);
-      }) as any;
+    const chatRes = await sendChatMessageWithFailover(null, 'Summarize key finding.', 'gemini-4-hydrogen');
+    assert.equal(chatRes.text, 'Follow-up chat answer from OpenRouter.');
+    assert.equal(chatRes.activeModel, 'gemini-4-hydrogen');
 
-      const conn = await testUpiGatewayConnection();
-      assert.equal(conn.ok, true);
-      assert.equal(conn.audioSupported, false);
-      assert.equal(conn.matchedAppModels.length, provider.expectedModels);
-
-      // Zero fetch calls for every audio entrypoint
-      gwCalls.length = 0;
-      await assert.rejects(
-        () => processAudio(makeTinyOggBlob(64), 'gemini-4-hydrogen'),
-        (err: any) => err instanceof UpiGatewayError && err.isNonRetryable === true
-      );
-      await assert.rejects(
-        () => continueAudioDictation('Prior line.', makeTinyOggBlob(64), undefined, 'gemini-4-hydrogen'),
-        (err: any) => err instanceof UpiGatewayError && err.isNonRetryable === true
-      );
-      await assert.rejects(
-        () => modifyFindingWithAudio('Prior finding.', makeTinyOggBlob(64), undefined, 'gemini-4-hydrogen'),
-        (err: any) => err instanceof UpiGatewayError && err.isNonRetryable === true
-      );
-      await assert.rejects(
-        () => modifyReportWithAudio(['Prior finding.'], makeTinyOggBlob(64), 'gemini-4-hydrogen'),
-        (err: any) => err instanceof UpiGatewayError && err.isNonRetryable === true
-      );
-      await assert.rejects(
-        () => transcribeAudioForPrompt(makeTinyOggBlob(64), 'gemini-4-hydrogen'),
-        (err: any) => err instanceof UpiGatewayError && err.isNonRetryable === true
-      );
-      await assert.rejects(
-        () => sendChatMessageWithFailover(null, makeTinyOggBlob(64), 'gemini-4-hydrogen'),
-        (err: any) => err instanceof UpiGatewayError && err.isNonRetryable === true
-      );
-      const liveBlocked = await processLiveAudioChunk(makeTinyOggBlob(64), 'gemini-4-hydrogen');
-      assert.ok(liveBlocked.error && liveBlocked.error.length > 0);
-      assert.equal(gwCalls.length, 0, `${provider.id} must reject all browser audio calls with 0 network requests`);
-
-      // Text / Template / Chat calls succeed cleanly on /chat/completions
-      const textMeta = await generateContentWithJsonFallbackMeta('gemini-4-hydrogen', [
-        { text: 'Format clinical note: Normal brain.' },
-      ]);
-      assert.equal(textMeta.winningModel, 'gemini-4-hydrogen');
-      assert.ok(textMeta.text.includes('Gateway text report ok'));
-
-      const merged = await mergeDictatedFindingsWithTemplate(
-        ['BOLD::Small hepatic cyst.'],
-        { name: 'USG Abdomen', lines: ['USG ABDOMEN', 'Liver normal.', 'IMPRESSION:###Normal.'] },
-        'gemini-3.8-flash'
-      );
-      assert.ok(merged.length >= 1);
-
-      const chatRes = await sendChatMessageWithFailover(null, 'Summarize key finding.', 'gemini-4-hydrogen');
-      assert.equal(chatRes.text, 'Follow-up chat answer from gateway.');
-      assert.equal(chatRes.activeModel, 'gemini-4-hydrogen');
-
-      assert.equal(gwCalls.length, 3);
-      for (const call of gwCalls) {
-        assert.equal(call.url, `${provider.baseUrl}/chat/completions`);
-        assert.equal(call.body.max_tokens, 4096);
-      }
+    assert.equal(openRouterCalls.length, 3);
+    for (const call of openRouterCalls) {
+      assert.equal(call.url, 'https://openrouter.ai/api/v1/chat/completions');
+      assert.equal(call.body.max_tokens, 4096);
     }
   } finally {
     clearUpiGatewayConfig();
@@ -1121,5 +1122,101 @@ test('upiGatewayService + geminiService: excludes velona, routes openrouter inli
     resetApiKeyHealthState();
     (globalThis as any).window = prevWindow;
     globalThis.fetch = prevFetch;
+  }
+});
+
+test('canonical ROUTING_POLICY_LABELS interpolation in strict selected_only errors (zero stale Routing/Auto labels)', async () => {
+  const prevWindow = (globalThis as any).window;
+  const mockEnv = createMockBrowserEnv();
+  (globalThis as any).window = mockEnv.window;
+
+  try {
+    resetApiKeyHealthState();
+    setApiKeyTierMode('free');
+    lockBuiltinKeys();
+    setUserApiKeys(['AIzaSyCanonicalRoutingCheck01']);
+    setModelFallbackPolicy('selected_only');
+
+    await assert.rejects(
+      () =>
+        executeWithFreeTierModelFallbackMeta('gemini-4-hydrogen', async () => {
+          const err: any = new Error('model overloaded');
+          err.status = 503;
+          throw err;
+        }),
+      (err: any) => {
+        const msg = String(err?.message || '');
+        assert.ok(msg.includes(ROUTING_POLICY_FIELD_LABEL));
+        assert.ok(msg.includes(ROUTING_POLICY_LABELS.selected_only.optionLabel));
+        assert.ok(msg.includes(ROUTING_POLICY_LABELS.top_and_medium.optionLabel));
+        assert.equal(/Backup Model Routing|Auto \(Top \+ Backup\)/i.test(msg), false);
+        return true;
+      }
+    );
+  } finally {
+    setModelFallbackPolicy('top_and_medium');
+    setUserApiKeys([]);
+    resetApiKeyHealthState();
+    (globalThis as any).window = prevWindow;
+  }
+});
+
+test('stealth PBKDF2 vault verification: matches Node pbkdf2Sync, blocks wrong/spoofed unlocks, decrypts 9 keys neutrally, and cleans on lock', () => {
+  const prevWindow = (globalThis as any).window;
+  const mockEnv = createMockBrowserEnv();
+  (globalThis as any).window = mockEnv.window;
+
+  try {
+    lockBuiltinKeys();
+
+    // 1) Pure-TS 2048-round PBKDF2-HMAC-SHA256 matches Node crypto.pbkdf2Sync byte-for-byte
+    const expectedPbkdf2 = crypto.pbkdf2Sync('1198', 'raddoc_vault_kdf_v2_2026', 2048, 32, 'sha256');
+    const derived = deriveKeyBytes('1198', 'raddoc_vault_kdf_v2_2026', 2048);
+    assert.deepEqual(Buffer.from(derived), expectedPbkdf2);
+
+    // 2) Wrong code stays locked with neutral error
+    const badAttempt = unlockBuiltinKeys('9999');
+    assert.equal(badAttempt.success, false);
+    assert.equal(badAttempt.message, 'Invalid access code.');
+    assert.equal(isBuiltinKeysUnlocked(), false);
+    assert.deepEqual(getDefaultApiKeys(), []);
+
+    // 3) Spoofed unlocked flag without valid vault token stays locked
+    mockEnv.localMap.set(SECRET_BUILTIN_KEYS_UNLOCKED_KEY, 'true');
+    mockEnv.localMap.set(BUILTIN_VAULT_STORAGE_KEY, JSON.stringify({ v: 2, token: 'AAAA' }));
+    assert.equal(isBuiltinKeysUnlocked(), false);
+    assert.equal(getPrimaryDefaultApiKey(), '');
+    assert.deepEqual(getDefaultApiKeys(), []);
+    safeLocalStorage.validateAndCleanStorage();
+    assert.equal(mockEnv.localMap.has(BUILTIN_VAULT_STORAGE_KEY), false);
+
+    // 4) Valid code unlocks cleanly with neutral message (no count/secret/pool leak) and decrypts all 9 vault keys
+    const okAttempt = unlockBuiltinKeys('1198');
+    assert.equal(okAttempt.success, true);
+    assert.equal(okAttempt.message, 'Access activated.');
+    assert.equal(/\b9\b|built-in|secret|pool/i.test(okAttempt.message), false);
+    assert.equal(isBuiltinKeysUnlocked(), true);
+    const primaryKey = getPrimaryDefaultApiKey();
+    assert.ok(primaryKey.length >= 30 && /^(?:AIzaSy|AQ\.)/.test(primaryKey) && !/\s/.test(primaryKey));
+    assert.equal(getSecondaryDefaultApiKeys().length, 8);
+    const allKeys = getDefaultApiKeys();
+    assert.equal(allKeys.length, 9);
+    for (const k of allKeys) {
+      assert.ok(k.length >= 30 && /^(?:AIzaSy|AQ\.)/.test(k) && !/\s/.test(k));
+    }
+
+    // Valid vault survives validateAndCleanStorage
+    safeLocalStorage.validateAndCleanStorage();
+    assert.equal(isBuiltinKeysUnlocked(), true);
+
+    // 5) Locking clears vault token and disables default keys
+    lockBuiltinKeys();
+    assert.equal(isBuiltinKeysUnlocked(), false);
+    assert.equal(mockEnv.localMap.has(BUILTIN_VAULT_STORAGE_KEY), false);
+    assert.deepEqual(getDefaultApiKeys(), []);
+  } finally {
+    lockBuiltinKeys();
+    resetApiKeyHealthState();
+    (globalThis as any).window = prevWindow;
   }
 });

@@ -79,6 +79,16 @@ export const WorkstationSyncModal: React.FC<WorkstationSyncModalProps> = ({
 
         {/* Body Form */}
         <form onSubmit={handleSave} className="p-6 space-y-5">
+          <div className="p-3 rounded-xl bg-blue-50/80 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800/60 text-xs text-slate-700 dark:text-slate-300 leading-relaxed space-y-1">
+            <p className="font-bold text-blue-900 dark:text-blue-200">
+              How Hospital Workstation Sync Works (3 Quick Steps):
+            </p>
+            <p>
+              Sends finished reports from your phone or laptop straight to your hospital PC via a private GitHub Gist.
+              Create a free GitHub account, generate a classic personal access token (with <strong>gist</strong> scope),
+              create one private Gist, and paste its ID below.
+            </p>
+          </div>
           {/* Input 1: GitHub Token */}
           <div>
             <label

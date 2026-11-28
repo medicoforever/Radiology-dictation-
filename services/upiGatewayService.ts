@@ -6,7 +6,7 @@ export const UPI_GATEWAY_CONFIG_KEY = 'raddoc_upi_gateway_config_v1';
 export const UPI_GATEWAY_UPDATED_EVENT = 'raddoc_upi_gateway_updated';
 export const UPI_GATEWAY_MAX_INLINE_BYTES = Math.floor(14.5 * 1024 * 1024);
 
-export type UpiGatewayProviderId = 'openrouter' | 'aicredits' | 'airouter' | 'custom_openai';
+export type UpiGatewayProviderId = 'openrouter';
 
 export type UpiGatewayInputAudioFormat = 'ogg' | 'wav' | 'mp3' | 'webm' | 'aac' | 'flac' | 'm4a';
 
@@ -107,89 +107,25 @@ export class UpiGatewayError extends Error {
 }
 
 /**
- * Presets strictly limited to gateways empirically verified to allow direct browser CORS preflights.
- * Gateways that reject browser OPTIONS preflights without a backend proxy (e.g. velona.in) are intentionally excluded.
+ * Preset strictly limited to OpenRouter (funded via upi.rozo.ai), verified for direct
+ * browser access and Gemini voice audio support.
  */
 export const UPI_GATEWAY_PRESETS: Record<UpiGatewayProviderId, UpiGatewayPreset> = {
   openrouter: {
     id: 'openrouter',
-    displayName: 'OpenRouter (Pay via UPI Bridge: upi.rozo.ai)',
+    displayName: 'OpenRouter (UPI)',
     baseUrl: 'https://openrouter.ai/api/v1',
     docsUrl: 'https://openrouter.ai',
     corsVerifiedOrigin: 'Access-Control-Allow-Origin: *',
     minTopUpSummary:
-      'Pay via upi.rozo.ai bridge: copy OpenRouter Coinbase crypto link into upi.rozo.ai → MuggleLink OTP → Razorpay UPI (~6% Rozo + 5% OpenRouter crypto fee ≈ 11.3% combined; non-refundable crypto rails)',
+      'Pay via upi.rozo.ai UPI checkout (~11.3% combined bridge + OpenRouter top-up fee; non-refundable top-up)',
     pricingOverheadNote:
-      '~11.3% combined UPI-bridge crypto top-up fee, +10% markup on 3.8 Flash ($0.825/$4.125), zero 50% Flex/Batch discounts, and no 2 GB Files API (14.5 MB inline max — keep Silence Trim ON!)',
+      '~11.3% combined UPI top-up fee, +10% markup on 3.8 Flash, no 50% Flex/Batch discounts, and 14.5 MB max audio per dictation (keep Silence Trim ON!).',
     privacyRetentionNote:
       'Standard OpenRouter routing; zero-retention depends on OpenRouter Privacy settings and upstream providers. Always omit patient identifiers.',
     supportsBrowserAudio: true,
     audioLimitationReason:
-      'OpenRouter supports direct browser voice audio (ogg, wav, mp3, webm, aac, flac, m4a) up to 14.5 MB inline on 6/7 models (no Robotics ER-2 Preview, no 2 GB Files API, no 50% Flex/Batch). Keep Silence Trim ON for longer recordings.',
-    supportedModels: {
-      'gemini-4-hydrogen': 'google/gemini-4-hydrogen',
-      'gemini-3.8-flash': 'google/gemini-3.8-flash',
-      'gemini-3.6-flash': 'google/gemini-3.6-flash',
-      'gemini-3-flash-preview': 'google/gemini-3-flash-preview',
-      'gemini-3.5-flash': 'google/gemini-3.5-flash',
-      'gemini-3.5-flash-lite': 'google/gemini-3.5-flash-lite',
-    },
-  },
-  aicredits: {
-    id: 'aicredits',
-    displayName: 'AICredits (India UPI)',
-    baseUrl: 'https://api.aicredits.in/v1',
-    docsUrl: 'https://aicredits.in',
-    corsVerifiedOrigin: 'Access-Control-Allow-Origin: *',
-    minTopUpSummary: '₹50 minimum via UPI, NetBanking, or Debit Card (18% GST deducted on recharge; credits valid 1 year)',
-    pricingOverheadNote: '~30.1%+ total overhead over Google Direct (+5% forex +5% markup + 18% GST on top-up, higher 3.8/3.6 Flash rates, no 50% Flex/Batch)',
-    privacyRetentionNote: 'Does not train models (DPDP Act 2023), but retains API logs for 7 days (no Zero Data Retention). Omit patient identifiers.',
-    supportsBrowserAudio: false,
-    audioLimitationReason:
-      'AICredits blocks direct Gemini audio input (returns HTTP 400 on audio) and does not offer 50% Off Flex or Batch. Use it for Text/Pasted Notes, Template Merge, Report Edits, Error Check, or Q&A — switch to OpenRouter (upi.rozo.ai) or Google AI Studio Free/Paid for voice dictation.',
-    supportedModels: {
-      'gemini-4-hydrogen': 'google/gemini-4-hydrogen',
-      'gemini-3.8-flash': 'google/gemini-3.8-flash',
-      'gemini-3.6-flash': 'google/gemini-3.6-flash',
-      'gemini-3-flash-preview': 'google/gemini-3-flash-preview',
-      'gemini-3.5-flash': 'google/gemini-3.5-flash',
-      'gemini-3.5-flash-lite': 'google/gemini-3.5-flash-lite',
-    },
-  },
-  airouter: {
-    id: 'airouter',
-    displayName: 'AIRouter (India UPI)',
-    baseUrl: 'https://api.airouter.in/v1',
-    docsUrl: 'https://airouter.in',
-    corsVerifiedOrigin: 'Access-Control-Allow-Origin: https://dhiwakarks.github.io',
-    minTopUpSummary: '$1 (~₹90–₹100) minimum via UPI, NetBanking, or Debit Card (+10% service fee + tax at checkout)',
-    pricingOverheadNote: '+10% service fee + tax on credit purchase; reserves up to 16,384 output tokens upfront (small balances can hit HTTP 402); no 50% Flex/Batch',
-    privacyRetentionNote: 'Zero Data Retention (ZDR) active on all 5 supported Google text models. Still omit patient registration numbers.',
-    supportsBrowserAudio: false,
-    audioLimitationReason:
-      'AIRouter does not support direct audio input on Google Gemini models (0/28 Google models accept audio) and does not offer 50% Off Flex or Batch. Use it for Text/Pasted Notes, Template Merge, Report Edits, Error Check, or Q&A — switch to OpenRouter (upi.rozo.ai) or Google AI Studio Free/Paid for voice dictation.',
-    supportedModels: {
-      'gemini-4-hydrogen': 'google/gemini-4-hydrogen',
-      'gemini-3.8-flash': 'google/gemini-3.8-flash',
-      'gemini-3.6-flash': 'google/gemini-3.6-flash',
-      'gemini-3.5-flash': 'google/gemini-3.5-flash',
-      'gemini-3.5-flash-lite': 'google/gemini-3.5-flash-lite',
-    },
-  },
-  custom_openai: {
-    id: 'custom_openai',
-    displayName: 'Custom OpenAI-Compatible Gateway',
-    baseUrl: '',
-    docsUrl: '',
-    corsVerifiedOrigin: 'Requires server Access-Control-Allow-Origin for your browser origin',
-    minTopUpSummary: 'Depends on your chosen gateway provider',
-    pricingOverheadNote: 'Set by your chosen OpenAI-compatible gateway',
-    privacyRetentionNote: 'Follows your chosen gateway provider privacy & data retention policy.',
-    supportsBrowserAudio: false,
-    audioLimitationReason:
-      'Custom OpenAI-compatible browser gateways are limited to Text/Notes/Images/Q&A unless routed via OpenRouter (upi.rozo.ai) or Google AI Studio Direct. Switch to OpenRouter or Google AI Studio Free/Paid for voice dictation and 50% Off Flex/Batch.',
-    corsWarning:
-      'Browser Security (CORS) Warning: Because this app runs 100% in your browser without a developer proxy, any custom OpenAI URL must respond to browser OPTIONS preflights with Access-Control-Allow-Origin and allow Authorization + Content-Type headers (some gateways reject browser preflights without a server).',
+      'OpenRouter (UPI) supports voice dictation up to 14.5 MB per recording on 6/7 models (excludes Robotics ER-2 Preview, PDF/video uploads, and Google 50% Flex/Batch). Keep Silence Trim ON for longer cases.',
     supportedModels: {
       'gemini-4-hydrogen': 'google/gemini-4-hydrogen',
       'gemini-3.8-flash': 'google/gemini-3.8-flash',
@@ -201,12 +137,7 @@ export const UPI_GATEWAY_PRESETS: Record<UpiGatewayProviderId, UpiGatewayPreset>
   },
 };
 
-const VALID_PROVIDER_IDS = new Set<UpiGatewayProviderId>([
-  'openrouter',
-  'aicredits',
-  'airouter',
-  'custom_openai',
-]);
+const VALID_PROVIDER_IDS = new Set<UpiGatewayProviderId>(['openrouter']);
 
 function dispatchUpiGatewayUpdated(): void {
   try {
@@ -227,35 +158,34 @@ function normalizeProviderId(raw?: string): UpiGatewayProviderId {
 
 function normalizeBaseUrl(rawUrl: string | undefined, providerId: UpiGatewayProviderId): string {
   const trimmed = (rawUrl || '').trim().replace(/\/+$/, '');
-  if (!trimmed && providerId !== 'custom_openai') {
-    return UPI_GATEWAY_PRESETS[providerId].baseUrl;
-  }
-  return trimmed;
+  return trimmed || UPI_GATEWAY_PRESETS[providerId].baseUrl;
 }
 
 export function getUpiGatewayPresetList(): UpiGatewayPreset[] {
-  return [
-    UPI_GATEWAY_PRESETS.openrouter,
-    UPI_GATEWAY_PRESETS.aicredits,
-    UPI_GATEWAY_PRESETS.airouter,
-    UPI_GATEWAY_PRESETS.custom_openai,
-  ];
+  return [UPI_GATEWAY_PRESETS.openrouter];
 }
 
 export function getUpiGatewayConfig(): UpiGatewayConfig {
   const raw = safeLocalStorage.getItem<Partial<UpiGatewayConfig> | null>(UPI_GATEWAY_CONFIG_KEY, null);
   const providerId = normalizeProviderId(raw?.providerId);
   const preset = UPI_GATEWAY_PRESETS[providerId];
+  const isStoredOpenRouter = raw?.providerId === 'openrouter';
   return {
     providerId,
-    baseUrl: normalizeBaseUrl(raw?.baseUrl, providerId) || preset.baseUrl,
-    apiKey: typeof raw?.apiKey === 'string' ? raw.apiKey.trim() : '',
-    customDisplayName: typeof raw?.customDisplayName === 'string' ? raw.customDisplayName.trim() : undefined,
+    baseUrl: isStoredOpenRouter ? normalizeBaseUrl(raw?.baseUrl, providerId) : preset.baseUrl,
+    apiKey: isStoredOpenRouter && typeof raw?.apiKey === 'string' ? raw.apiKey.trim() : '',
+    customDisplayName:
+      isStoredOpenRouter && typeof raw?.customDisplayName === 'string'
+        ? raw.customDisplayName.trim() || undefined
+        : undefined,
     customModelMap:
-      raw?.customModelMap && typeof raw.customModelMap === 'object' && !Array.isArray(raw.customModelMap)
+      isStoredOpenRouter &&
+      raw?.customModelMap &&
+      typeof raw.customModelMap === 'object' &&
+      !Array.isArray(raw.customModelMap)
         ? { ...raw.customModelMap }
         : undefined,
-    updatedAt: typeof raw?.updatedAt === 'number' ? raw.updatedAt : undefined,
+    updatedAt: isStoredOpenRouter && typeof raw?.updatedAt === 'number' ? raw.updatedAt : undefined,
   };
 }
 
@@ -266,9 +196,7 @@ export function saveUpiGatewayConfig(update: Partial<UpiGatewayConfig>): UpiGate
   const nextBaseUrl =
     update.baseUrl !== undefined
       ? normalizeBaseUrl(update.baseUrl, providerId)
-      : providerId !== prev.providerId && providerId !== 'custom_openai'
-      ? preset.baseUrl
-      : normalizeBaseUrl(prev.baseUrl, providerId);
+      : normalizeBaseUrl(prev.baseUrl, providerId) || preset.baseUrl;
 
   const next: UpiGatewayConfig = {
     providerId,
@@ -349,12 +277,11 @@ export function getUpiGatewayUnsupportedModelReason(
 ): string | null {
   if (isUpiGatewayModelSupported(model, config)) return null;
   const clean = cleanModelId(model);
-  const preset = UPI_GATEWAY_PRESETS[config.providerId];
   const label = getModelDisplayLabel(clean);
   const supportedList = getUpiGatewaySupportedModels(config)
     .map((m) => getModelDisplayLabel(m))
     .join(', ');
-  return `${label} is not offered on ${preset.displayName}. Choose one of the supported models (${supportedList}) or switch to Google AI Studio Free/Paid mode.`;
+  return `${label} is not available on OpenRouter (UPI). Choose a supported model (${supportedList}) or switch to Free Mode (₹0) / Paid Google Key in Billing & API Keys.`;
 }
 
 export function getUpiGatewayAudioLimitationReason(
@@ -364,9 +291,8 @@ export function getUpiGatewayAudioLimitationReason(
   return preset.audioLimitationReason;
 }
 
-function getInlineAudioSizeLimitMessage(config: UpiGatewayConfig): string {
-  const preset = UPI_GATEWAY_PRESETS[config.providerId];
-  return `${preset.displayName} accepts audio up to 14.5 MB inline per request (no 2 GB Files API). Keep Silence Trim ON (40–65% smaller OGG/Opus), split long recordings, or switch to Google AI Studio Free/Paid mode.`;
+function getInlineAudioSizeLimitMessage(_config: UpiGatewayConfig): string {
+  return 'OpenRouter (UPI) handles voice files up to 14.5 MB per dictation. Keep Silence Trim ON to shrink long recordings automatically, split very long cases, or switch to Free Mode (₹0) / Paid Google Key.';
 }
 
 function stripBase64DataUrlPrefix(rawData: string): string {
@@ -397,7 +323,7 @@ export function deriveAudioFormat(mimeType: string): UpiGatewayInputAudioFormat 
   if (base === 'audio/flac' || base === 'audio/x-flac') return 'flac';
   if (base === 'audio/m4a' || base === 'audio/x-m4a' || base === 'audio/mp4' || base === 'audio/mp4a-latm') return 'm4a';
   throw new UpiGatewayError(
-    `Unsupported browser audio format "${base || 'unknown'}" for OpenRouter. Supported formats: OGG, WAV, MP3, WebM, AAC, FLAC, or M4A (keep Silence Trim ON to compact audio to OGG/Opus).`,
+    `Unsupported audio format "${base || 'unknown'}" for OpenRouter (UPI). Supported formats: OGG, WAV, MP3, WebM, AAC, FLAC, or M4A (keep Silence Trim ON to shrink recordings automatically).`,
     { status: 400, isNonRetryable: true, providerId: 'openrouter' }
   );
 }
@@ -417,7 +343,7 @@ export function canUpiGatewayHandleInputs(
     return {
       supported: false,
       reason:
-        "No Indian UPI Gateway API key or endpoint URL is configured yet. Click 'API Keys' → Indian UPI Gateway to enter your key, or switch to Google AI Studio Free/Paid mode.",
+        "No OpenRouter API key is saved yet. Open Billing & API Keys → OpenRouter (UPI) to enter your sk-or-v1-... key, or switch to Free Mode (₹0) / Paid Google Key.",
     };
   }
   const preset = UPI_GATEWAY_PRESETS[config.providerId];
@@ -453,7 +379,7 @@ export function canUpiGatewayHandleInputs(
   if (params.hasPdfOrVideo) {
     return {
       supported: false,
-      reason: `${preset.displayName} does not support browser PDF or video uploads on Gemini models. Paste the text directly or switch to Google AI Studio Free/Paid mode.`,
+      reason: 'OpenRouter (UPI) supports voice audio and pasted text/notes, but cannot upload PDFs or videos directly. Paste the text directly or switch to Free Mode (₹0) / Paid Google Key.',
     };
   }
   if (params.model) {
@@ -477,8 +403,8 @@ function isLikelyCorsOrNetworkError(err: any): boolean {
 }
 
 /**
- * Tests browser reachability (CORS), authorization, and verified 7-model availability
- * via live GET `${baseUrl}/models`. Never uses fake keys or bypasses.
+ * Tests browser reachability (CORS), authorization, and verified 6/7 Gemini audio-capable
+ * model availability via live GET `${baseUrl}/models`. Never uses fake keys or bypasses.
  */
 export async function testUpiGatewayConnection(
   overrideConfig?: Partial<UpiGatewayConfig>
@@ -499,20 +425,10 @@ export async function testUpiGatewayConnection(
     apiKey,
   };
 
-  const warnings: string[] = [preset.audioLimitationReason];
-  if (preset.corsWarning) {
-    warnings.push(preset.corsWarning);
-  }
-  if (providerId === 'openrouter') {
-    warnings.push(
-      'OpenRouter UPI top-ups via upi.rozo.ai carry ~11.3% combined bridge/crypto fees on non-refundable rails and +10% markup on 3.8 Flash. Keep Silence Trim ON (max 14.5 MB inline per call).'
-    );
-  }
-  if (providerId === 'airouter') {
-    warnings.push(
-      'AIRouter reserves up to 16,384 output tokens upfront; this app caps max_tokens to reduce false HTTP 402 balance holds.'
-    );
-  }
+  const warnings: string[] = [
+    preset.audioLimitationReason,
+    'OpenRouter (UPI) top-ups via upi.rozo.ai carry ~11.3% combined bridge fees (non-refundable) and +10% markup on 3.8 Flash. Keep Silence Trim ON (max 14.5 MB per dictation).',
+  ];
 
   if (!baseUrl || !/^https?:\/\//i.test(baseUrl)) {
     return {
@@ -523,7 +439,7 @@ export async function testUpiGatewayConnection(
       missingExpectedModels: AVAILABLE_MODELS.map((m) => m.value),
       audioSupported: preset.supportsBrowserAudio,
       message:
-        'Please enter a valid gateway base URL starting with https:// (for example https://openrouter.ai/api/v1 or https://api.aicredits.in/v1).',
+        'Please enter a valid OpenRouter web address starting with https:// (https://openrouter.ai/api/v1).',
       warnings,
     };
   }
@@ -536,7 +452,7 @@ export async function testUpiGatewayConnection(
       matchedAppModels: [],
       missingExpectedModels: AVAILABLE_MODELS.map((m) => m.value),
       audioSupported: preset.supportsBrowserAudio,
-      message: 'Please enter your UPI Gateway API key before testing the connection.',
+      message: 'Please enter your OpenRouter API key (sk-or-v1-...) before testing the connection.',
       warnings,
     };
   }
@@ -563,7 +479,7 @@ export async function testUpiGatewayConnection(
         matchedAppModels: [],
         missingExpectedModels: AVAILABLE_MODELS.map((m) => m.value),
         audioSupported: preset.supportsBrowserAudio,
-        message: `Gateway rejected your API key (HTTP ${res.status}). Check that you copied the full secret key from ${preset.displayName}.`,
+        message: 'OpenRouter rejected your API key. Check that you copied the full key (sk-or-v1-...) from OpenRouter.',
         warnings,
       };
     }
@@ -579,7 +495,7 @@ export async function testUpiGatewayConnection(
         matchedAppModels: [],
         missingExpectedModels: AVAILABLE_MODELS.map((m) => m.value),
         audioSupported: preset.supportsBrowserAudio,
-        message: `Your ${preset.displayName} prepaid credit balance is empty or too low (HTTP 402). Please top up via UPI on their dashboard.`,
+        message: 'Your OpenRouter prepaid credit balance is empty or too low. Top up via upi.rozo.ai or OpenRouter before dictating.',
         warnings,
       };
     }
@@ -596,7 +512,7 @@ export async function testUpiGatewayConnection(
         matchedAppModels: [],
         missingExpectedModels: AVAILABLE_MODELS.map((m) => m.value),
         audioSupported: preset.supportsBrowserAudio,
-        message: `${preset.displayName} returned HTTP ${res.status}${errDetail ? `: ${errDetail}` : ''}.`,
+        message: `OpenRouter returned an error (${res.status})${errDetail ? `: ${errDetail}` : ''}.`,
         warnings,
       };
     }
@@ -630,9 +546,7 @@ export async function testUpiGatewayConnection(
       matchedAppModels,
       missingExpectedModels,
       audioSupported: preset.supportsBrowserAudio,
-      message: preset.supportsBrowserAudio
-        ? `Connected to ${preset.displayName} in ${latencyMs} ms (${matchedAppModels.length}/7 app models available for voice audio dictation <= 14.5 MB inline, Text, Notes, Templates & Q&A; Robotics ER-2 Preview & 50% Flex/Batch are Google-only).`
-        : `Connected to ${preset.displayName} in ${latencyMs} ms (${matchedAppModels.length}/7 app models available for Text, Notes, Templates & Q&A; browser audio dictation remains OpenRouter/Google-only).`,
+      message: `Connected! ${matchedAppModels.length}/7 models ready for voice & text (up to 14.5 MB per dictation; Robotics ER-2 Preview & 50% Flex/Batch require Paid Google Key).`,
       warnings,
     };
   } catch (err: any) {
@@ -646,8 +560,8 @@ export async function testUpiGatewayConnection(
       missingExpectedModels: AVAILABLE_MODELS.map((m) => m.value),
       audioSupported: preset.supportsBrowserAudio,
       message: corsBlocked
-        ? `Could not connect directly from your browser to ${baseUrl}. This gateway is likely blocking browser security (CORS) preflights or your network is offline. Choose OpenRouter (upi.rozo.ai), AICredits, AIRouter, or Google AI Studio Direct.`
-        : err?.message || 'Gateway connection test failed.',
+        ? 'Could not connect directly from this browser to OpenRouter. Check your internet connection or switch to Free Mode (₹0) / Paid Google Key.'
+        : err?.message || 'OpenRouter connection test failed.',
       warnings,
     };
   }
@@ -679,7 +593,7 @@ export function buildGatewayContentFromParts(
         }
         const cleanData = stripBase64DataUrlPrefix(part.inlineData.data || '');
         if (!cleanData) {
-          throw new UpiGatewayError('Cannot send an empty audio clip to the UPI gateway.', {
+          throw new UpiGatewayError('Cannot send an empty audio recording to OpenRouter (UPI).', {
             status: 400,
             isNonRetryable: true,
             providerId: config.providerId,
@@ -711,7 +625,7 @@ export function buildGatewayContentFromParts(
         continue;
       }
       throw new UpiGatewayError(
-        `${preset.displayName} does not support inline "${mime || 'binary'}" files from the browser. Paste plain text or switch to Google AI Studio Free/Paid mode.`,
+        `OpenRouter (UPI) cannot upload "${mime || 'this'}" file type from the browser. Paste plain text or switch to Free Mode (₹0) / Paid Google Key.`,
         { status: 400, isNonRetryable: true, providerId: config.providerId }
       );
     }
@@ -730,7 +644,7 @@ export function buildGatewayContentFromParts(
         );
       }
       throw new UpiGatewayError(
-        `${preset.displayName} does not support Google Files API URIs or browser PDF/video uploads. Paste text/notes or switch to Google AI Studio Free/Paid mode.`,
+        'OpenRouter (UPI) supports voice audio and pasted text/notes, but cannot upload large files, PDFs, or videos directly. Use Free Mode (₹0) / Paid Google Key for PDF or video attachments.',
         { status: 400, isNonRetryable: true, providerId: config.providerId }
       );
     }
@@ -776,42 +690,41 @@ function buildGatewayHttpError(
   rawMsg: string,
   providerId: UpiGatewayProviderId
 ): UpiGatewayError {
-  const preset = UPI_GATEWAY_PRESETS[providerId];
   const detail = rawMsg ? ` (${rawMsg})` : '';
   if (status === 401 || status === 403) {
     return new UpiGatewayError(
-      `${preset.displayName} rejected your API key (HTTP ${status}). Check your key in 'API Keys' → Indian UPI Gateway.${detail}`,
+      'OpenRouter rejected your API key. Please double-check your key in Billing & API Keys → OpenRouter (UPI).',
       { status, isNonRetryable: true, providerId }
     );
   }
   if (status === 402) {
     return new UpiGatewayError(
-      `Your ${preset.displayName} prepaid credit balance is empty or too low for this request (HTTP 402). Top up via UPI on ${preset.displayName} or switch to Google Free/Paid mode.${detail}`,
+      `Your OpenRouter (UPI) prepaid credit balance is empty or too low for this request. Top up via upi.rozo.ai / OpenRouter or switch to Free Mode (₹0) / Paid Google Key.${detail}`,
       { status, isNonRetryable: true, providerId }
     );
   }
   if (status === 429) {
     return new UpiGatewayError(
-      `${preset.displayName} rate limit reached (HTTP 429). Please wait a moment and try again.${detail}`,
+      `OpenRouter (UPI) is temporarily busy (rate limit). Please wait a moment and try again.${detail}`,
       { status, providerId }
     );
   }
   if (status === 400 || status === 413) {
     return new UpiGatewayError(
-      `${preset.displayName} could not process this request format or size (HTTP ${status}).${detail}`,
+      `OpenRouter (UPI) could not process this request format or size.${detail}`,
       { status, isNonRetryable: true, providerId }
     );
   }
   return new UpiGatewayError(
-    `${preset.displayName} returned an unexpected error (HTTP ${status}).${detail}`,
+    `OpenRouter (UPI) returned an unexpected error (${status}).${detail}`,
     { status, providerId }
   );
 }
 
 /**
- * Executes a text/image/inline-audio OpenAI `/v1/chat/completions` request against the configured
- * CORS-verified Indian UPI gateway. Rejects unsupported audio/PDF/Files/oversized inputs upfront rather than
- * allowing gateways to fail with opaque 400 errors.
+ * Executes a text/image/inline-audio OpenAI `/v1/chat/completions` request against OpenRouter (UPI).
+ * Rejects unsupported audio/PDF/large-file/oversized inputs upfront rather than
+ * allowing requests to fail with unclear errors.
  */
 export async function executeUpiGatewayChatCompletion(
   request: UpiGatewayCompletionRequest
@@ -835,7 +748,7 @@ export async function executeUpiGatewayChatCompletion(
 
   if (!hasUpiGatewayKey(config)) {
     throw new UpiGatewayError(
-      "Indian UPI Gateway mode is selected, but no gateway API key or URL is saved. Click 'API Keys' to enter it or switch to Google Free/Paid Mode.",
+      "OpenRouter (UPI) is active, but no API key is saved. Open Billing & API Keys to add your key or switch to Free Mode (₹0).",
       { status: 401, isNonRetryable: true, providerId: config.providerId }
     );
   }
@@ -844,7 +757,7 @@ export async function executeUpiGatewayChatCompletion(
   if (!gatewayModel) {
     throw new UpiGatewayError(
       getUpiGatewayUnsupportedModelReason(request.model, config) ||
-        `Model ${request.model} is not supported on this UPI gateway.`,
+        `Model ${request.model} is not supported on OpenRouter (UPI).`,
       { status: 400, isNonRetryable: true, providerId: config.providerId }
     );
   }
@@ -904,8 +817,7 @@ export async function executeUpiGatewayChatCompletion(
     }
   }
 
-  // Explicitly cap max_tokens instead of omitting it: gateways like AIRouter reserve up to 16,384
-  // output tokens upfront per request when max_tokens is omitted, triggering false 402 errors.
+  // Explicitly cap max_tokens instead of omitting it to prevent upfront credit reservation holds.
   const baseBody: Record<string, any> = {
     model: gatewayModel,
     messages,
@@ -947,7 +859,7 @@ export async function executeUpiGatewayChatCompletion(
     const text = extractOpenAiAssistantText(data);
     if (!text) {
       throw new UpiGatewayError(
-        `${preset.displayName} returned an empty response.`,
+        'OpenRouter (UPI) returned an empty response. Please try again.',
         { status: 502, providerId: config.providerId }
       );
     }
@@ -974,11 +886,11 @@ export async function executeUpiGatewayChatCompletion(
     }
     if (isLikelyCorsOrNetworkError(err)) {
       throw new UpiGatewayError(
-        `Could not reach ${config.baseUrl} from your browser (CORS or network error). Use OpenRouter (upi.rozo.ai), AICredits, AIRouter, or switch to Google AI Studio Direct.`,
+        'Could not reach OpenRouter from this browser. Check your internet connection or switch to Free Mode (₹0) / Paid Google Key.',
         { isNonRetryable: true, providerId: config.providerId }
       );
     }
-    throw new UpiGatewayError(err?.message || 'UPI gateway request failed.', {
+    throw new UpiGatewayError(err?.message || 'OpenRouter request failed.', {
       providerId: config.providerId,
     });
   }

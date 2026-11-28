@@ -74,7 +74,7 @@ export class ErrorBoundary extends (React.Component as new (props: Props) => {
         setTimeout(() => URL.revokeObjectURL(url), 10000);
         this.setState({ audioRecoveredUrl: url });
       } else {
-        alert('No saved audio found in local storage cache.');
+        alert('No saved audio recording was found on this device.');
       }
     } catch (e) {
       console.error('Failed to recover audio:', e);
@@ -124,7 +124,7 @@ export class ErrorBoundary extends (React.Component as new (props: Props) => {
             </p>
             {this.state.errorInfo?.componentStack && (
               <details className="mt-2 text-xs text-slate-500 dark:text-slate-400">
-                <summary className="cursor-pointer hover:underline">View technical component stack</summary>
+                <summary className="cursor-pointer hover:underline">Show technical details (for support)</summary>
                 <pre className="mt-2 p-2 bg-slate-100 dark:bg-slate-950 rounded overflow-x-auto text-[11px] leading-tight">
                   {this.state.errorInfo.componentStack}
                 </pre>
@@ -140,7 +140,7 @@ export class ErrorBoundary extends (React.Component as new (props: Props) => {
               <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
               </svg>
-              Try Re-rendering View
+              Try Loading Screen Again
             </button>
 
             <button

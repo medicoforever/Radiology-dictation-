@@ -71,7 +71,7 @@ export const THEME_OPTIONS: ThemeOption[] = [
   },
   {
     id: 'colourful',
-    name: 'Colourful',
+    name: 'Colorful',
     subtitle: 'Vibrant rainbow prism & cheerful vibes',
     badge: 'Vibrant',
     icon: Palette,

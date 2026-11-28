@@ -47,7 +47,7 @@ import WarningIcon from './components/icons/WarningIcon';
 import StopIcon from './components/icons/StopIcon';
 import CloseIcon from './components/icons/CloseIcon';
 import CustomPromptInput, { DocxTemplateData } from './components/ui/CustomPromptInput';
-import { AVAILABLE_MODELS, DEFAULT_SELECTED_MODEL, ModelFallbackPolicy, getModelDisplayLabel } from './constants';
+import { AVAILABLE_MODELS, DEFAULT_SELECTED_MODEL, ModelFallbackPolicy, ROUTING_POLICY_FIELD_LABEL, ROUTING_POLICY_LABELS, getModelDisplayLabel } from './constants';
 import { mergeAudioBlobs, triggerAudioDownload } from './services/audioMerger';
 import { autoSaveSingleDictation, autoSaveLiveDictation, autoSaveBatchDictations, SaveResult, syncPendingLocalDictationsToDrive, isDriveConnected, subscribeToAuth } from './services/googleDriveService';
 import { DriveStatusBadge } from './components/DriveStatusBadge';
@@ -65,6 +65,7 @@ import {
   OverloadedModelInfo,
   isBuiltinKeysUnlocked,
   unlockBuiltinKeys,
+  addUserApiKey,
   syncApiKeysWithGoogleDrive,
   getTotalActiveApiKeyCount,
   getModelFallbackPolicy,
@@ -332,14 +333,12 @@ const App: React.FC = () => {
   const [upiRecorderGuardMsg, setUpiRecorderGuardMsg] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!billingStatus.isUpiMicBlocked) {
-      setUpiRecorderGuardMsg(null);
-    }
-  }, [billingStatus.isUpiMicBlocked, selectedModel]);
+    setUpiRecorderGuardMsg(null);
+  }, [billingStatus.tierMode, billingStatus.hasUpiKey, selectedModel]);
   const [activeMacrosCount, setActiveMacrosCount] = useState<number>(0);
   const [customKeysCount, setCustomKeysCount] = useState<number>(() => getUserApiKeys().length);
   const [totalActiveKeysCount, setTotalActiveKeysCount] = useState<number>(() => getTotalActiveApiKeyCount());
-  const [isSecretUnlocked, setIsSecretUnlocked] = useState<boolean>(() => isBuiltinKeysUnlocked());
+  const [isDefaultAccessActive, setIsDefaultAccessActive] = useState<boolean>(() => isBuiltinKeysUnlocked());
   const [fallbackPolicy, setFallbackPolicy] = useState<ModelFallbackPolicy>(() => getModelFallbackPolicy());
   const [isAutoPauseOnBusy, setIsAutoPauseOnBusy] = useState<boolean>(() => isAutoPauseOnBusyEnabled());
   const [isRetryTopTierAllKeys, setIsRetryTopTierAllKeys] = useState<boolean>(() => isRetryTopTierAllKeysOn503Enabled());
@@ -436,24 +435,32 @@ const App: React.FC = () => {
   }, []);
 
   const handleHeaderTitleClick = useCallback(() => {
-    const input = window.prompt("Enter secret key:");
-    if (input !== null && input.trim()) {
-      const res = unlockBuiltinKeys(input.trim());
-      if (res.success) {
-        setIsSecretUnlocked(true);
+    const input = window.prompt("Enter key or access code:");
+    const trimmed = input?.trim() || '';
+    if (!trimmed) return;
+    const res = unlockBuiltinKeys(trimmed);
+    if (res.success) {
+      setIsDefaultAccessActive(true);
+      setTotalActiveKeysCount(getTotalActiveApiKeyCount());
+      alert("Access activated.");
+      return;
+    }
+    if (trimmed.length >= 20 && (/^(?:AQ\.|AIza)/i.test(trimmed) || !/\s/.test(trimmed))) {
+      if (addUserApiKey(trimmed)) {
+        setCustomKeysCount(getUserApiKeys().length);
         setTotalActiveKeysCount(getTotalActiveApiKeyCount());
-        alert("Success: 9 Built-in API keys unlocked and activated!");
-      } else {
-        alert(res.message);
+        alert("API key added.");
+        return;
       }
     }
+    alert(res.message || "Invalid key or access code.");
   }, []);
 
   useEffect(() => {
     const syncSettingsAndKeys = () => {
       setCustomKeysCount(getUserApiKeys().length);
       setTotalActiveKeysCount(getTotalActiveApiKeyCount());
-      setIsSecretUnlocked(isBuiltinKeysUnlocked());
+      setIsDefaultAccessActive(isBuiltinKeysUnlocked());
       setFallbackPolicy(getModelFallbackPolicy());
       setIsAutoPauseOnBusy(isAutoPauseOnBusyEnabled());
       setIsRetryTopTierAllKeys(isRetryTopTierAllKeysOn503Enabled());
@@ -881,7 +888,7 @@ const App: React.FC = () => {
         .then(() => {
           setCustomKeysCount(getUserApiKeys().length);
           setTotalActiveKeysCount(getTotalActiveApiKeyCount());
-          setIsSecretUnlocked(isBuiltinKeysUnlocked());
+          setIsDefaultAccessActive(isBuiltinKeysUnlocked());
           setIsAutoPauseOnBusy(isAutoPauseOnBusyEnabled());
           setIsRetryTopTierAllKeys(isRetryTopTierAllKeysOn503Enabled());
           setOverloadedModels(getOverloadedModelStates());
@@ -897,7 +904,7 @@ const App: React.FC = () => {
           .then(() => {
             setCustomKeysCount(getUserApiKeys().length);
             setTotalActiveKeysCount(getTotalActiveApiKeyCount());
-            setIsSecretUnlocked(isBuiltinKeysUnlocked());
+            setIsDefaultAccessActive(isBuiltinKeysUnlocked());
             setIsAutoPauseOnBusy(isAutoPauseOnBusyEnabled());
             setIsRetryTopTierAllKeys(isRetryTopTierAllKeysOn503Enabled());
             setOverloadedModels(getOverloadedModelStates());
@@ -3207,7 +3214,7 @@ const App: React.FC = () => {
                             : firstDictationError
                               ? 'Simultaneous Dictation Active'
                               : prefilterStatusMsg
-                                ? 'Pre-trimming audio (VAD Ogg/Opus 32 kbps)...'
+                                ? 'Trimming silent pauses...'
                                 : processingRoutingState?.fromModel && processingRoutingState.fromModel !== processingRoutingState.activeModel
                                   ? `Switched to ${getModelDisplayLabel(processingRoutingState.activeModel)} — finishing...`
                                   : `Analyzing with ${getModelDisplayLabel(processingRoutingState?.activeModel || selectedModel)}...`}
@@ -3276,7 +3283,7 @@ const App: React.FC = () => {
                           onClick={handleDownloadCompacted}
                           className="inline-flex items-center gap-2 bg-amber-600 text-white font-semibold py-2 px-5 rounded-lg hover:bg-amber-700 focus:outline-none focus:ring-2 focus:ring-amber-400 focus:ring-opacity-50 transition-colors shadow-sm text-sm cursor-pointer"
                           aria-label="Download Compacted Audio"
-                          title="Download VAD-trimmed Ogg/Opus (32 kbps) compacted audio"
+                          title="Download compacted audio (silent pauses removed)"
                         >
                           <DownloadIcon className="w-4 h-4" /> Download Compacted ({formatFileSize(compactedAudioBlob.size)})
                         </button>
@@ -3459,7 +3466,7 @@ const App: React.FC = () => {
               >
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-bold px-1.5 py-0.5 rounded-md bg-amber-200/80 dark:bg-amber-900/70 text-amber-900 dark:text-amber-200 text-[10px] uppercase tracking-wide">
-                    VAD Pre-Trim (32 kbps Ogg/Opus)
+                    Silence Trim Applied
                   </span>
                   <span className="font-semibold">
                     {formatPrefilterDuration(prefilterStats.originalDurationSec)} → {formatPrefilterDuration(prefilterStats.keptDurationSec)}
@@ -3503,7 +3510,7 @@ const App: React.FC = () => {
                       type="button"
                       onClick={handleDownloadCompacted}
                       className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-600 hover:bg-amber-700 text-white font-semibold transition-colors cursor-pointer"
-                      title="Download VAD-trimmed Ogg/Opus (32 kbps) compacted audio"
+                      title="Download compacted audio (silent pauses removed)"
                     >
                       <DownloadIcon className="w-3 h-3" />
                       <span>Compacted ({formatFileSize(compactedAudioBlob.size)})</span>
@@ -3515,7 +3522,7 @@ const App: React.FC = () => {
             {prefilterStats && !prefilterStats.applied && prefilterStats.skippedReason && isExperimentalAudioFilterEnabled && (
               <div className="mb-4 px-3.5 py-2 bg-slate-100/90 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700 dark:text-slate-300">
                 <span>
-                  <strong className="font-semibold">VAD Pre-Trim:</strong> {prefilterStats.skippedReason}
+                  <strong className="font-semibold">Silence Trim:</strong> {prefilterStats.skippedReason}
                 </span>
                 {audioBlob && (
                   <button
@@ -3628,7 +3635,7 @@ const App: React.FC = () => {
                   <button
                     onClick={handleDownloadCompacted}
                     className="flex items-center gap-2 bg-amber-600 text-white font-bold py-2.5 px-5 rounded-lg hover:bg-amber-700 focus:outline-none focus:ring-2 focus:ring-amber-500 focus:ring-opacity-50 transition-colors shadow text-sm cursor-pointer"
-                    title="Download VAD-trimmed Ogg/Opus (32 kbps) compacted audio"
+                    title="Download compacted audio (silent pauses removed)"
                   >
                     <DownloadIcon className="w-4 h-4" /> Download Compacted Audio ({formatFileSize(compactedAudioBlob.size)})
                   </button>
@@ -3838,10 +3845,10 @@ const App: React.FC = () => {
 
 
   const getPageDescription = () => {
-    if (mode === 'autonomous') return 'Dictate naturally to orchestrate Single Mode, Batch Mode, Templates, File Handovers, and Exports in one step.';
-    if (mode === 'batch') return 'Manage and transcribe multiple dictations efficiently.';
-    if (mode === 'live') return 'Dictate in real-time and get an instant, corrected transcript.';
-    return 'Record your findings, and let AI provide a clean, corrected transcript.';
+    if (mode === 'autonomous') return 'Speak naturally to split multiple patients, attach uploaded files by name, and export reports in one step.';
+    if (mode === 'batch') return 'Queue 5–50+ recordings, uploaded files, or pasted notes and generate reports together.';
+    if (mode === 'live') return 'See words appear on screen as you speak with hands-free voice commands.';
+    return 'Record 1 case (or dictate your next report right away while the first finishes).';
   };
 
   const isWideView = mode === 'batch' || mode === 'autonomous' || status === AppStatus.Success;
@@ -3960,14 +3967,12 @@ const App: React.FC = () => {
                       ? 'text-indigo-700 bg-indigo-50 dark:bg-indigo-950/40 border-indigo-300 dark:border-indigo-700/60'
                       : billingStatus.tierMode === 'upi_gateway'
                       ? 'text-teal-700 bg-teal-50 dark:bg-teal-950/40 border-teal-300 dark:border-teal-700/60'
-                      : customKeysCount > 0
+                      : customKeysCount > 0 || isDefaultAccessActive
                       ? 'text-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-700/60'
-                      : isSecretUnlocked
-                      ? 'text-purple-700 bg-purple-50 dark:bg-purple-950/40 border-purple-300 dark:border-purple-700/60'
                       : 'text-amber-700 bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700/60 animate-pulse'
                   }`}
-                  aria-label="API Billing Mode & Keys"
-                  title="API Billing Mode & Keys (Free / Paid Google / UPI Gateways)"
+                  aria-label="Billing & API Keys"
+                  title="Billing & API Keys (Free Mode ₹0 / Paid Google Key / OpenRouter UPI)"
                 >
                   <Key className="w-4 h-4" />
                   {billingStatus.tierMode === 'paid' ? (
@@ -3982,10 +3987,11 @@ const App: React.FC = () => {
                     <span className="absolute -top-1 -right-1 w-3.5 h-3.5 bg-emerald-500 text-white rounded-full text-[9px] font-bold flex items-center justify-center">
                       {customKeysCount}
                     </span>
-                  ) : isSecretUnlocked ? (
-                    <span className="absolute -top-1 -right-1 w-3.5 h-3.5 bg-purple-600 text-white rounded-full text-[9px] font-bold flex items-center justify-center">
-                      9
-                    </span>
+                  ) : isDefaultAccessActive ? (
+                    <span
+                      className="absolute -top-1 -right-1 w-3 h-3 bg-emerald-500 border-2 border-white dark:border-slate-900 rounded-full"
+                      aria-label="Active"
+                    />
                   ) : (
                     <span className="absolute -top-1 -right-1 w-3.5 h-3.5 bg-amber-500 text-white rounded-full text-[9px] font-bold flex items-center justify-center">
                       !
@@ -4015,10 +4021,10 @@ const App: React.FC = () => {
               <h1 
                 onClick={handleHeaderTitleClick}
                 className="text-lg font-extrabold text-slate-800 dark:text-slate-100 tracking-tight flex items-center justify-center gap-1.5 cursor-pointer select-none"
-                title="RADDOC's Dictation app (Click to enter secret key)"
+                title="RADDOC's Dictation App"
               >
                 <YinYangMicIcon className="w-6 h-6 shrink-0 rounded-full shadow-xs inline-block" />
-                <span>RADDOC's Dictation app</span>
+                <span>RADDOC&apos;s Dictation App</span>
               </h1>
             </div>
           </div>
@@ -4036,10 +4042,10 @@ const App: React.FC = () => {
               <h1 
                 onClick={handleHeaderTitleClick}
                 className="text-xl sm:text-2xl md:text-3xl font-extrabold text-slate-800 dark:text-slate-100 tracking-tight whitespace-nowrap flex items-center justify-center gap-2 cursor-pointer select-none"
-                title="RADDOC's Dictation app (Click to enter secret key)"
+                title="RADDOC's Dictation App"
               >
                 <YinYangMicIcon className="w-7 h-7 sm:w-8 sm:h-8 shrink-0 rounded-full shadow-xs inline-block" />
-                <span>RADDOC's Dictation app</span>
+                <span>RADDOC&apos;s Dictation App</span>
               </h1>
             </div>
             <div className="justify-self-end flex items-center gap-1.5 sm:gap-2">
@@ -4078,14 +4084,12 @@ const App: React.FC = () => {
                     ? 'text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/40 border-indigo-300 dark:border-indigo-700/60 hover:bg-indigo-100 dark:hover:bg-indigo-900/60'
                     : billingStatus.tierMode === 'upi_gateway'
                     ? 'text-teal-700 dark:text-teal-300 bg-teal-50 dark:bg-teal-950/40 border-teal-300 dark:border-teal-700/60 hover:bg-teal-100 dark:hover:bg-teal-900/60'
-                    : customKeysCount > 0
+                    : customKeysCount > 0 || isDefaultAccessActive
                     ? 'text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-700/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/60'
-                    : isSecretUnlocked
-                    ? 'text-purple-700 dark:text-purple-300 bg-purple-50 dark:bg-purple-950/40 border-purple-300 dark:border-purple-700/60 hover:bg-purple-100 dark:hover:bg-purple-900/60'
                     : 'text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700/60 hover:bg-amber-100 dark:hover:bg-amber-900/60'
                 }`}
-                aria-label="Gemini API Keys & Billing Settings"
-                title="API Billing Mode & Keys (Free / Paid Google / Indian UPI Gateways)"
+                aria-label="Billing & API Keys"
+                title="Billing & API Keys (Free Mode ₹0 / Paid Google Key / OpenRouter UPI)"
               >
                 <Key className={`w-5 h-5 shrink-0 ${
                   billingStatus.isPaidMissingKeys || billingStatus.isUpiMissingKey
@@ -4094,10 +4098,8 @@ const App: React.FC = () => {
                     ? 'text-indigo-600 dark:text-indigo-400'
                     : billingStatus.tierMode === 'upi_gateway'
                     ? 'text-teal-600 dark:text-teal-400'
-                    : customKeysCount > 0
+                    : customKeysCount > 0 || isDefaultAccessActive
                     ? 'text-emerald-600 dark:text-emerald-400'
-                    : isSecretUnlocked
-                    ? 'text-purple-600 dark:text-purple-400'
                     : 'text-amber-600 dark:text-amber-400'
                 }`} />
                 <span className="text-xs font-semibold hidden md:inline whitespace-nowrap">
@@ -4109,24 +4111,31 @@ const App: React.FC = () => {
                       : 'Paid Key (!)'
                     : billingStatus.tierMode === 'upi_gateway'
                     ? billingStatus.hasUpiKey
-                      ? billingStatus.upiPreset.supportsBrowserAudio
-                        ? 'UPI: Voice+Text'
-                        : 'UPI: Text Only'
-                      : 'UPI Key (!)'
+                      ? 'OpenRouter (UPI)'
+                      : 'OpenRouter Key (!)'
                     : customKeysCount > 0
                     ? `Free Keys (${customKeysCount})`
-                    : isSecretUnlocked
-                    ? 'Secret Keys (9)'
+                    : isDefaultAccessActive
+                    ? 'Free (₹0) • Ready'
                     : 'Add API Key (!)'}
                 </span>
-                {customKeysCount > 0 ? (
+                {billingStatus.tierMode === 'paid' ? (
+                  <span className={`md:hidden absolute -top-1 -right-1 w-4 h-4 text-white rounded-full text-[10px] font-bold flex items-center justify-center shadow-sm ${billingStatus.hasPaidKeys ? 'bg-indigo-600' : 'bg-rose-500'}`}>
+                    {billingStatus.hasPaidKeys ? '₹' : '!'}
+                  </span>
+                ) : billingStatus.tierMode === 'upi_gateway' ? (
+                  <span className={`md:hidden absolute -top-1 -right-1 w-4 h-4 text-white rounded-full text-[10px] font-bold flex items-center justify-center shadow-sm ${billingStatus.hasUpiKey ? 'bg-teal-600' : 'bg-amber-500'}`}>
+                    {billingStatus.hasUpiKey ? 'U' : '!'}
+                  </span>
+                ) : customKeysCount > 0 ? (
                   <span className="md:hidden absolute -top-1 -right-1 w-4 h-4 bg-emerald-500 text-white rounded-full text-[10px] font-bold flex items-center justify-center shadow-sm">
                     {customKeysCount}
                   </span>
-                ) : isSecretUnlocked ? (
-                  <span className="md:hidden absolute -top-1 -right-1 w-4 h-4 bg-purple-600 text-white rounded-full text-[10px] font-bold flex items-center justify-center shadow-sm">
-                    9
-                  </span>
+                ) : isDefaultAccessActive ? (
+                  <span
+                    className="md:hidden absolute -top-1 -right-1 w-3.5 h-3.5 bg-emerald-500 border-2 border-white dark:border-slate-900 rounded-full shadow-sm"
+                    aria-label="Active"
+                  />
                 ) : (
                   <span className="md:hidden absolute -top-1 -right-1 w-4 h-4 bg-amber-500 text-white rounded-full text-[10px] font-bold flex items-center justify-center shadow-sm">
                     !
@@ -4203,10 +4212,10 @@ const App: React.FC = () => {
                     ? 'bg-white dark:bg-slate-700 text-emerald-600 dark:text-emerald-400 shadow-sm'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                 }`}
-                aria-label="Live Dictation Mode"
+                aria-label="Live Dictation"
               >
                 <WaveformIcon className="w-4 h-4 shrink-0" />
-                <span className="whitespace-nowrap">Live Stream</span>
+                <span className="whitespace-nowrap">Live Dictation</span>
               </button>
               <button
                 type="button"
@@ -4223,6 +4232,9 @@ const App: React.FC = () => {
               </button>
             </nav>
           </div>
+          <p className="text-center text-[11px] text-slate-500 dark:text-slate-400 mt-1.5 px-2 max-w-3xl mx-auto">
+            <strong>Single:</strong> 1 case (or start #2 while #1 loads) • <strong>Batch:</strong> 5–50+ files/cases • <strong>Live Dictation:</strong> Words appear as you speak • <strong>Autonomous:</strong> Multi-patient + files by voice
+          </p>
 
           {/* Settings Bar + Active Billing Mode Badge */}
           <div className="mt-4 flex flex-col gap-2.5 bg-slate-100/80 dark:bg-slate-800/60 p-2.5 sm:p-3 rounded-xl border border-slate-200/70 dark:border-slate-700/60 max-w-4xl mx-auto">
@@ -4238,41 +4250,33 @@ const App: React.FC = () => {
                   billingStatus.tierMode === 'paid'
                     ? 'bg-indigo-100 text-indigo-800 border-indigo-300 dark:bg-indigo-950/60 dark:text-indigo-200 dark:border-indigo-700'
                     : billingStatus.tierMode === 'upi_gateway'
-                    ? billingStatus.upiPreset.supportsBrowserAudio
-                      ? 'bg-teal-100 text-teal-800 border-teal-300 dark:bg-teal-950/60 dark:text-teal-200 dark:border-teal-700'
-                      : 'bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-950/60 dark:text-amber-200 dark:border-amber-700'
+                    ? 'bg-teal-100 text-teal-800 border-teal-300 dark:bg-teal-950/60 dark:text-teal-200 dark:border-teal-700'
                     : 'bg-emerald-100 text-emerald-800 border-emerald-300 dark:bg-emerald-950/60 dark:text-emerald-200 dark:border-emerald-700'
                 }`}
-                title="Click to switch Free / Paid Google / Indian UPI Gateways"
+                title="Click to open Billing & API Keys (Free Mode ₹0 / Paid Google Key / OpenRouter UPI)"
               >
                 <span className={`w-2 h-2 rounded-full ${
                   billingStatus.tierMode === 'paid'
                     ? 'bg-indigo-500'
                     : billingStatus.tierMode === 'upi_gateway'
-                    ? billingStatus.upiPreset.supportsBrowserAudio
-                      ? 'bg-teal-500'
-                      : 'bg-amber-500'
+                    ? 'bg-teal-500'
                     : 'bg-emerald-500'
                 }`} />
                 <span>
                   {billingStatus.tierMode === 'paid'
                     ? billingStatus.paidFlexEnabled
-                      ? 'Paid • 50% Flex'
-                      : 'Paid • Instant'
+                      ? 'Paid Google Key • 50% Off Flex'
+                      : 'Paid Google Key • Instant Speed'
                     : billingStatus.tierMode === 'upi_gateway'
-                    ? billingStatus.upiConfig.providerId === 'openrouter'
-                      ? 'UPI: OpenRouter (Voice+Text)'
-                      : billingStatus.upiPreset.supportsBrowserAudio
-                      ? `UPI: ${billingStatus.upiPreset.displayName} (Voice+Text)`
-                      : 'UPI: Text/Notes Only'
-                    : 'Free Tier'}
+                    ? 'OpenRouter (UPI) • Voice + Text'
+                    : 'Free Mode (₹0)'}
                 </span>
               </button>
               <button
                 type="button"
                 onClick={() => openHelpGuide('upi_paid_savings')}
                 className="inline-flex items-center gap-0.5 text-[11px] font-bold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
-                title="Learn about Free Mode, Paid UPI Prepay, 50% Flex/Batch Savings & OpenRouter"
+                title="Learn about Free Mode (₹0), Paid UPI Prepay, 50% Flex/Offline Batch & OpenRouter (UPI)"
               >
                 <HelpCircle className="w-3.5 h-3.5" />
                 <span>?</span>
@@ -4295,14 +4299,14 @@ const App: React.FC = () => {
               <div className="flex items-center gap-2 w-full sm:w-auto justify-between sm:justify-start">
                   <div className="flex items-center gap-1 whitespace-nowrap">
                     <label htmlFor="routing-policy-select" className="text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-300" title="Controls how backup models are selected automatically if a model is temporarily busy or reaches its daily limit">
-                      Backup Switching:
+                      {ROUTING_POLICY_FIELD_LABEL}:
                     </label>
                     <button
                       type="button"
                       onClick={() => openHelpGuide('settings')}
                       className="text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
-                      title="Explain Backup Switching & Settings"
-                      aria-label="Explain Backup Switching"
+                      title={`Explain ${ROUTING_POLICY_FIELD_LABEL} & Settings`}
+                      aria-label={`Explain ${ROUTING_POLICY_FIELD_LABEL}`}
                     >
                       <HelpCircle className="w-3.5 h-3.5" />
                     </button>
@@ -4317,9 +4321,9 @@ const App: React.FC = () => {
                       }}
                       className="bg-white border border-slate-300 text-slate-900 text-xs sm:text-sm rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 block p-2 flex-grow sm:flex-grow-0 dark:bg-slate-700 dark:border-slate-600 dark:text-white font-medium"
                   >
-                      <option value="top_and_medium">Best + Fast Auto</option>
-                      <option value="top_only">Best Quality Only</option>
-                      <option value="selected_only">Selected Model Only</option>
+                      <option value="top_and_medium">{ROUTING_POLICY_LABELS.top_and_medium.optionLabel}</option>
+                      <option value="top_only">{ROUTING_POLICY_LABELS.top_only.optionLabel}</option>
+                      <option value="selected_only">{ROUTING_POLICY_LABELS.selected_only.optionLabel}</option>
                   </select>
               </div>
               <div className="flex items-center gap-2.5 w-full sm:w-auto justify-between sm:justify-start">
@@ -4331,7 +4335,7 @@ const App: React.FC = () => {
                     >
                         <span>Auto Error Check</span>
                         <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-blue-100 text-blue-700 dark:bg-blue-900/60 dark:text-blue-300 border border-blue-200/70 dark:border-blue-800/60">
-                          Clinical QA
+                          Safety Check
                         </span>
                     </label>
                     <button
@@ -4406,7 +4410,7 @@ const App: React.FC = () => {
                       className="text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-300 cursor-pointer flex items-center gap-1.5"
                       title="Temporarily skips busy models for 5–60 minutes so repeat reports stay fast. Turn OFF to always try your chosen model first."
                   >
-                      <span>Pause Busy Models</span>
+                      <span>Auto-Pause Busy Models</span>
                       <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-slate-200/80 text-slate-700 dark:bg-slate-700 dark:text-slate-200 border border-slate-300/70 dark:border-slate-600">
                         {isAutoPauseOnBusy ? '5m–60m Skip' : 'Always Try First'}
                       </span>
@@ -4474,7 +4478,7 @@ const App: React.FC = () => {
             {!isAutoPauseOnBusy && (
               <div className="flex items-center justify-center pt-2 border-t border-slate-200/80 dark:border-slate-700/70">
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-slate-200/80 text-slate-700 dark:bg-slate-700/80 dark:text-slate-200 border border-slate-300 dark:border-slate-600">
-                  Auto-Pause Busy Models is OFF — 5m–60m auto-skips disabled; always tries your chosen model first.
+                  Auto-Pause Busy Models is OFF — always tries your chosen model first.
                 </span>
               </div>
             )}
@@ -4510,7 +4514,7 @@ const App: React.FC = () => {
         </header>
 
         {/* Friendly Quick-Setup Callout when selected mode has no API key configured */}
-        {((billingStatus.tierMode === 'free' && customKeysCount === 0 && !isSecretUnlocked) ||
+        {((billingStatus.tierMode === 'free' && customKeysCount === 0 && !isDefaultAccessActive) ||
           billingStatus.isPaidMissingKeys ||
           billingStatus.isUpiMissingKey) && (
           <div
@@ -4531,16 +4535,16 @@ const App: React.FC = () => {
               <div className="min-w-0">
                 <p className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100">
                   {billingStatus.isPaidMissingKeys
-                    ? 'Paid Google API Key Required (9 Free Keys Are Isolated)'
+                    ? 'Paid Google API Key Required'
                     : billingStatus.isUpiMissingKey
-                    ? `${billingStatus.upiPreset.displayName} API Key Needed`
+                    ? 'OpenRouter API Key Needed'
                     : 'Free Gemini API Key Needed to Transcribe'}
                 </p>
                 <p className="text-[11px] sm:text-xs text-slate-700 dark:text-slate-300">
                   {billingStatus.isPaidMissingKeys
-                    ? 'Paid Mode never falls back to free keys. Add your billed AI Studio API key or switch back to Free Tier (₹0).'
+                    ? 'Paid Google Key uses only your billed Google AI Studio API key. Add your key in Billing & API Keys or switch back to Free Mode (₹0).'
                     : billingStatus.isUpiMissingKey
-                    ? 'Paste your gateway key inside API Billing Mode settings, or switch back to Free Tier (₹0).'
+                    ? 'Paste your OpenRouter (sk-or-v1-...) key inside Billing & API Keys → OpenRouter (UPI), or switch back to Free Mode (₹0).'
                     : 'Add one or more free Google AI Studio keys to start dictating right away. Adding 2+ keys boosts reliability when a model is busy.'}
                 </p>
               </div>
@@ -4560,7 +4564,7 @@ const App: React.FC = () => {
                 {billingStatus.isPaidMissingKeys
                   ? 'Add Paid Key'
                   : billingStatus.isUpiMissingKey
-                  ? 'Add Gateway Key'
+                  ? 'Add OpenRouter Key'
                   : 'Add Free API Key'}
               </button>
               {(billingStatus.isPaidMissingKeys || billingStatus.isUpiMissingKey) && (
@@ -4694,6 +4698,7 @@ const App: React.FC = () => {
                   setDriveSaveResult(res);
                 }}
                 onAutoSyncGlobalModel={handleBatchAutoSyncGlobalModel}
+                onSelectModel={handleManualModelSelect}
                 onOpenApiKeyModal={() => openApiKeyModal()}
                 onOpenHelpGuide={openHelpGuide}
                 onBack={() => {
@@ -4827,7 +4832,7 @@ const App: React.FC = () => {
                     <span>Android APK:</span>
                   </span>
                   <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 pl-4">
-                    Download it as APK so that you can dictate in Android mobile after minimising the app also
+                    Install the Android APK so you can keep dictating even when the app is minimized or the screen is off.
                   </p>
                 </div>
                 <a

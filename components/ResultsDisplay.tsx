@@ -20,12 +20,10 @@ import {
   UpiGatewayConfig,
   UpiGatewayPreset,
   getUpiGatewayConfig,
-  saveUpiGatewayConfig,
   hasUpiGatewayKey,
   isUpiGatewayActive,
   isUpiGatewayModelSupported,
   getUpiGatewayUnsupportedModelReason,
-  getUpiGatewayAudioLimitationReason,
 } from '../services/upiGatewayService';
 import type { HelpGuideTab } from './HelpGuideModal';
 import Spinner from './ui/Spinner';
@@ -142,7 +140,6 @@ export interface BillingAndGatewayStatus {
   upiConfig: UpiGatewayConfig;
   upiPreset: UpiGatewayPreset;
   hasUpiKey: boolean;
-  isUpiMicBlocked: boolean;
   isPaidMissingKeys: boolean;
   isUpiMissingKey: boolean;
 }
@@ -153,7 +150,7 @@ export function getBillingAndGatewaySnapshot(): BillingAndGatewayStatus {
   const paidFallbackEnabled = isPaidFlexFallbackToStandardEnabled();
   const hasPaidKeys = hasUserApiKeys();
   const upiConfig = getUpiGatewayConfig();
-  const upiPreset = UPI_GATEWAY_PRESETS[upiConfig.providerId];
+  const upiPreset = UPI_GATEWAY_PRESETS.openrouter;
   const hasUpiKey = hasUpiGatewayKey(upiConfig);
   return {
     tierMode,
@@ -163,7 +160,6 @@ export function getBillingAndGatewaySnapshot(): BillingAndGatewayStatus {
     upiConfig,
     upiPreset,
     hasUpiKey,
-    isUpiMicBlocked: tierMode === 'upi_gateway' && !upiPreset.supportsBrowserAudio,
     isPaidMissingKeys: tierMode === 'paid' && !hasPaidKeys,
     isUpiMissingKey: tierMode === 'upi_gateway' && !hasUpiKey,
   };
@@ -192,11 +188,11 @@ export function checkMicRecordingAllowed(selectedModel?: string): { allowed: boo
     return { allowed: true, reason: '' };
   }
   const cfg = getUpiGatewayConfig();
-  const preset = UPI_GATEWAY_PRESETS[cfg.providerId];
-  if (!preset.supportsBrowserAudio) {
+  if (!hasUpiGatewayKey(cfg)) {
     return {
       allowed: false,
-      reason: getUpiGatewayAudioLimitationReason(cfg),
+      reason:
+        'OpenRouter API key is required before dictating. Click Billing & API Keys at the top → OpenRouter (UPI) to paste your sk-or-v1-... key, or switch to Free Mode (₹0).',
     };
   }
   if (selectedModel && !isUpiGatewayModelSupported(selectedModel, cfg)) {
@@ -204,7 +200,7 @@ export function checkMicRecordingAllowed(selectedModel?: string): { allowed: boo
       allowed: false,
       reason:
         getUpiGatewayUnsupportedModelReason(selectedModel, cfg) ||
-        `${getModelDisplayLabel(selectedModel)} is unsupported on ${preset.displayName}. Switch to Gemini 3.8 Flash or Gemini 4 Hydrogen.`,
+        `${getModelDisplayLabel(selectedModel)} is unsupported on OpenRouter (UPI). Switch to Gemini 3.8 Flash or Gemini 4 Hydrogen.`,
     };
   }
   return { allowed: true, reason: '' };
@@ -246,7 +242,7 @@ export const FlexProgressBanner: React.FC<FlexProgressBannerProps> = ({
         />
         <span className="font-semibold">
           {isFallback
-            ? flexProgress.message || 'Switched to Instant Paid Mode — finishing report...'
+            ? flexProgress.message || 'Switched to Instant Speed — finishing report...'
             : `Half-Price Flex Mode processing... Elapsed: ${flexProgress.elapsedSeconds}s`}
         </span>
       </div>
@@ -285,7 +281,7 @@ export const BillingMicGuardBanner: React.FC<BillingMicGuardBannerProps> = ({
   className = '',
 }) => {
   const billing = useBillingAndGatewayStatus();
-  const { tierMode, paidFlexEnabled, upiConfig, upiPreset, hasUpiKey, isUpiMicBlocked, isPaidMissingKeys } = billing;
+  const { tierMode, paidFlexEnabled, upiConfig, hasUpiKey, isPaidMissingKeys } = billing;
 
   if (isLiveMode && tierMode === 'upi_gateway') {
     return (
@@ -296,10 +292,10 @@ export const BillingMicGuardBanner: React.FC<BillingMicGuardBannerProps> = ({
         role="alert"
       >
         <p className="font-bold">
-          Live Stream Requires Google AI Studio (Free or Paid Google Mode)
+          Live Dictation Requires Free Mode (₹0) or Paid Google Key
         </p>
         <p className="text-[11px] sm:text-xs leading-relaxed">
-          {upiPreset.displayName} is active for standard requests, but Gemini Live WebSocket dictation only runs under Free Mode or Paid Google Key.
+          OpenRouter (UPI) works for Single, Batch, and Autonomous voice dictations, while real-time Live Dictation (word-by-word streaming) requires Free Mode (₹0) or Paid Google Key.
         </p>
         <div className="flex flex-wrap gap-2">
           <button
@@ -315,7 +311,7 @@ export const BillingMicGuardBanner: React.FC<BillingMicGuardBannerProps> = ({
               onClick={onOpenApiKeyModal}
               className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-amber-300 dark:border-amber-700 text-xs font-semibold cursor-pointer"
             >
-              Open Billing Mode
+              Open Billing &amp; API Keys
             </button>
           )}
         </div>
@@ -331,7 +327,7 @@ export const BillingMicGuardBanner: React.FC<BillingMicGuardBannerProps> = ({
         } flex flex-wrap items-center justify-between gap-2 ${className}`}
       >
         <span>
-          <strong>Paid Speed Note:</strong> Live Stream runs in <strong>Instant Paid speed</strong> for real-time dictation (50% Flex applies to single &amp; batch reports).
+          <strong>Paid Speed Note:</strong> Live Dictation runs at <strong>Instant Speed</strong> for real-time speech (50% Off Flex applies to Single &amp; Batch reports).
         </span>
         {onOpenHelpGuide && (
           <button
@@ -355,10 +351,10 @@ export const BillingMicGuardBanner: React.FC<BillingMicGuardBannerProps> = ({
         role="alert"
       >
         <p className="font-bold">
-          Paid Google Mode is Active — Add Your Paid API Key
+          Paid Google Key is Active — Add Your Paid API Key
         </p>
         <p className="text-[11px] sm:text-xs leading-relaxed">
-          Paid Mode strictly isolates requests to your own billed Google AI Studio key and never uses the 9 free keys.
+          Paid Google Key strictly isolates requests to your own billed Google AI Studio project and never mixes with Free Mode (₹0) keys.
         </p>
         <div className="flex flex-wrap gap-2">
           {onOpenApiKeyModal && (
@@ -393,7 +389,10 @@ export const BillingMicGuardBanner: React.FC<BillingMicGuardBannerProps> = ({
         role="alert"
       >
         <p className="font-bold">
-          {upiPreset.displayName} Selected — Gateway API Key Required
+          OpenRouter (UPI) Selected — API Key Required
+        </p>
+        <p className="text-[11px] sm:text-xs leading-relaxed">
+          Paste your OpenRouter (<code className="font-mono">sk-or-v1-...</code>) key inside Billing &amp; API Keys → OpenRouter (UPI), or switch back to Free Mode (₹0).
         </p>
         <div className="flex flex-wrap gap-2">
           {onOpenApiKeyModal && (
@@ -402,7 +401,7 @@ export const BillingMicGuardBanner: React.FC<BillingMicGuardBannerProps> = ({
               onClick={onOpenApiKeyModal}
               className="px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold cursor-pointer"
             >
-              Add Gateway Key
+              Add OpenRouter Key
             </button>
           )}
           <button
@@ -411,53 +410,6 @@ export const BillingMicGuardBanner: React.FC<BillingMicGuardBannerProps> = ({
             className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-amber-300 dark:border-amber-700 text-xs font-semibold cursor-pointer"
           >
             Switch to Free Mode (₹0)
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  if (isUpiMicBlocked) {
-    return (
-      <div
-        className={`rounded-xl border border-amber-300 dark:border-amber-700/80 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 ${
-          compact ? 'p-2.5 text-xs' : 'p-3.5 text-xs sm:text-sm'
-        } space-y-2 ${className}`}
-        role="alert"
-      >
-        <p className="font-bold">
-          Mic Recording Blocked on {upiPreset.displayName} — Text / Notes / Image Templates / Q&amp;A Only
-        </p>
-        <p className="text-[11px] sm:text-xs leading-relaxed">
-          {upiPreset.audioLimitationReason} Pasted notes, <strong>.txt/.docx</strong> uploads, image templates, Clinical QA, and Q&amp;A continue working normally.
-        </p>
-        <div className="flex flex-wrap gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              saveUpiGatewayConfig({
-                providerId: 'openrouter',
-                baseUrl: UPI_GATEWAY_PRESETS.openrouter.baseUrl,
-              });
-              onOpenApiKeyModal?.();
-            }}
-            className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
-          >
-            Switch to OpenRouter UPI (Voice+Text)
-          </button>
-          <button
-            type="button"
-            onClick={() => setApiKeyTierMode('free')}
-            className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold cursor-pointer"
-          >
-            Switch to Free (₹0)
-          </button>
-          <button
-            type="button"
-            onClick={() => setApiKeyTierMode('paid')}
-            className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer"
-          >
-            Switch to Google Paid
           </button>
         </div>
       </div>
@@ -478,7 +430,7 @@ export const BillingMicGuardBanner: React.FC<BillingMicGuardBannerProps> = ({
       {modelUnsupported ? (
         <>
           <p className="font-bold">
-            {getModelDisplayLabel(selectedModel!)} is Unsupported on {upiPreset.displayName} (Excludes Robotics ER-2)
+            {getModelDisplayLabel(selectedModel!)} is Unsupported on OpenRouter (Excludes Robotics ER-2 Preview)
           </p>
           <p className="text-[11px] leading-relaxed">
             {getUpiGatewayUnsupportedModelReason(selectedModel!, upiConfig)}
@@ -491,14 +443,14 @@ export const BillingMicGuardBanner: React.FC<BillingMicGuardBannerProps> = ({
                   onClick={() => onSelectModel('gemini-3.8-flash')}
                   className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold cursor-pointer"
                 >
-                  Use Gemini 3.8 Flash
+                  Switch to Gemini 3.8 Flash
                 </button>
                 <button
                   type="button"
                   onClick={() => onSelectModel('gemini-4-hydrogen')}
                   className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold cursor-pointer"
                 >
-                  Use Gemini 4 Hydrogen
+                  Switch to Gemini 4 Hydrogen
                 </button>
               </>
             )}
@@ -507,8 +459,9 @@ export const BillingMicGuardBanner: React.FC<BillingMicGuardBannerProps> = ({
       ) : (
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span>
-            <strong>{upiPreset.displayName} (Voice+Text 6/7):</strong> Keep <strong>Silence Trim ON</strong> (max {maxMb} MB per recording; excludes Robotics ER-2).
-            {isExperimentalAudioFilterEnabled === false && ' Enable Audio Trim in Settings for longer dictations.'}
+            <strong>OpenRouter (UPI) • Voice Audio + Text Ready:</strong> Supports 6/7 models — keep{' '}
+            <strong>Silence Trim ON</strong> so recordings stay within <strong>{maxMb} MB</strong> (excludes Robotics ER-2 Preview).
+            {isExperimentalAudioFilterEnabled === false && ' Enable Silence Trim in Settings for longer dictations.'}
           </span>
           {onOpenHelpGuide && (
             <button
@@ -651,13 +604,39 @@ export const TieredModelOptgroups: React.FC<{
   models?: AIModelOption[];
   isPaidAvailable?: boolean;
 }> = ({ models = AVAILABLE_MODELS }) => {
+  const topModels = models.filter((m) => m.tier === 'top');
+  const mediumModels = models.filter((m) => m.tier === 'medium');
+  const lowModels = models.filter((m) => m.tier === 'low');
+
   return (
     <>
-      {models.map(m => (
-        <option key={m.value} value={m.value}>
-          {m.label}
-        </option>
-      ))}
+      {topModels.length > 0 && (
+        <optgroup label="Top Quality">
+          {topModels.map((m) => (
+            <option key={m.value} value={m.value}>
+              {m.label}
+            </option>
+          ))}
+        </optgroup>
+      )}
+      {mediumModels.length > 0 && (
+        <optgroup label="Balanced / Specialist">
+          {mediumModels.map((m) => (
+            <option key={m.value} value={m.value}>
+              {m.label}
+            </option>
+          ))}
+        </optgroup>
+      )}
+      {lowModels.length > 0 && (
+        <optgroup label="Light Fallback">
+          {lowModels.map((m) => (
+            <option key={m.value} value={m.value}>
+              {m.label}
+            </option>
+          ))}
+        </optgroup>
+      )}
     </>
   );
 };
@@ -2147,7 +2126,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
     try {
       await saveDictateChangesAudio(storedModificationBlob, storedModificationMeta?.name || 'Voice Changes Dictation', changesAudioScope);
       setHasPersistedChangesAudio(true);
-      showNotification('Audio successfully stored in browser storage (IndexedDB)!');
+      showNotification('Audio saved safely on this browser/device!');
     } catch (err) {
       console.error('Failed to store changes audio:', err);
       showNotification('Failed to store audio in browser.');
@@ -3157,7 +3136,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                 }`}
               >
                 <span>📄</span>
-                <span>{showRtfEditor ? 'Hide Rich Text (RTF) Editor' : 'Show Rich Text (RTF) Editor'}</span>
+                <span>{showRtfEditor ? 'Hide Formatted Editor' : 'Show Formatted Editor'}</span>
                 <span className="ml-1 text-[10px] bg-white/20 text-white px-1.5 py-0.2 rounded-full">Template Mode</span>
               </button>
             </div>
@@ -3174,7 +3153,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                   <div className="flex items-center gap-2">
                     <span className="text-xl">📄</span>
                     <h3 className="text-base sm:text-lg font-bold text-slate-800 dark:text-slate-100">
-                      Rich Text Format (RTF) Editor & Template Output
+                      Formatted Report Editor & Template Output
                     </h3>
                     <span className="text-[11px] bg-blue-600 text-white font-bold px-2 py-0.5 rounded-full shadow-xs">
                       Template Mode
@@ -3182,8 +3161,8 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                   </div>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
                     {customDocx?.name 
-                      ? `Merged into institution Word document: "${customDocx.name}". Edit formatting directly with live RTF tools or export to Word (.docx) / RTF.` 
-                      : `Merged with "${activeTemplateName}" template structure. Edit formatting and headings directly in rich text format.`}
+                      ? `Merged into institution Word document: "${customDocx.name}". Edit text & bolding live or export to Word (.docx) / RTF.` 
+                      : `Merged with "${activeTemplateName}" template structure. Edit formatting and headings live before copying or downloading.`}
                   </p>
                 </div>
                 <a
@@ -3915,7 +3894,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                       onClick={handleRetrieveStoredChangesAudio}
                       disabled={isRetrievingChangesAudio}
                       className="inline-flex items-center gap-1.5 bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/60 dark:hover:bg-indigo-900/80 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 font-bold py-2 px-3.5 rounded-xl text-xs sm:text-sm shadow-xs transition-colors cursor-pointer"
-                      title="Retrieve previously stored changes audio from browser IndexedDB"
+                      title="Retrieve previously saved changes audio from this browser"
                     >
                       <FolderDown className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
                       <span>{isRetrievingChangesAudio ? 'Retrieving...' : 'Retrieve Stored Audio'}</span>
@@ -4091,7 +4070,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                   type="button"
                   onClick={handleSaveCurrentChangesAudio}
                   className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded-lg bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:hover:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 transition-colors cursor-pointer"
-                  title="Store audio into browser IndexedDB"
+                  title="Save audio safely on this browser/device"
                 >
                   <span>Store Audio</span>
                 </button>
@@ -4261,7 +4240,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                       Interrupted Continuation Audio Detected
                     </p>
                     <p className="text-xs sm:text-sm text-amber-700 dark:text-amber-300">
-                      Found continuation audio chunks auto-saved at {new Date(continueUnsavedSession.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })} ({Math.round(continueUnsavedSession.totalBytes / 1024)} KB).
+                      Found unsaved continuation audio from {new Date(continueUnsavedSession.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })} ({Math.round(continueUnsavedSession.totalBytes / 1024)} KB).
                     </p>
                   </div>
                 </div>
@@ -4337,7 +4316,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
               <button
                 onClick={handleDownloadCompacted}
                 className="bg-amber-600 text-white font-bold py-2.5 px-5 rounded-xl hover:bg-amber-700 focus:outline-none focus:ring-2 focus:ring-amber-500 focus:ring-opacity-50 transition-all shadow-sm w-full lg:w-auto flex items-center justify-center gap-2 min-h-[44px]"
-                title={`Download VAD-trimmed Ogg/Opus (32 kbps) compacted audio (${prefilterStats?.keptDurationSec ? `${formatPrefilterDuration(prefilterStats.keptDurationSec)}, ` : ''}${compactedAudioBlob.size >= 1024 * 1024 ? `${(compactedAudioBlob.size / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(compactedAudioBlob.size / 1024))} KB`})`}
+                title={`Download compacted audio (silent pauses removed${prefilterStats?.keptDurationSec ? ` • ${formatPrefilterDuration(prefilterStats.keptDurationSec)}, ` : ' • '}${compactedAudioBlob.size >= 1024 * 1024 ? `${(compactedAudioBlob.size / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(compactedAudioBlob.size / 1024))} KB`})`}
               >
                 <DownloadIcon className="w-4 h-4" />
                 Download Compacted Audio
@@ -4438,7 +4417,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                         <button
                             onClick={handleDownloadCompacted}
                             className="flex items-center justify-center gap-2 bg-amber-600 hover:bg-amber-700 active:bg-amber-800 text-white font-bold py-2 px-4 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-400 transition-all shadow-sm text-sm whitespace-nowrap min-h-[40px] w-full sm:w-auto cursor-pointer"
-                            title="Download VAD-trimmed Ogg/Opus (32 kbps) compacted audio"
+                            title="Download compacted audio (silent pauses removed)"
                         >
                             <DownloadIcon className="w-4 h-4"/>
                             Download Compacted Audio
