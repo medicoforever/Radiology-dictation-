@@ -1,7 +1,33 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import ChatInterface from './ChatInterface';
 import { useAudioRecorder } from '../hooks/useAudioRecorder';
-import { continueAudioDictation, modifyFindingWithAudio, modifyReportWithAudio, runComplexImpressionGeneration, transcribeAudioForPrompt, detectAndExtractTemplate, mergeDictatedFindingsWithTemplate } from '../services/geminiService';
+import { continueAudioDictation, modifyFindingWithAudio, modifyReportWithAudio, runComplexImpressionGeneration, transcribeAudioForPrompt, detectAndExtractTemplate, mergeDictatedFindingsWithTemplate, RoutingProgressUpdate, FlexProgressUpdate } from '../services/geminiService';
+import {
+  clearModelTemporarilyUnavailable,
+  ApiKeyTierMode,
+  getApiKeyTierMode,
+  setApiKeyTierMode,
+  isPaidFlexModeEnabled,
+  isPaidFlexFallbackToStandardEnabled,
+  hasUserApiKeys,
+  API_KEYS_UPDATED_EVENT,
+  API_KEY_SETTINGS_UPDATED_EVENT,
+} from '../services/apiKeyService';
+import {
+  UPI_GATEWAY_UPDATED_EVENT,
+  UPI_GATEWAY_MAX_INLINE_BYTES,
+  UPI_GATEWAY_PRESETS,
+  UpiGatewayConfig,
+  UpiGatewayPreset,
+  getUpiGatewayConfig,
+  saveUpiGatewayConfig,
+  hasUpiGatewayKey,
+  isUpiGatewayActive,
+  isUpiGatewayModelSupported,
+  getUpiGatewayUnsupportedModelReason,
+  getUpiGatewayAudioLimitationReason,
+} from '../services/upiGatewayService';
+import type { HelpGuideTab } from './HelpGuideModal';
 import Spinner from './ui/Spinner';
 import PencilIcon from './icons/PencilIcon';
 import MicPlusIcon from './icons/MicPlusIcon';
@@ -68,10 +94,17 @@ interface ResultsDisplayProps {
   onSwitchToBatch: () => void;
   selectedModel: string;
   onModelChange: (model: string) => void;
+  onAutoSyncModel?: (winningModel: string, requestedModel: string) => void;
   onReprocess: (extraFiles?: File[]) => void;
   onUpdateFinding: (index: number, newText: string) => void;
   onAllFindingsUpdate: (findings: string[]) => void;
-  onContinueDictation: (newAudioBlob: Blob, mergedBlob?: Blob) => Promise<void>;
+  onContinueDictation: (
+    newAudioBlob: Blob,
+    mergedBlob?: Blob,
+    onRoutingUpdate?: (u: RoutingProgressUpdate) => void,
+    onFlexProgress?: (u: FlexProgressUpdate) => void,
+    switchToInstantSignal?: AbortSignal
+  ) => Promise<void>;
   onAudioBlobUpdate?: (newBlob: Blob) => void;
   customPrompt: string;
   onCustomPromptChange: (prompt: string) => void;
@@ -83,6 +116,7 @@ interface ResultsDisplayProps {
   onStopLive?: () => void;
   liveStatus?: string;
   liveError?: string | null;
+  liveRoutingNotice?: { fromModel: string; toModel: string; reason?: string } | null;
   onPauseLive?: () => void;
   onResumeLive?: () => void;
   audioLevel?: number;
@@ -90,6 +124,8 @@ interface ResultsDisplayProps {
   identifiedErrors?: IdentifiedError[];
   errorCheckStatus?: 'idle' | 'checking' | 'complete';
   onOpenMacrosModal?: () => void;
+  onOpenApiKeyModal?: () => void;
+  onOpenHelpGuide?: (tab?: HelpGuideTab) => void;
   initialExtraFiles?: File[];
   isExperimentalAudioFilterEnabled?: boolean;
   prefilterStats?: AudioPrefilterStats | null;
@@ -97,6 +133,397 @@ interface ResultsDisplayProps {
   patientReports?: PatientReportSegment[];
   storageScopeKey?: string;
 }
+
+export interface BillingAndGatewayStatus {
+  tierMode: ApiKeyTierMode;
+  paidFlexEnabled: boolean;
+  paidFallbackEnabled: boolean;
+  hasPaidKeys: boolean;
+  upiConfig: UpiGatewayConfig;
+  upiPreset: UpiGatewayPreset;
+  hasUpiKey: boolean;
+  isUpiMicBlocked: boolean;
+  isPaidMissingKeys: boolean;
+  isUpiMissingKey: boolean;
+}
+
+export function getBillingAndGatewaySnapshot(): BillingAndGatewayStatus {
+  const tierMode = getApiKeyTierMode();
+  const paidFlexEnabled = isPaidFlexModeEnabled();
+  const paidFallbackEnabled = isPaidFlexFallbackToStandardEnabled();
+  const hasPaidKeys = hasUserApiKeys();
+  const upiConfig = getUpiGatewayConfig();
+  const upiPreset = UPI_GATEWAY_PRESETS[upiConfig.providerId];
+  const hasUpiKey = hasUpiGatewayKey(upiConfig);
+  return {
+    tierMode,
+    paidFlexEnabled,
+    paidFallbackEnabled,
+    hasPaidKeys,
+    upiConfig,
+    upiPreset,
+    hasUpiKey,
+    isUpiMicBlocked: tierMode === 'upi_gateway' && !upiPreset.supportsBrowserAudio,
+    isPaidMissingKeys: tierMode === 'paid' && !hasPaidKeys,
+    isUpiMissingKey: tierMode === 'upi_gateway' && !hasUpiKey,
+  };
+}
+
+export function useBillingAndGatewayStatus(): BillingAndGatewayStatus {
+  const [status, setStatus] = useState<BillingAndGatewayStatus>(() => getBillingAndGatewaySnapshot());
+
+  useEffect(() => {
+    const sync = () => setStatus(getBillingAndGatewaySnapshot());
+    window.addEventListener(API_KEYS_UPDATED_EVENT, sync);
+    window.addEventListener(API_KEY_SETTINGS_UPDATED_EVENT, sync);
+    window.addEventListener(UPI_GATEWAY_UPDATED_EVENT, sync);
+    return () => {
+      window.removeEventListener(API_KEYS_UPDATED_EVENT, sync);
+      window.removeEventListener(API_KEY_SETTINGS_UPDATED_EVENT, sync);
+      window.removeEventListener(UPI_GATEWAY_UPDATED_EVENT, sync);
+    };
+  }, []);
+
+  return status;
+}
+
+export function checkMicRecordingAllowed(selectedModel?: string): { allowed: boolean; reason: string } {
+  if (!isUpiGatewayActive()) {
+    return { allowed: true, reason: '' };
+  }
+  const cfg = getUpiGatewayConfig();
+  const preset = UPI_GATEWAY_PRESETS[cfg.providerId];
+  if (!preset.supportsBrowserAudio) {
+    return {
+      allowed: false,
+      reason: getUpiGatewayAudioLimitationReason(cfg),
+    };
+  }
+  if (selectedModel && !isUpiGatewayModelSupported(selectedModel, cfg)) {
+    return {
+      allowed: false,
+      reason:
+        getUpiGatewayUnsupportedModelReason(selectedModel, cfg) ||
+        `${getModelDisplayLabel(selectedModel)} is unsupported on ${preset.displayName}. Switch to Gemini 3.8 Flash or Gemini 4 Hydrogen.`,
+    };
+  }
+  return { allowed: true, reason: '' };
+}
+
+export interface FlexProgressBannerProps {
+  flexProgress: FlexProgressUpdate | null;
+  onSwitchToInstant?: () => void;
+  compact?: boolean;
+  className?: string;
+}
+
+export const FlexProgressBanner: React.FC<FlexProgressBannerProps> = ({
+  flexProgress,
+  onSwitchToInstant,
+  compact = false,
+  className = '',
+}) => {
+  if (!flexProgress || flexProgress.stage === 'completed') return null;
+  const isFallback = flexProgress.stage === 'fallback_standard';
+  const showSwitchBtn = Boolean(onSwitchToInstant) && !isFallback;
+
+  return (
+    <div
+      className={`rounded-xl border flex flex-wrap items-center justify-between gap-2 ${
+        compact ? 'px-2.5 py-1.5 text-[11px]' : 'px-3.5 py-2.5 text-xs'
+      } ${
+        isFallback
+          ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200'
+          : 'bg-indigo-50 dark:bg-indigo-950/40 border-indigo-300 dark:border-indigo-700/80 text-indigo-900 dark:text-indigo-200'
+      } ${className}`}
+      role="status"
+    >
+      <div className="flex items-center gap-2 min-w-0">
+        <span
+          className={`w-2 h-2 rounded-full shrink-0 ${
+            isFallback ? 'bg-amber-500' : 'bg-indigo-500 animate-ping'
+          }`}
+        />
+        <span className="font-semibold">
+          {isFallback
+            ? flexProgress.message || 'Switched to Instant Paid Mode — finishing report...'
+            : `Half-Price Flex Mode processing... Elapsed: ${flexProgress.elapsedSeconds}s`}
+        </span>
+      </div>
+      {showSwitchBtn && (
+        <button
+          type="button"
+          onClick={onSwitchToInstant}
+          className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[11px] shadow-2xs transition-colors cursor-pointer shrink-0"
+        >
+          Switch to Instant Paid Now
+        </button>
+      )}
+    </div>
+  );
+};
+
+export interface BillingMicGuardBannerProps {
+  selectedModel?: string;
+  onSelectModel?: (model: string) => void;
+  onOpenApiKeyModal?: () => void;
+  onOpenHelpGuide?: (tab?: HelpGuideTab) => void;
+  isExperimentalAudioFilterEnabled?: boolean;
+  isLiveMode?: boolean;
+  compact?: boolean;
+  className?: string;
+}
+
+export const BillingMicGuardBanner: React.FC<BillingMicGuardBannerProps> = ({
+  selectedModel,
+  onSelectModel,
+  onOpenApiKeyModal,
+  onOpenHelpGuide,
+  isExperimentalAudioFilterEnabled,
+  isLiveMode = false,
+  compact = false,
+  className = '',
+}) => {
+  const billing = useBillingAndGatewayStatus();
+  const { tierMode, paidFlexEnabled, upiConfig, upiPreset, hasUpiKey, isUpiMicBlocked, isPaidMissingKeys } = billing;
+
+  if (isLiveMode && tierMode === 'upi_gateway') {
+    return (
+      <div
+        className={`rounded-xl border border-amber-300 dark:border-amber-700/80 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 ${
+          compact ? 'p-2.5 text-xs' : 'p-3.5 text-xs sm:text-sm'
+        } space-y-2 ${className}`}
+        role="alert"
+      >
+        <p className="font-bold">
+          Live Stream Requires Google AI Studio (Free or Paid Google Mode)
+        </p>
+        <p className="text-[11px] sm:text-xs leading-relaxed">
+          {upiPreset.displayName} is active for standard requests, but Gemini Live WebSocket dictation only runs under Free Mode or Paid Google Key.
+        </p>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => setApiKeyTierMode('free')}
+            className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold cursor-pointer"
+          >
+            Switch to Free Mode (₹0)
+          </button>
+          {onOpenApiKeyModal && (
+            <button
+              type="button"
+              onClick={onOpenApiKeyModal}
+              className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-amber-300 dark:border-amber-700 text-xs font-semibold cursor-pointer"
+            >
+              Open Billing Mode
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (isLiveMode && tierMode === 'paid' && paidFlexEnabled) {
+    return (
+      <div
+        className={`rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/70 dark:bg-indigo-950/30 text-indigo-900 dark:text-indigo-200 ${
+          compact ? 'px-3 py-2 text-[11px]' : 'px-3.5 py-2.5 text-xs'
+        } flex flex-wrap items-center justify-between gap-2 ${className}`}
+      >
+        <span>
+          <strong>Paid Speed Note:</strong> Live Stream runs in <strong>Instant Paid speed</strong> for real-time dictation (50% Flex applies to single &amp; batch reports).
+        </span>
+        {onOpenHelpGuide && (
+          <button
+            type="button"
+            onClick={() => onOpenHelpGuide('upi_paid_savings')}
+            className="text-[11px] font-bold underline cursor-pointer shrink-0"
+          >
+            Pricing Guide ?
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  if (isPaidMissingKeys) {
+    return (
+      <div
+        className={`rounded-xl border border-rose-300 dark:border-rose-700/80 bg-rose-50 dark:bg-rose-950/40 text-rose-900 dark:text-rose-200 ${
+          compact ? 'p-2.5 text-xs' : 'p-3.5 text-xs sm:text-sm'
+        } space-y-2 ${className}`}
+        role="alert"
+      >
+        <p className="font-bold">
+          Paid Google Mode is Active — Add Your Paid API Key
+        </p>
+        <p className="text-[11px] sm:text-xs leading-relaxed">
+          Paid Mode strictly isolates requests to your own billed Google AI Studio key and never uses the 9 free keys.
+        </p>
+        <div className="flex flex-wrap gap-2">
+          {onOpenApiKeyModal && (
+            <button
+              type="button"
+              onClick={onOpenApiKeyModal}
+              className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer"
+            >
+              Add Paid Key
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setApiKeyTierMode('free')}
+            className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-rose-300 dark:border-rose-700 text-xs font-semibold cursor-pointer"
+          >
+            Switch to Free Mode (₹0)
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (tierMode !== 'upi_gateway') return null;
+
+  if (!hasUpiKey) {
+    return (
+      <div
+        className={`rounded-xl border border-amber-300 dark:border-amber-700/80 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 ${
+          compact ? 'p-2.5 text-xs' : 'p-3.5 text-xs sm:text-sm'
+        } space-y-2 ${className}`}
+        role="alert"
+      >
+        <p className="font-bold">
+          {upiPreset.displayName} Selected — Gateway API Key Required
+        </p>
+        <div className="flex flex-wrap gap-2">
+          {onOpenApiKeyModal && (
+            <button
+              type="button"
+              onClick={onOpenApiKeyModal}
+              className="px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold cursor-pointer"
+            >
+              Add Gateway Key
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setApiKeyTierMode('free')}
+            className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-amber-300 dark:border-amber-700 text-xs font-semibold cursor-pointer"
+          >
+            Switch to Free Mode (₹0)
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (isUpiMicBlocked) {
+    return (
+      <div
+        className={`rounded-xl border border-amber-300 dark:border-amber-700/80 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 ${
+          compact ? 'p-2.5 text-xs' : 'p-3.5 text-xs sm:text-sm'
+        } space-y-2 ${className}`}
+        role="alert"
+      >
+        <p className="font-bold">
+          Mic Recording Blocked on {upiPreset.displayName} — Text / Notes / Image Templates / Q&amp;A Only
+        </p>
+        <p className="text-[11px] sm:text-xs leading-relaxed">
+          {upiPreset.audioLimitationReason} Pasted notes, <strong>.txt/.docx</strong> uploads, image templates, Clinical QA, and Q&amp;A continue working normally.
+        </p>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              saveUpiGatewayConfig({
+                providerId: 'openrouter',
+                baseUrl: UPI_GATEWAY_PRESETS.openrouter.baseUrl,
+              });
+              onOpenApiKeyModal?.();
+            }}
+            className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
+          >
+            Switch to OpenRouter UPI (Voice+Text)
+          </button>
+          <button
+            type="button"
+            onClick={() => setApiKeyTierMode('free')}
+            className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold cursor-pointer"
+          >
+            Switch to Free (₹0)
+          </button>
+          <button
+            type="button"
+            onClick={() => setApiKeyTierMode('paid')}
+            className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer"
+          >
+            Switch to Google Paid
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const modelUnsupported = selectedModel && !isUpiGatewayModelSupported(selectedModel, upiConfig);
+  const maxMb = (UPI_GATEWAY_MAX_INLINE_BYTES / (1024 * 1024)).toFixed(1);
+
+  return (
+    <div
+      className={`rounded-xl border ${
+        modelUnsupported
+          ? 'border-rose-300 dark:border-rose-700/80 bg-rose-50 dark:bg-rose-950/35 text-rose-900 dark:text-rose-200'
+          : 'border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/70 dark:bg-emerald-950/25 text-emerald-900 dark:text-emerald-200'
+      } ${compact ? 'p-2.5 text-[11px]' : 'p-3 text-xs'} space-y-1.5 ${className}`}
+    >
+      {modelUnsupported ? (
+        <>
+          <p className="font-bold">
+            {getModelDisplayLabel(selectedModel!)} is Unsupported on {upiPreset.displayName} (Excludes Robotics ER-2)
+          </p>
+          <p className="text-[11px] leading-relaxed">
+            {getUpiGatewayUnsupportedModelReason(selectedModel!, upiConfig)}
+          </p>
+          <div className="flex flex-wrap gap-2 pt-0.5">
+            {onSelectModel && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onSelectModel('gemini-3.8-flash')}
+                  className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold cursor-pointer"
+                >
+                  Use Gemini 3.8 Flash
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSelectModel('gemini-4-hydrogen')}
+                  className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold cursor-pointer"
+                >
+                  Use Gemini 4 Hydrogen
+                </button>
+              </>
+            )}
+          </div>
+        </>
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span>
+            <strong>{upiPreset.displayName} (Voice+Text 6/7):</strong> Keep <strong>Silence Trim ON</strong> (max {maxMb} MB per recording; excludes Robotics ER-2).
+            {isExperimentalAudioFilterEnabled === false && ' Enable Audio Trim in Settings for longer dictations.'}
+          </span>
+          {onOpenHelpGuide && (
+            <button
+              type="button"
+              onClick={() => onOpenHelpGuide('upi_paid_savings')}
+              className="text-[11px] font-bold underline cursor-pointer shrink-0"
+            >
+              Details ?
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
 
 const formatLiveMessageForUser = (rawText: string): string => {
   if (!rawText) return '';
@@ -245,6 +672,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
   onSwitchToBatch,
   selectedModel,
   onModelChange,
+  onAutoSyncModel,
   onReprocess,
   onUpdateFinding,
   onAllFindingsUpdate,
@@ -260,6 +688,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
   onStopLive,
   liveStatus,
   liveError,
+  liveRoutingNotice = null,
   onPauseLive,
   onResumeLive,
   audioLevel = 0,
@@ -267,6 +696,8 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
   identifiedErrors = [],
   errorCheckStatus = 'idle',
   onOpenMacrosModal,
+  onOpenApiKeyModal,
+  onOpenHelpGuide,
   initialExtraFiles,
   isExperimentalAudioFilterEnabled = false,
   prefilterStats = null,
@@ -401,10 +832,33 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
   const [isTemplateModalOpen, setIsTemplateModalOpen] = useState<boolean>(false);
   const [isMergingTemplate, setIsMergingTemplate] = useState<boolean>(false);
   const [mergingTemplateName, setMergingTemplateName] = useState<string | null>(null);
+  const [mergeRoutingState, setMergeRoutingState] = useState<RoutingProgressUpdate | null>(null);
+  const [modificationRoutingState, setModificationRoutingState] = useState<RoutingProgressUpdate | null>(null);
+  const [continuationRoutingState, setContinuationRoutingState] = useState<RoutingProgressUpdate | null>(null);
+  const [rowRoutingState, setRowRoutingState] = useState<RoutingProgressUpdate | null>(null);
+  const [agenticRoutingState, setAgenticRoutingState] = useState<RoutingProgressUpdate | null>(null);
+
+  const [mergeFlexProgress, setMergeFlexProgress] = useState<FlexProgressUpdate | null>(null);
+  const [modificationFlexProgress, setModificationFlexProgress] = useState<FlexProgressUpdate | null>(null);
+  const [continuationFlexProgress, setContinuationFlexProgress] = useState<FlexProgressUpdate | null>(null);
+  const [rowFlexProgress, setRowFlexProgress] = useState<FlexProgressUpdate | null>(null);
+
+  const mergeSwitchCtrlRef = useRef<AbortController | null>(null);
+  const modificationSwitchCtrlRef = useRef<AbortController | null>(null);
+  const continuationSwitchCtrlRef = useRef<AbortController | null>(null);
+  const rowSwitchCtrlRef = useRef<AbortController | null>(null);
 
   const handleSelectTemplateToMerge = async (template: ReportTemplate | ReportTemplate[]) => {
     setIsTemplateModalOpen(false);
     setIsMergingTemplate(true);
+    setMergeFlexProgress(null);
+    const switchCtrl = new AbortController();
+    mergeSwitchCtrlRef.current = switchCtrl;
+    setMergeRoutingState({
+      requestedModel: selectedModel,
+      activeModel: selectedModel,
+      phase: 'attempting',
+    });
     setUndoState(findings); // Save snapshot for instant undo
 
     const templates = Array.isArray(template) ? template : [template];
@@ -432,8 +886,21 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
         bundle.promptText,
         bundle.docxData,
         undefined,
-        combinedImgs
+        combinedImgs,
+        {
+          onRoutingUpdate: setMergeRoutingState,
+          onFlexProgress: setMergeFlexProgress,
+          switchToInstantSignal: switchCtrl.signal,
+          onModelResolved: ({ requestedModel, winningModel }) => {
+            if (winningModel && winningModel !== requestedModel) {
+              onAutoSyncModel?.(winningModel, requestedModel);
+            }
+          },
+        }
       );
+      if (merged.winningModel && merged.winningModel !== selectedModel) {
+        onAutoSyncModel?.(merged.winningModel, selectedModel);
+      }
       onAllFindingsUpdate(merged);
       setShowRtfEditor(true);
       showNotification(`Merged with ${templateName}!`);
@@ -441,8 +908,11 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
       console.error("Failed to merge dictated findings with template:", err);
       showNotification(`Merge failed: ${err instanceof Error ? err.message : 'Unknown error'}`);
     } finally {
+      mergeSwitchCtrlRef.current = null;
+      setMergeFlexProgress(null);
       setIsMergingTemplate(false);
       setMergingTemplateName(null);
+      setMergeRoutingState(null);
     }
   };
 
@@ -1316,6 +1786,11 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
   };
 
   const handleStartRowDictation = async (index: number) => {
+    const micCheck = checkMicRecordingAllowed(selectedModel);
+    if (!micCheck.allowed) {
+      setContinuationError({ index, message: micCheck.reason });
+      return;
+    }
     setUndoState(null);
     if (isLive) onPauseLive?.();
     setEditingIndex(null);
@@ -1337,53 +1812,98 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
 
   /** Applies global report modifications after pre-filtering any audio inputs (leaving docs/images untouched). */
   const applyFilteredReportModification = async (inputs: Blob | Blob[]) => {
-    const filteredInputs = await prefilterInputForGemini(inputs);
-    const newFindings = await modifyReportWithAudio(
-      findings,
-      filteredInputs,
-      selectedModel,
-      customPrompt,
-      customImages,
-      customDocx,
-      {
-        onSpokenTemplateResolved: (resolved) => {
-          onCustomPromptChange(resolved.promptText);
-          onCustomDocxChange?.(resolved.docxData);
-          if (onCustomImagesChange && resolved.images && resolved.images.length > 0) {
-            onCustomImagesChange(resolved.images);
-          }
-          setShowRtfEditor(true);
-        },
+    setModificationFlexProgress(null);
+    const switchCtrl = new AbortController();
+    modificationSwitchCtrlRef.current = switchCtrl;
+    setModificationRoutingState({
+      requestedModel: selectedModel,
+      activeModel: selectedModel,
+      phase: 'attempting',
+    });
+    try {
+      const filteredInputs = await prefilterInputForGemini(inputs);
+      const newFindings = await modifyReportWithAudio(
+        findings,
+        filteredInputs,
+        selectedModel,
+        customPrompt,
+        customImages,
+        customDocx,
+        {
+          onRoutingUpdate: setModificationRoutingState,
+          onFlexProgress: setModificationFlexProgress,
+          switchToInstantSignal: switchCtrl.signal,
+          onModelResolved: ({ requestedModel, winningModel }) => {
+            if (winningModel && winningModel !== requestedModel) {
+              onAutoSyncModel?.(winningModel, requestedModel);
+            }
+          },
+          onSpokenTemplateResolved: (resolved) => {
+            onCustomPromptChange(resolved.promptText);
+            onCustomDocxChange?.(resolved.docxData);
+            if (onCustomImagesChange && resolved.images && resolved.images.length > 0) {
+              onCustomImagesChange(resolved.images);
+            }
+            setShowRtfEditor(true);
+          },
+        }
+      );
+      if (newFindings.winningModel && newFindings.winningModel !== selectedModel) {
+        onAutoSyncModel?.(newFindings.winningModel, selectedModel);
       }
-    );
-    onAllFindingsUpdate(newFindings);
+      onAllFindingsUpdate(newFindings);
+    } finally {
+      modificationSwitchCtrlRef.current = null;
+      setModificationFlexProgress(null);
+      setModificationRoutingState(null);
+    }
   };
 
   /** Merges raw audio for Download Audio and passes raw new audio to App.tsx (which handles continuation pre-filtering). */
   const mergeAndApplyContinuationAudio = async (newRecordedBlob: Blob) => {
-    setIsMergingAudio(true);
-    let merged: Blob;
-    if (audioBlob) {
-      const candidates = Array.isArray(audioBlob) ? audioBlob : [audioBlob];
-      let baseAudioBlob: Blob | undefined;
-      for (const candidate of candidates) {
-        const classified = await classifyBlobForPrefilter(candidate);
-        if (classified.isAudio) {
-          baseAudioBlob = candidate;
-          break;
+    setContinuationFlexProgress(null);
+    const switchCtrl = new AbortController();
+    continuationSwitchCtrlRef.current = switchCtrl;
+    setContinuationRoutingState({
+      requestedModel: selectedModel,
+      activeModel: selectedModel,
+      phase: 'attempting',
+    });
+    try {
+      setIsMergingAudio(true);
+      let merged: Blob;
+      if (audioBlob) {
+        const candidates = Array.isArray(audioBlob) ? audioBlob : [audioBlob];
+        let baseAudioBlob: Blob | undefined;
+        for (const candidate of candidates) {
+          const classified = await classifyBlobForPrefilter(candidate);
+          if (classified.isAudio) {
+            baseAudioBlob = candidate;
+            break;
+          }
         }
+        merged = baseAudioBlob ? await mergeAudioBlobs(baseAudioBlob, newRecordedBlob) : newRecordedBlob;
+      } else {
+        merged = newRecordedBlob;
       }
-      merged = baseAudioBlob ? await mergeAudioBlobs(baseAudioBlob, newRecordedBlob) : newRecordedBlob;
-    } else {
-      merged = newRecordedBlob;
-    }
-    setMergedContinuationBlob(merged);
-    onAudioBlobUpdate?.(merged);
-    setIsMergingAudio(false);
+      setMergedContinuationBlob(merged);
+      onAudioBlobUpdate?.(merged);
+      setIsMergingAudio(false);
 
-    // Process with Gemini continuation in background (App.tsx:handleContinueDictation handles pre-filtering once)
-    setUndoState(findings);
-    await onContinueDictation(newRecordedBlob, merged);
+      // Process with Gemini continuation in background (App.tsx:handleContinueDictation handles pre-filtering once)
+      setUndoState(findings);
+      await onContinueDictation(
+        newRecordedBlob,
+        merged,
+        (u) => setContinuationRoutingState(u),
+        (u) => setContinuationFlexProgress(u),
+        switchCtrl.signal
+      );
+    } finally {
+      continuationSwitchCtrlRef.current = null;
+      setContinuationFlexProgress(null);
+      setContinuationRoutingState(null);
+    }
   };
 
   const handleStopRowDictation = async () => {
@@ -1395,11 +1915,34 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
 
     if (audioBlob && audioBlob.size > 0) {
       setProcessingIndex(currentIndex);
+      setRowFlexProgress(null);
+      const switchCtrl = new AbortController();
+      rowSwitchCtrlRef.current = switchCtrl;
+      setRowRoutingState({
+        requestedModel: selectedModel,
+        activeModel: selectedModel,
+        phase: 'attempting',
+      });
       setUndoState(findings);
       try {
         const existingText = findings[currentIndex];
         const filteredAudio = await prefilterInputForGemini(audioBlob);
-        const newText = await continueAudioDictation(existingText, filteredAudio, customPrompt, selectedModel);
+        const newText = await continueAudioDictation(
+          existingText,
+          filteredAudio,
+          customPrompt,
+          selectedModel,
+          {
+            onRoutingUpdate: setRowRoutingState,
+            onFlexProgress: setRowFlexProgress,
+            switchToInstantSignal: switchCtrl.signal,
+            onModelResolved: ({ requestedModel, winningModel }) => {
+              if (winningModel && winningModel !== requestedModel) {
+                onAutoSyncModel?.(winningModel, requestedModel);
+              }
+            },
+          }
+        );
         const separator = existingText.trim().length > 0 && !existingText.endsWith(' ') ? ' ' : '';
         const updatedText = existingText + separator + newText.trim();
         onUpdateFinding(currentIndex, updatedText);
@@ -1407,13 +1950,21 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
         const message = err instanceof Error ? err.message : 'An unknown error occurred.';
         setContinuationError({ index: currentIndex, message });
       } finally {
+        rowSwitchCtrlRef.current = null;
+        setRowFlexProgress(null);
         setProcessingIndex(null);
+        setRowRoutingState(null);
       }
     }
     if (isLive) onResumeLive?.();
   };
 
   const handleStartDictateEdit = async (index: number) => {
+    const micCheck = checkMicRecordingAllowed(selectedModel);
+    if (!micCheck.allowed) {
+      setContinuationError({ index, message: micCheck.reason });
+      return;
+    }
     setUndoState(null);
     if (isLive) onPauseLive?.();
     setEditingIndex(null);
@@ -1436,23 +1987,54 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
 
     if (audioBlob && audioBlob.size > 0) {
         setProcessingIndex(currentIndex);
+        setRowFlexProgress(null);
+        const switchCtrl = new AbortController();
+        rowSwitchCtrlRef.current = switchCtrl;
+        setRowRoutingState({
+          requestedModel: selectedModel,
+          activeModel: selectedModel,
+          phase: 'attempting',
+        });
         setUndoState(findings);
         try {
             const existingText = findings[currentIndex];
             const filteredAudio = await prefilterInputForGemini(audioBlob);
-            const modifiedText = await modifyFindingWithAudio(existingText, filteredAudio, customPrompt, selectedModel);
+            const modifiedText = await modifyFindingWithAudio(
+              existingText,
+              filteredAudio,
+              customPrompt,
+              selectedModel,
+              {
+                onRoutingUpdate: setRowRoutingState,
+                onFlexProgress: setRowFlexProgress,
+                switchToInstantSignal: switchCtrl.signal,
+                onModelResolved: ({ requestedModel, winningModel }) => {
+                  if (winningModel && winningModel !== requestedModel) {
+                    onAutoSyncModel?.(winningModel, requestedModel);
+                  }
+                },
+              }
+            );
             onUpdateFinding(currentIndex, modifiedText);
         } catch (err) {
             const message = err instanceof Error ? err.message : 'An unknown error occurred.';
             setContinuationError({ index: currentIndex, message });
         } finally {
+            rowSwitchCtrlRef.current = null;
+            setRowFlexProgress(null);
             setProcessingIndex(null);
+            setRowRoutingState(null);
         }
     }
     if (isLive) onResumeLive?.();
   };
 
   const handleStartContinue = async () => {
+    const micCheck = checkMicRecordingAllowed(selectedModel);
+    if (!micCheck.allowed) {
+      setContinuationState({ status: 'idle', error: micCheck.reason });
+      return;
+    }
     setUndoState(null);
     setContinuationState({ status: 'recording', error: null });
     await startContinuingRecording();
@@ -1482,6 +2064,11 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
   };
 
   const handleStartModification = async () => {
+    const micCheck = checkMicRecordingAllowed(selectedModel);
+    if (!micCheck.allowed) {
+      setModificationError(micCheck.reason);
+      return;
+    }
     setUndoState(null);
     if (isLive) onPauseLive?.();
     setModificationError(null);
@@ -1736,6 +2323,11 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                 setIsTranscribingComplex(false);
             }
         } else {
+            const micCheck = checkMicRecordingAllowed(selectedModel);
+            if (!micCheck.allowed) {
+                setAgenticError(micCheck.reason);
+                return;
+            }
             try {
                 await complexInputRecorder.startRecording();
             } catch (err) {
@@ -1749,13 +2341,19 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
         setAgenticStatus('processing');
         setAgenticError(null);
         setAgenticProgressText('Starting complex impression workflow...');
+        setAgenticRoutingState({
+            requestedModel: 'gemini-3.8-flash',
+            activeModel: 'gemini-3.8-flash',
+            phase: 'attempting',
+        });
         setExpertNotes(null); // Clear previous notes
         try {
             setUndoState(findings);
             const result = await runComplexImpressionGeneration(
                 findings, 
                 complexInput,
-                (statusText) => setAgenticProgressText(statusText)
+                (statusText) => setAgenticProgressText(statusText),
+                { onRoutingUpdate: setAgenticRoutingState }
             );
             onAllFindingsUpdate(result.findings);
             setExpertNotes(result.expertNotes); // Set new notes
@@ -1768,6 +2366,8 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
             setAgenticError(`Failed to generate impression: ${message}`);
             setAgenticStatus('error');
             setAgenticProgressText('');
+        } finally {
+            setAgenticRoutingState(null);
         }
     };
 
@@ -2084,16 +2684,40 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
         </div>
       )}
 
+      <BillingMicGuardBanner
+        selectedModel={selectedModel}
+        onSelectModel={onModelChange}
+        onOpenApiKeyModal={onOpenApiKeyModal}
+        onOpenHelpGuide={onOpenHelpGuide}
+        isExperimentalAudioFilterEnabled={isExperimentalAudioFilterEnabled}
+        isLiveMode={Boolean(isLive)}
+        compact={true}
+        className="mb-3"
+      />
+
       {isMergingTemplate && (
         <div className="mb-4 p-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-700/80 flex items-center gap-3 animate-fade-in shadow-xs" role="status">
           <Spinner className="w-5 h-5 text-emerald-600 dark:text-emerald-400 flex-shrink-0" />
-          <div>
+          <div className="min-w-0 flex-1">
             <p className="text-sm font-bold text-emerald-900 dark:text-emerald-200">
-              Merging dictated findings with {mergingTemplateName || 'template'}...
+              {mergeRoutingState?.fromModel && mergeRoutingState.fromModel !== mergeRoutingState.activeModel
+                ? `Switched to ${getModelDisplayLabel(mergeRoutingState.activeModel)} — merging ${mergingTemplateName || 'template'}...`
+                : `Merging dictated findings with ${mergingTemplateName || 'template'} (${getModelDisplayLabel(mergeRoutingState?.activeModel || selectedModel)})...`}
             </p>
+            {mergeRoutingState?.fromModel && mergeRoutingState.fromModel !== mergeRoutingState.activeModel && (
+              <p className="text-xs font-semibold text-amber-700 dark:text-amber-300 mt-0.5">
+                {getModelDisplayLabel(mergeRoutingState.fromModel)} → {getModelDisplayLabel(mergeRoutingState.activeModel)}
+              </p>
+            )}
             <p className="text-xs text-emerald-700 dark:text-emerald-400 mt-0.5">
               Preserving normal template findings, updating dictated findings with bold formatting, and synthesizing impression.
             </p>
+            <FlexProgressBanner
+              flexProgress={mergeFlexProgress}
+              onSwitchToInstant={() => mergeSwitchCtrlRef.current?.abort()}
+              compact={true}
+              className="mt-2"
+            />
           </div>
         </div>
       )}
@@ -2106,13 +2730,18 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                     <div className={`w-3.5 h-3.5 rounded-full ${isPausedLive ? 'bg-amber-500' : 'bg-emerald-500'} relative`}></div>
                 </div>
                 <div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                         <span className="text-xs uppercase tracking-wider font-semibold text-emerald-400">
                             {isPausedLive ? 'Session Paused' : 'Live Dictation Active'}
                         </span>
                         <span className="text-xs bg-emerald-950/80 border border-emerald-700/60 px-2 py-0.5 rounded font-mono text-emerald-300">
-                            Real-Time Voice Stream
+                            {getModelDisplayLabel(selectedModel)}
                         </span>
+                        {liveRoutingNotice && liveRoutingNotice.fromModel !== liveRoutingNotice.toModel && (
+                            <span className="text-[11px] bg-amber-950/80 border border-amber-700/70 px-2 py-0.5 rounded font-semibold text-amber-200">
+                                Switched: {getModelDisplayLabel(liveRoutingNotice.fromModel)} → {getModelDisplayLabel(liveRoutingNotice.toModel)}
+                            </span>
+                        )}
                     </div>
                     <p className="font-medium text-sm text-slate-200 mt-0.5">
                         {liveError ? formatLiveMessageForUser(liveError) : liveStatus ? formatLiveMessageForUser(liveStatus) : 'Listening for speech & medical voice commands...'}
@@ -2161,7 +2790,11 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
               <select 
                   id="model-select-reprocess"
                   value={selectedModel}
-                  onChange={(e) => onModelChange(e.target.value)}
+                  onChange={(e) => {
+                    const chosen = e.target.value;
+                    clearModelTemporarilyUnavailable(chosen);
+                    onModelChange(chosen);
+                  }}
                   className="bg-white border border-slate-300 text-slate-900 text-sm rounded-lg focus:ring-blue-500 focus:border-blue-500 block p-2 w-full sm:w-auto dark:bg-slate-700 dark:border-slate-600 dark:text-white"
                   aria-label="Select AI model for reprocessing"
               >
@@ -2931,9 +3564,25 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                     </div>
                 </div>
               ) : isProcessingThis ? (
-                <div className="flex items-center gap-2">
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <Spinner className="w-5 h-5" />
-                    <p className="font-semibold text-slate-600 dark:text-slate-300">Processing...</p>
+                    <p className="font-semibold text-slate-600 dark:text-slate-300">
+                      {rowRoutingState?.fromModel && rowRoutingState.fromModel !== rowRoutingState.activeModel
+                        ? `Switched to ${getModelDisplayLabel(rowRoutingState.activeModel)} — finishing...`
+                        : `Processing with ${getModelDisplayLabel(rowRoutingState?.activeModel || selectedModel)}...`}
+                    </p>
+                    {rowRoutingState?.fromModel && rowRoutingState.fromModel !== rowRoutingState.activeModel && (
+                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-200 border border-amber-300 dark:border-amber-700/70">
+                        {getModelDisplayLabel(rowRoutingState.fromModel)} → {getModelDisplayLabel(rowRoutingState.activeModel)}
+                      </span>
+                    )}
+                  </div>
+                  <FlexProgressBanner
+                    flexProgress={rowFlexProgress}
+                    onSwitchToInstant={() => rowSwitchCtrlRef.current?.abort()}
+                    compact={true}
+                  />
                 </div>
               ) : hasErrorThis ? (
                 <div className="text-red-600 dark:text-red-400">
@@ -3232,9 +3881,20 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                   </button>
                 </div>
               ) : modificationState === 'processing' || isApplyingStoredChanges ? (
-                <div className="flex items-center justify-center gap-2 bg-slate-200 dark:bg-slate-700 px-4 py-2 rounded-xl text-slate-800 dark:text-slate-200 text-xs font-semibold">
-                  <Spinner className="w-4 h-4" />
-                  <span>Applying Changes to Report...</span>
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-center gap-2 bg-slate-200 dark:bg-slate-700 px-4 py-2 rounded-xl text-slate-800 dark:text-slate-200 text-xs font-semibold">
+                    <Spinner className="w-4 h-4" />
+                    <span>
+                      {modificationRoutingState?.fromModel && modificationRoutingState.fromModel !== modificationRoutingState.activeModel
+                        ? `Switched to ${getModelDisplayLabel(modificationRoutingState.activeModel)} — applying changes...`
+                        : `Applying Changes with ${getModelDisplayLabel(modificationRoutingState?.activeModel || selectedModel)}...`}
+                    </span>
+                  </div>
+                  <FlexProgressBanner
+                    flexProgress={modificationFlexProgress}
+                    onSwitchToInstant={() => modificationSwitchCtrlRef.current?.abort()}
+                    compact={true}
+                  />
                 </div>
               ) : (
                 <div className="flex items-center gap-2 flex-wrap justify-start sm:justify-end">
@@ -3495,7 +4155,11 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                         {agenticProgressText || 'Running agentic analysis...'}
                     </p>
                     <p className="text-xs text-slate-500 dark:text-slate-400 mt-2">
-                        Default: Gemini 3.8 Flash • Automatic backup & retry
+                        Active: {getModelDisplayLabel(agenticRoutingState?.activeModel || 'gemini-3.8-flash')}
+                        {agenticRoutingState?.fromModel && agenticRoutingState.fromModel !== agenticRoutingState.activeModel
+                          ? ` (switched from ${getModelDisplayLabel(agenticRoutingState.fromModel)})`
+                          : ''}
+                        {' • Automatic backup & retry'}
                     </p>
                 </div>
             ) : (
@@ -3731,11 +4395,24 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                     <Spinner className="w-5 h-5 text-emerald-600 dark:text-emerald-400 flex-shrink-0" />
                     <div>
                         <span className="font-semibold text-slate-800 dark:text-slate-200 text-sm block">
-                            Processing new dictation into report...
+                            {continuationRoutingState?.fromModel && continuationRoutingState.fromModel !== continuationRoutingState.activeModel
+                              ? `Switched to ${getModelDisplayLabel(continuationRoutingState.activeModel)} — appending dictation...`
+                              : `Processing new dictation with ${getModelDisplayLabel(continuationRoutingState?.activeModel || selectedModel)}...`}
                         </span>
+                        {continuationRoutingState?.fromModel && continuationRoutingState.fromModel !== continuationRoutingState.activeModel && (
+                          <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-300 block">
+                            {getModelDisplayLabel(continuationRoutingState.fromModel)} → {getModelDisplayLabel(continuationRoutingState.activeModel)}
+                          </span>
+                        )}
                         <span className="text-xs text-slate-500 dark:text-slate-400">
                             {isMergingAudio ? 'Merging audio...' : 'Merged audio is ready and available to download.'}
                         </span>
+                        <FlexProgressBanner
+                          flexProgress={continuationFlexProgress}
+                          onSwitchToInstant={() => continuationSwitchCtrlRef.current?.abort()}
+                          compact={true}
+                          className="mt-2"
+                        />
                     </div>
                 </div>
                 <div className="flex items-center gap-2 flex-wrap w-full sm:w-auto justify-end">

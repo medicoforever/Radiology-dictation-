@@ -3,7 +3,13 @@
 
 import React, { useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import AudioRecorder from './components/AudioRecorder';
-import ResultsDisplay, { TieredModelOptgroups } from './components/ResultsDisplay';
+import ResultsDisplay, {
+  TieredModelOptgroups,
+  FlexProgressBanner,
+  BillingMicGuardBanner,
+  checkMicRecordingAllowed,
+  useBillingAndGatewayStatus,
+} from './components/ResultsDisplay';
 import { AppStatus, IdentifiedError } from './types';
 import {
   processAudio,
@@ -18,6 +24,9 @@ import {
   MODEL_FAILOVER_EVENT,
   ModelFailoverEventDetail,
   sendChatMessageWithFailover,
+  RoutingProgressUpdate,
+  FlexProgressUpdate,
+  ProcessAudioResult,
 } from './services/geminiService';
 import ClinicalQaPanel from './components/ui/ClinicalQaPanel';
 import Spinner from './components/ui/Spinner';
@@ -44,9 +53,10 @@ import { autoSaveSingleDictation, autoSaveLiveDictation, autoSaveBatchDictations
 import { DriveStatusBadge } from './components/DriveStatusBadge';
 import { DriveAutoSaveToast } from './components/DriveAutoSaveToast';
 import { DriveReportsModal } from './components/DriveReportsModal';
-import { RotateCcw, X, ExternalLink, Power, Sparkles, Trash2, Download, ShieldCheck, BookOpen, Key, AlertTriangle, RefreshCw } from 'lucide-react';
+import { RotateCcw, X, ExternalLink, Power, Sparkles, Trash2, Download, ShieldCheck, BookOpen, Key, AlertTriangle, RefreshCw, CheckCircle2, HelpCircle } from 'lucide-react';
 import { OwnershipModal } from './components/ui/OwnershipModal';
 import { ApiKeyModal } from './components/ApiKeyModal';
+import { HelpGuideModal, HelpGuideTab } from './components/HelpGuideModal';
 import {
   getUserApiKeys,
   API_KEYS_UPDATED_EVENT,
@@ -59,12 +69,13 @@ import {
   getTotalActiveApiKeyCount,
   getModelFallbackPolicy,
   setModelFallbackPolicy,
-  isMediumProsePolishEnabled,
-  setMediumProsePolishEnabled,
+  isAutoPauseOnBusyEnabled,
+  setAutoPauseOnBusyEnabled,
   isRetryTopTierAllKeysOn503Enabled,
   setRetryTopTierAllKeysOn503Enabled,
   getOverloadedModelStates,
   clearModelTemporarilyUnavailable,
+  setApiKeyTierMode,
 } from './services/apiKeyService';
 import ThemeSelector from './components/ThemeSelector';
 import { getUpcomingTemplate, clearUpcomingTemplate, subscribeToUpcomingTemplate, UpcomingTemplateConfig, extractTemplateTagIds, mergeTemplateImages } from './services/upcomingTemplateService';
@@ -143,6 +154,19 @@ const SINGLE_MODE_STORAGE_KEY = 'radiologyDictationSingleMode';
 const BATCH_MODE_STORAGE_KEY = 'radiologyDictationBatchMode';
 const ERROR_CHECK_ENABLED_KEY = 'radiologyErrorCheckEnabled';
 const POWER_MODE_KEY = 'radiologyPowerMode';
+export const SELECTED_MODEL_STORAGE_KEY = 'raddoc_selected_model';
+
+interface RoutingPopupState {
+  kind: 'mid_flight' | 'completed_switch';
+  fromModel?: string;
+  toModel: string;
+  fromModelLabel?: string;
+  toModelLabel: string;
+  reason?: ModelFailoverEventDetail['reason'];
+  reasonLabel?: string;
+  userMessage: string;
+  timestamp: number;
+}
 
 const getCleanMimeType = (blob: Blob): string => {
     let mimeType = blob.type;
@@ -193,7 +217,15 @@ const App: React.FC = () => {
   const [chat, setChat] = useState<Chat | null>(null);
   const [chatHistory, setChatHistory] = useState<ChatMessage[]>([]);
   const [isChatting, setIsChatting] = useState<boolean>(false);
-  const [selectedModel, setSelectedModel] = useState<string>(DEFAULT_SELECTED_MODEL);
+  const [selectedModel, setSelectedModel] = useState<string>(() => {
+    const saved = safeLocalStorage.getRaw(SELECTED_MODEL_STORAGE_KEY, '');
+    if (saved && AVAILABLE_MODELS.some(m => m.value === saved)) {
+      return saved;
+    }
+    return DEFAULT_SELECTED_MODEL;
+  });
+  const selectedModelRef = useRef<string>(selectedModel);
+  selectedModelRef.current = selectedModel;
   const [customPrompt, setCustomPrompt] = useState<string>('');
   const [customImages, setCustomImages] = useState<Array<{ data: string; mimeType: string }>>([]);
   const [customDocx, setCustomDocx] = useState<DocxTemplateData | null>(null);
@@ -288,19 +320,116 @@ const App: React.FC = () => {
   const [isOwnershipModalOpen, setIsOwnershipModalOpen] = useState<boolean>(false);
   const [isMacrosModalOpen, setIsMacrosModalOpen] = useState<boolean>(false);
   const [isApiKeyModalOpen, setIsApiKeyModalOpen] = useState<boolean>(false);
+  const [isHelpGuideOpen, setIsHelpGuideOpen] = useState<boolean>(false);
+  const [helpGuideTab, setHelpGuideTab] = useState<HelpGuideTab>('quick_start');
+  const openHelpGuide = useCallback((tab: HelpGuideTab = 'quick_start') => {
+    setHelpGuideTab(tab);
+    setIsHelpGuideOpen(true);
+  }, []);
+  const billingStatus = useBillingAndGatewayStatus();
+  const [processingFlexProgress, setProcessingFlexProgress] = useState<FlexProgressUpdate | null>(null);
+  const flexSwitchAbortControllerRef = useRef<AbortController | null>(null);
+  const [upiRecorderGuardMsg, setUpiRecorderGuardMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!billingStatus.isUpiMicBlocked) {
+      setUpiRecorderGuardMsg(null);
+    }
+  }, [billingStatus.isUpiMicBlocked, selectedModel]);
   const [activeMacrosCount, setActiveMacrosCount] = useState<number>(0);
   const [customKeysCount, setCustomKeysCount] = useState<number>(() => getUserApiKeys().length);
   const [totalActiveKeysCount, setTotalActiveKeysCount] = useState<number>(() => getTotalActiveApiKeyCount());
   const [isSecretUnlocked, setIsSecretUnlocked] = useState<boolean>(() => isBuiltinKeysUnlocked());
   const [fallbackPolicy, setFallbackPolicy] = useState<ModelFallbackPolicy>(() => getModelFallbackPolicy());
-  const [isProsePolishEnabled, setIsProsePolishEnabled] = useState<boolean>(() => isMediumProsePolishEnabled());
+  const [isAutoPauseOnBusy, setIsAutoPauseOnBusy] = useState<boolean>(() => isAutoPauseOnBusyEnabled());
   const [isRetryTopTierAllKeys, setIsRetryTopTierAllKeys] = useState<boolean>(() => isRetryTopTierAllKeysOn503Enabled());
   const [patientReports, setPatientReports] = useState<PatientReportSegment[]>([]);
   const [overloadedModels, setOverloadedModels] = useState<OverloadedModelInfo[]>(() => getOverloadedModelStates());
-  const [failoverToast, setFailoverToast] = useState<ModelFailoverEventDetail | null>(null);
-  const failoverToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [processingRoutingState, setProcessingRoutingState] = useState<RoutingProgressUpdate | null>(null);
+  const [routingPopup, setRoutingPopup] = useState<RoutingPopupState | null>(null);
+  const routingPopupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [hasMultipleSingleDictations, setHasMultipleSingleDictations] = useState<boolean>(false);
   const [errorRecorderStatus, setErrorRecorderStatus] = useState<AppStatus>(AppStatus.Idle);
+
+  const showRoutingPopup = useCallback((next: Omit<RoutingPopupState, 'timestamp'>, durationMs = 11000) => {
+    setRoutingPopup({
+      ...next,
+      timestamp: Date.now(),
+    });
+    if (routingPopupTimerRef.current) {
+      clearTimeout(routingPopupTimerRef.current);
+    }
+    routingPopupTimerRef.current = setTimeout(() => {
+      setRoutingPopup(null);
+    }, durationMs);
+  }, []);
+
+  const handleManualModelSelect = useCallback((chosenModel: string) => {
+    clearModelTemporarilyUnavailable(chosenModel);
+    setOverloadedModels(getOverloadedModelStates());
+    setSelectedModel(chosenModel);
+    safeLocalStorage.setRaw(SELECTED_MODEL_STORAGE_KEY, chosenModel);
+  }, []);
+
+  const showCompletedModelSwitchPopup = useCallback((winningModel: string, requestedModel?: string) => {
+    const label = getModelDisplayLabel(winningModel);
+    showRoutingPopup({
+      kind: 'completed_switch',
+      fromModel: requestedModel,
+      toModel: winningModel,
+      fromModelLabel: requestedModel ? getModelDisplayLabel(requestedModel) : undefined,
+      toModelLabel: label,
+      userMessage: `Completed with ${label} — switched AI Model selector to ${label} for your next dictations`,
+    }, 9500);
+  }, [showRoutingPopup]);
+
+  const syncSelectedModelFromFailover = useCallback((winningModel: string, requestedModel?: string) => {
+    if (!winningModel || !AVAILABLE_MODELS.some(m => m.value === winningModel)) return;
+    // Invariant: Programmatic auto-sync MUST leave the failed model's pause pill visible until cooldown expires or manual override
+    setSelectedModel(winningModel);
+    safeLocalStorage.setRaw(SELECTED_MODEL_STORAGE_KEY, winningModel);
+    if (!requestedModel || winningModel !== requestedModel) {
+      showCompletedModelSwitchPopup(winningModel, requestedModel);
+    }
+  }, [showCompletedModelSwitchPopup]);
+
+  const handleBatchAutoSyncGlobalModel = useCallback((winningModel: string, requestedModel: string) => {
+    if (!winningModel || winningModel === requestedModel) return;
+    if (!AVAILABLE_MODELS.some(m => m.value === winningModel)) return;
+    if (requestedModel === selectedModelRef.current) {
+      syncSelectedModelFromFailover(winningModel, requestedModel);
+    } else {
+      showCompletedModelSwitchPopup(winningModel, requestedModel);
+    }
+  }, [syncSelectedModelFromFailover, showCompletedModelSwitchPopup]);
+
+  const handleRoutingUpdateWithPopup = useCallback((u: RoutingProgressUpdate, shouldUpdateSingleSpinner = false) => {
+    if (shouldUpdateSingleSpinner) {
+      setProcessingRoutingState(u);
+    }
+    if ((u.phase === 'pre_skipped' || u.phase === 'failover') && u.fromModel && u.activeModel && u.fromModel !== u.activeModel) {
+      const fromLabel = getModelDisplayLabel(u.fromModel);
+      const toLabel = getModelDisplayLabel(u.activeModel);
+      const reasonLabel =
+        u.reason === 'rpd_ledger'
+          ? 'Daily quota exhausted until 1:30 PM IST'
+          : u.reason === 'rate_limit'
+          ? 'Daily limit reached on this model'
+          : u.reason === 'network_error'
+          ? 'Temporary connection issue'
+          : 'Model busy right now';
+      showRoutingPopup({
+        kind: 'mid_flight',
+        fromModel: u.fromModel,
+        toModel: u.activeModel,
+        fromModelLabel: fromLabel,
+        toModelLabel: toLabel,
+        reason: u.reason,
+        reasonLabel,
+        userMessage: u.userMessage || `${fromLabel} switched to ${toLabel}.`,
+      }, 12000);
+    }
+  }, [showRoutingPopup]);
 
   const openApiKeyModal = useCallback(() => {
     setIsApiKeyModalOpen(true);
@@ -326,8 +455,9 @@ const App: React.FC = () => {
       setTotalActiveKeysCount(getTotalActiveApiKeyCount());
       setIsSecretUnlocked(isBuiltinKeysUnlocked());
       setFallbackPolicy(getModelFallbackPolicy());
-      setIsProsePolishEnabled(isMediumProsePolishEnabled());
+      setIsAutoPauseOnBusy(isAutoPauseOnBusyEnabled());
       setIsRetryTopTierAllKeys(isRetryTopTierAllKeysOn503Enabled());
+      setOverloadedModels(getOverloadedModelStates());
     };
     const handleOverloadUpdate = () => {
       setOverloadedModels(getOverloadedModelStates());
@@ -335,13 +465,16 @@ const App: React.FC = () => {
     const handleFailoverEvent = (e: Event) => {
       const detail = (e as CustomEvent<ModelFailoverEventDetail>).detail;
       if (!detail) return;
-      setFailoverToast(detail);
-      if (failoverToastTimerRef.current) {
-        clearTimeout(failoverToastTimerRef.current);
-      }
-      failoverToastTimerRef.current = setTimeout(() => {
-        setFailoverToast(null);
-      }, 7500);
+      showRoutingPopup({
+        kind: 'mid_flight',
+        fromModel: detail.fromModel,
+        toModel: detail.toModel,
+        fromModelLabel: detail.fromModelLabel || getModelDisplayLabel(detail.fromModel),
+        toModelLabel: detail.toModelLabel || getModelDisplayLabel(detail.toModel),
+        reason: detail.reason,
+        reasonLabel: detail.reasonLabel,
+        userMessage: detail.userMessage,
+      }, 12000);
     };
 
     window.addEventListener(API_KEYS_UPDATED_EVENT, syncSettingsAndKeys);
@@ -354,11 +487,11 @@ const App: React.FC = () => {
       window.removeEventListener(API_KEY_SETTINGS_UPDATED_EVENT, syncSettingsAndKeys);
       window.removeEventListener(MODEL_OVERLOAD_UPDATED_EVENT, handleOverloadUpdate);
       window.removeEventListener(MODEL_FAILOVER_EVENT, handleFailoverEvent);
-      if (failoverToastTimerRef.current) {
-        clearTimeout(failoverToastTimerRef.current);
+      if (routingPopupTimerRef.current) {
+        clearTimeout(routingPopupTimerRef.current);
       }
     };
-  }, []);
+  }, [showRoutingPopup]);
 
   useEffect(() => {
     if (overloadedModels.length === 0) return;
@@ -440,6 +573,7 @@ const App: React.FC = () => {
     docx?: DocxTemplateData | null;
     images: Array<{ data: string; mimeType: string }>;
     reqId: number;
+    winningModel?: string;
   } | null>(null);
   const flushQueuedConcurrentIfReadyRef = useRef<() => void>(() => {});
   const firstDictationFindingsRef = useRef<string[] | null>(null);
@@ -453,7 +587,13 @@ const App: React.FC = () => {
   const firstDictationCustomImagesRef = useRef<Array<{ data: string; mimeType: string }>>([]);
   const isFirstDictationProcessingRef = useRef<boolean>(false);
   const [batchModeInstanceKey, setBatchModeInstanceKey] = useState<number>(Date.now());
-  const handleContinueDictationRef = useRef<((newAudioBlob: Blob, premergedBlob?: Blob) => Promise<void>) | null>(null);
+  const handleContinueDictationRef = useRef<((
+    newAudioBlob: Blob,
+    premergedBlob?: Blob,
+    onRoutingUpdate?: (u: RoutingProgressUpdate) => void,
+    onFlexProgress?: (u: FlexProgressUpdate) => void,
+    switchToInstantSignal?: AbortSignal
+  ) => Promise<void>) | null>(null);
 
   useEffect(() => {
     if (mode === 'batch') {
@@ -594,8 +734,14 @@ const App: React.FC = () => {
           
           const validModel = (savedState.selectedModel && AVAILABLE_MODELS.some(m => m.value === savedState.selectedModel))
             ? savedState.selectedModel
-            : DEFAULT_SELECTED_MODEL;
+            : (() => {
+                const persisted = safeLocalStorage.getRaw(SELECTED_MODEL_STORAGE_KEY, '');
+                return (persisted && AVAILABLE_MODELS.some(m => m.value === persisted))
+                  ? persisted
+                  : DEFAULT_SELECTED_MODEL;
+              })();
           setSelectedModel(validModel);
+          safeLocalStorage.setRaw(SELECTED_MODEL_STORAGE_KEY, validModel);
           setCustomPrompt(savedState.customPrompt || '');
           setCustomImages(savedState.customImages || []);
           if (savedState.customDocx) {
@@ -736,7 +882,9 @@ const App: React.FC = () => {
           setCustomKeysCount(getUserApiKeys().length);
           setTotalActiveKeysCount(getTotalActiveApiKeyCount());
           setIsSecretUnlocked(isBuiltinKeysUnlocked());
+          setIsAutoPauseOnBusy(isAutoPauseOnBusyEnabled());
           setIsRetryTopTierAllKeys(isRetryTopTierAllKeysOn503Enabled());
+          setOverloadedModels(getOverloadedModelStates());
         })
         .catch(err => console.warn('Drive API key sync notice:', err));
     }
@@ -750,7 +898,9 @@ const App: React.FC = () => {
             setCustomKeysCount(getUserApiKeys().length);
             setTotalActiveKeysCount(getTotalActiveApiKeyCount());
             setIsSecretUnlocked(isBuiltinKeysUnlocked());
+            setIsAutoPauseOnBusy(isAutoPauseOnBusyEnabled());
             setIsRetryTopTierAllKeys(isRetryTopTierAllKeysOn503Enabled());
+            setOverloadedModels(getOverloadedModelStates());
           })
           .catch(err => console.warn('Drive API key sync notice:', err));
         try {
@@ -832,6 +982,9 @@ const App: React.FC = () => {
     }
     processingRequestIdRef.current++;
     setPrefilterStatusMsg(null);
+    setProcessingRoutingState(null);
+    setProcessingFlexProgress(null);
+    flexSwitchAbortControllerRef.current = null;
 
     const hasQueuedOrActive =
       queuedConcurrentAudiosRef.current.length > 0 ||
@@ -936,15 +1089,17 @@ const App: React.FC = () => {
     promptToUse: string,
     imagesToUse: Array<{ data: string; mimeType: string }>,
     reqId: number,
-    docxToUse?: DocxTemplateData | null
+    docxToUse?: DocxTemplateData | null,
+    winningModelOverride?: string
   ) => {
+    const modelForChat = winningModelOverride || (processedText as any).winningModel || selectedModelRef.current;
     if (processingRequestIdRef.current === reqId) {
       if (promptToUse) setCustomPrompt(promptToUse);
       if (docxToUse !== undefined) setCustomDocx(docxToUse);
       if (imagesToUse && imagesToUse.length > 0) setCustomImages(imagesToUse);
     }
     try {
-      const chatSession = await createChat(blobsForChat, processedText, promptToUse, imagesToUse, selectedModel);
+      const chatSession = await createChat(blobsForChat, processedText, promptToUse, imagesToUse, modelForChat);
       if (processingRequestIdRef.current === reqId) {
         setChat(chatSession);
       }
@@ -977,7 +1132,7 @@ const App: React.FC = () => {
         setDriveSaveResult(result);
       }
     }).catch(err => console.warn('Drive auto-save background notice:', err));
-  }, [selectedModel]);
+  }, []);
 
   const separateConcurrentDictationsToBatch = useCallback(async (
     firstFindings: string[],
@@ -1142,7 +1297,7 @@ const App: React.FC = () => {
         const itemAbortController = new AbortController();
         concurrentAbortControllerRef.current = itemAbortController;
 
-        let findings: string[] = [];
+        let findings: ProcessAudioResult = [];
         let itemStatus: 'complete' | 'error' = 'complete';
         let itemPrefilterStats: AudioPrefilterStats | null = null;
         let itemCompactedAudio: Blob | null = null;
@@ -1172,6 +1327,10 @@ const App: React.FC = () => {
             await saveAudioBlob(`batch_compacted_audio_${curTabId}_${batchId}`, itemCompactedAudio);
             await saveAudioBlob(`batch_compacted_audio_${batchId}`, itemCompactedAudio);
           }
+          let itemWinningModel = selectedModel;
+          const concurrentSwitchCtrl = new AbortController();
+          flexSwitchAbortControllerRef.current = concurrentSwitchCtrl;
+          setProcessingFlexProgress(null);
           findings = await processAudio(
             filteredItemInput,
             selectedModel,
@@ -1181,6 +1340,25 @@ const App: React.FC = () => {
             item.customDocx,
             itemAbortController.signal,
             {
+              onRoutingUpdate: (u) => {
+                if (!itemAbortController.signal.aborted) {
+                  handleRoutingUpdateWithPopup(u, true);
+                }
+              },
+              onFlexProgress: (u) => {
+                if (!itemAbortController.signal.aborted) {
+                  setProcessingFlexProgress(u);
+                }
+              },
+              switchToInstantSignal: concurrentSwitchCtrl.signal,
+              onModelResolved: ({ requestedModel, winningModel }) => {
+                if (winningModel) {
+                  itemWinningModel = winningModel;
+                  if (winningModel !== requestedModel) {
+                    syncSelectedModelFromFailover(winningModel, requestedModel);
+                  }
+                }
+              },
               onSpokenTemplateResolved: (resolved: SpokenTemplateResolution) => {
                 itemPrompt = resolved.promptText;
                 itemDocx = resolved.docxData;
@@ -1188,6 +1366,16 @@ const App: React.FC = () => {
               },
             }
           );
+          if (findings.winningModel) {
+            itemWinningModel = findings.winningModel;
+            if (findings.winningModel !== selectedModel) {
+              syncSelectedModelFromFailover(findings.winningModel, selectedModel);
+            }
+          }
+          const targetBatchBeforeUpdate = updatedBatches.find(b => b.id === batchId);
+          if (targetBatchBeforeUpdate && AVAILABLE_MODELS.some(m => m.value === itemWinningModel)) {
+            targetBatchBeforeUpdate.selectedModel = itemWinningModel;
+          }
         } catch (err: any) {
           if (err?.name === 'AbortError' || itemAbortController.signal.aborted) {
             wasCancelledByUser = true;
@@ -1206,6 +1394,8 @@ const App: React.FC = () => {
             ];
           }
         } finally {
+          setProcessingFlexProgress(null);
+          flexSwitchAbortControllerRef.current = null;
           if (concurrentAbortControllerRef.current === itemAbortController) {
             concurrentAbortControllerRef.current = null;
           }
@@ -1302,8 +1492,10 @@ const App: React.FC = () => {
       isSeparatingConcurrentRef.current = false;
       setError(err instanceof Error ? err.message : 'Error organizing separated dictations into Batch Mode.');
       setStatus(AppStatus.Error);
+    } finally {
+      setProcessingRoutingState(null);
     }
-  }, [selectedModel, customPrompt, customImages, customDocx]);
+  }, [selectedModel, customPrompt, customImages, customDocx, handleRoutingUpdateWithPopup, syncSelectedModelFromFailover]);
 
   const flushQueuedConcurrentIfReady = useCallback(() => {
     if (
@@ -1352,7 +1544,7 @@ const App: React.FC = () => {
         firstDictationSuccessMetaRef.current = null;
         setFindings(restoredFindings);
         if (meta) {
-          finalizeFirstDictationSuccess(restoredFindings, meta.blobs, meta.prompt, meta.images, meta.reqId, meta.docx);
+          finalizeFirstDictationSuccess(restoredFindings, meta.blobs, meta.prompt, meta.images, meta.reqId, meta.docx, meta.winningModel);
         } else {
           setStatus(AppStatus.Success);
         }
@@ -1392,12 +1584,18 @@ const App: React.FC = () => {
       return;
     }
     const reqId = ++processingRequestIdRef.current;
+    const requestedModel = selectedModelRef.current;
     setStatus(AppStatus.Processing);
     setError(null);
     setFindings([]);
     setPrefilterStats(null);
     setCompactedAudioBlob(null);
     setPrefilterStatusMsg(null);
+    setProcessingRoutingState({
+      requestedModel,
+      activeModel: requestedModel,
+      phase: 'attempting',
+    });
     firstDictationFindingsRef.current = null;
     firstDictationErrorRef.current = null;
     firstDictationSuccessMetaRef.current = null;
@@ -1489,19 +1687,38 @@ const App: React.FC = () => {
       let effectivePrompt = promptToUse;
       let effectiveDocx = docxToUse;
       let effectiveImages = imagesToUse;
+      let resolvedWinningModel = requestedModel;
       firstDictationCustomPromptRef.current = promptToUse;
       firstDictationCustomDocxRef.current = docxToUse;
       firstDictationCustomImagesRef.current = imagesToUse;
 
+      const singleSwitchCtrl = new AbortController();
+      flexSwitchAbortControllerRef.current = singleSwitchCtrl;
+      setProcessingFlexProgress(null);
+
       const processedText = await processAudio(
         filteredInput,
-        selectedModel,
+        requestedModel,
         promptToUse,
         imagesToUse,
         undefined,
         docxToUse,
         currentAbortController.signal,
         {
+          onRoutingUpdate: (u) => {
+            if (!currentAbortController.signal.aborted && processingRequestIdRef.current === reqId) {
+              handleRoutingUpdateWithPopup(u, true);
+            }
+          },
+          onFlexProgress: (u) => {
+            if (!currentAbortController.signal.aborted && processingRequestIdRef.current === reqId) {
+              setProcessingFlexProgress(u);
+            }
+          },
+          switchToInstantSignal: singleSwitchCtrl.signal,
+          onModelResolved: ({ winningModel }) => {
+            if (winningModel) resolvedWinningModel = winningModel;
+          },
           onSpokenTemplateResolved: (resolved: SpokenTemplateResolution) => {
             if (currentAbortController.signal.aborted || processingRequestIdRef.current !== reqId) return;
             effectivePrompt = resolved.promptText;
@@ -1517,6 +1734,11 @@ const App: React.FC = () => {
       markTabActive('idle');
       if (currentAbortController.signal.aborted || processingRequestIdRef.current !== reqId) return; // cancelled or template re-triggered
 
+      const finalWinningModel = processedText.winningModel || resolvedWinningModel || requestedModel;
+      if (finalWinningModel && finalWinningModel !== requestedModel) {
+        syncSelectedModelFromFailover(finalWinningModel, requestedModel);
+      }
+
       isFirstDictationProcessingRef.current = false;
       firstDictationFindingsRef.current = processedText;
       firstDictationAudioRef.current = primaryBlob;
@@ -1526,6 +1748,7 @@ const App: React.FC = () => {
         docx: effectiveDocx,
         images: effectiveImages,
         reqId,
+        winningModel: finalWinningModel,
       };
       setFindings(processedText);
       const segments = (processedText as any).patientReports?.length
@@ -1551,7 +1774,7 @@ const App: React.FC = () => {
         return;
       }
 
-      await finalizeFirstDictationSuccess(processedText, filteredBlobsForChat, effectivePrompt, effectiveImages, reqId, effectiveDocx);
+      await finalizeFirstDictationSuccess(processedText, filteredBlobsForChat, effectivePrompt, effectiveImages, reqId, effectiveDocx, finalWinningModel);
     } catch (err: any) {
       clearInterval(processingHeartbeatTimer);
       markTabActive('idle');
@@ -1588,8 +1811,14 @@ const App: React.FC = () => {
 
       setError(errMessage);
       setStatus(AppStatus.Error);
+    } finally {
+      if (processingRequestIdRef.current === reqId) {
+        setProcessingRoutingState(null);
+        setProcessingFlexProgress(null);
+        flexSwitchAbortControllerRef.current = null;
+      }
     }
-  }, [selectedModel, customImages, separateConcurrentDictationsToBatch, finalizeFirstDictationSuccess, resetConcurrentCustomConfig]);
+  }, [customImages, separateConcurrentDictationsToBatch, finalizeFirstDictationSuccess, resetConcurrentCustomConfig, handleRoutingUpdateWithPopup, syncSelectedModelFromFailover]);
 
   handleRecordingCompleteRef.current = handleRecordingComplete;
 
@@ -1712,15 +1941,30 @@ const App: React.FC = () => {
     await handleSubsequentDictationAfterError(files);
   }, [handleSubsequentDictationAfterError]);
   
-  const handleLiveDictationComplete = useCallback(async (transcript: string, audioBlob: Blob | null) => {
+  const handleLiveDictationComplete = useCallback(async (
+    transcript: string,
+    audioBlob: Blob | null,
+    liveActiveModel?: string,
+    liveRequestedModel?: string
+  ) => {
     const reqId = ++processingRequestIdRef.current;
+    let effectiveModel = liveActiveModel || selectedModelRef.current;
     setStatus(AppStatus.Processing);
     setError(null);
     setFindings([]);
     setPrefilterStats(null);
     setCompactedAudioBlob(null);
     setPrefilterStatusMsg(null);
+    setProcessingRoutingState({
+      requestedModel: liveRequestedModel || effectiveModel,
+      activeModel: effectiveModel,
+      phase: 'attempting',
+    });
     setAudioBlob(audioBlob); // Set the captured audio blob from the live session
+
+    if (liveActiveModel && liveRequestedModel && liveActiveModel !== liveRequestedModel) {
+      syncSelectedModelFromFailover(liveActiveModel, liveRequestedModel);
+    }
 
     if (audioBlob) {
       saveAudioBlob('in_flight_recording', audioBlob).catch(err => {
@@ -1765,15 +2009,38 @@ const App: React.FC = () => {
             if (processingRequestIdRef.current !== reqId) return; // cancelled
             setPrefilterStats(liveStats);
             setCompactedAudioBlob(liveCompactedAudio);
+            const fallbackRequested = effectiveModel;
+            const liveFallbackSwitchCtrl = new AbortController();
+            flexSwitchAbortControllerRef.current = liveFallbackSwitchCtrl;
+            setProcessingFlexProgress(null);
             processedText = await processAudio(
               liveInput,
-              selectedModel,
+              fallbackRequested,
               customPrompt,
               customImages,
               undefined,
               customDocx,
               undefined,
               {
+                onRoutingUpdate: (u) => {
+                  if (processingRequestIdRef.current === reqId) {
+                    handleRoutingUpdateWithPopup(u, true);
+                  }
+                },
+                onFlexProgress: (u) => {
+                  if (processingRequestIdRef.current === reqId) {
+                    setProcessingFlexProgress(u);
+                  }
+                },
+                switchToInstantSignal: liveFallbackSwitchCtrl.signal,
+                onModelResolved: ({ requestedModel, winningModel }) => {
+                  if (winningModel) {
+                    effectiveModel = winningModel;
+                    if (winningModel !== requestedModel) {
+                      syncSelectedModelFromFailover(winningModel, requestedModel);
+                    }
+                  }
+                },
                 onSpokenTemplateResolved: (resolved: SpokenTemplateResolution) => {
                   if (processingRequestIdRef.current !== reqId) return;
                   livePrompt = resolved.promptText;
@@ -1784,6 +2051,13 @@ const App: React.FC = () => {
                 },
               }
             );
+            if ((processedText as any).winningModel) {
+              const win = (processedText as any).winningModel as string;
+              effectiveModel = win;
+              if (win !== fallbackRequested) {
+                syncSelectedModelFromFailover(win, fallbackRequested);
+              }
+            }
           } catch (audioProcessErr) {
             console.warn("Live audio background transcription fallback notice:", audioProcessErr);
           }
@@ -1808,7 +2082,7 @@ const App: React.FC = () => {
         
         // Use the custom prompt from single mode for the follow-up chat
         try {
-          const chatSession = await createChatFromText(processedText, livePrompt, liveImages, selectedModel);
+          const chatSession = await createChatFromText(processedText, livePrompt, liveImages, effectiveModel);
           if (processingRequestIdRef.current === reqId) {
             setChat(chatSession);
           }
@@ -1847,8 +2121,14 @@ const App: React.FC = () => {
         setError(err instanceof Error ? err.message : 'An unknown error occurred during live processing.');
         setStatus(AppStatus.Error);
         setMode('single');
+    } finally {
+        if (processingRequestIdRef.current === reqId) {
+          setProcessingRoutingState(null);
+          setProcessingFlexProgress(null);
+          flexSwitchAbortControllerRef.current = null;
+        }
     }
-  }, [selectedModel, customPrompt, customImages]);
+  }, [customPrompt, customImages, customDocx, handleRoutingUpdateWithPopup, syncSelectedModelFromFailover]);
 
   const handleReprocess = useCallback(async (extraFiles?: File[]) => {
     if (!audioBlob && !compactedAudioBlob && (!extraFiles || extraFiles.length === 0)) {
@@ -1867,9 +2147,15 @@ const App: React.FC = () => {
     inFlightAbortControllerRef.current = currentAbortController;
 
     const reqId = ++processingRequestIdRef.current;
+    const requestedModel = selectedModelRef.current;
     setStatus(AppStatus.Processing);
     setError(null);
     setPrefilterStatusMsg(null);
+    setProcessingRoutingState({
+      requestedModel,
+      activeModel: requestedModel,
+      phase: 'attempting',
+    });
     
     try {
       const currentBlobs = audioBlob 
@@ -1949,15 +2235,33 @@ const App: React.FC = () => {
       // Reprocess clean from the input audio/template/prompt without feeding in previous model output
       let reprocessPrompt = customPrompt;
       let reprocessImages = customImages;
+      let resolvedWinningModel = requestedModel;
+      const reprocessSwitchCtrl = new AbortController();
+      flexSwitchAbortControllerRef.current = reprocessSwitchCtrl;
+      setProcessingFlexProgress(null);
       const processedText = await processAudio(
         filteredInputs,
-        selectedModel,
+        requestedModel,
         customPrompt,
         customImages,
         undefined,
         customDocx,
         currentAbortController.signal,
         {
+          onRoutingUpdate: (u) => {
+            if (!currentAbortController.signal.aborted && processingRequestIdRef.current === reqId) {
+              handleRoutingUpdateWithPopup(u, true);
+            }
+          },
+          onFlexProgress: (u) => {
+            if (!currentAbortController.signal.aborted && processingRequestIdRef.current === reqId) {
+              setProcessingFlexProgress(u);
+            }
+          },
+          switchToInstantSignal: reprocessSwitchCtrl.signal,
+          onModelResolved: ({ winningModel }) => {
+            if (winningModel) resolvedWinningModel = winningModel;
+          },
           onSpokenTemplateResolved: (resolved: SpokenTemplateResolution) => {
             if (currentAbortController.signal.aborted || processingRequestIdRef.current !== reqId) return;
             reprocessPrompt = resolved.promptText;
@@ -1969,6 +2273,11 @@ const App: React.FC = () => {
         }
       );
       if (currentAbortController.signal.aborted || processingRequestIdRef.current !== reqId) return; // cancelled
+      const finalWinningModel = processedText.winningModel || resolvedWinningModel || requestedModel;
+      if (finalWinningModel && finalWinningModel !== requestedModel) {
+        syncSelectedModelFromFailover(finalWinningModel, requestedModel);
+      }
+
       setFindings(processedText);
       const segments = (processedText as any).patientReports?.length
         ? (processedText as any).patientReports
@@ -1976,7 +2285,7 @@ const App: React.FC = () => {
       setPatientReports(segments);
 
       // Recreate chat with the new findings
-      const chatSession = await createChat(filteredInputs, processedText, reprocessPrompt, reprocessImages, selectedModel);
+      const chatSession = await createChat(filteredInputs, processedText, reprocessPrompt, reprocessImages, finalWinningModel);
       if (currentAbortController.signal.aborted || processingRequestIdRef.current !== reqId) return; // cancelled
       setChat(chatSession);
       const aiGreeting = "I have re-processed the audio with your new instructions. How can I help you further?";
@@ -1997,8 +2306,14 @@ const App: React.FC = () => {
       console.error(err);
       setError(err instanceof Error ? err.message : 'An unknown error occurred during re-processing.');
       setStatus(AppStatus.Error);
+    } finally {
+      if (processingRequestIdRef.current === reqId) {
+        setProcessingRoutingState(null);
+        setProcessingFlexProgress(null);
+        flexSwitchAbortControllerRef.current = null;
+      }
     }
-  }, [audioBlob, compactedAudioBlob, prefilterStats, selectedModel, customPrompt, customImages, customDocx]);
+  }, [audioBlob, compactedAudioBlob, prefilterStats, customPrompt, customImages, customDocx, handleRoutingUpdateWithPopup, syncSelectedModelFromFailover]);
 
   const driveEditDebounceTimerRef = useRef<NodeJS.Timeout | null>(null);
 
@@ -2053,10 +2368,19 @@ const App: React.FC = () => {
     saveAudioBlob('single_mode_audio', newBlob).catch(() => {});
   }, []);
 
-  const handleContinueDictation = useCallback(async (newAudioBlob: Blob, premergedBlob?: Blob) => {
+  const handleContinueDictation = useCallback(async (
+    newAudioBlob: Blob,
+    premergedBlob?: Blob,
+    onRoutingUpdateCb?: (u: RoutingProgressUpdate) => void,
+    onFlexProgressCb?: (u: FlexProgressUpdate) => void,
+    switchToInstantSignal?: AbortSignal
+  ) => {
     if (!audioBlob && !premergedBlob) {
       throw new Error('Original audio not found. Cannot continue dictation.');
     }
+
+    const requestedModel = selectedModelRef.current;
+    let resolvedWinningModel = requestedModel;
 
     try {
       // Use premergedBlob if already merged on Stop click; otherwise merge now
@@ -2106,7 +2430,7 @@ const App: React.FC = () => {
       let hadSpokenTemplateOnContinue = false;
       const newFindings = await processAudio(
         filteredNewBlob,
-        selectedModel,
+        requestedModel,
         customPrompt,
         customImages,
         undefined,
@@ -2114,6 +2438,15 @@ const App: React.FC = () => {
         undefined,
         {
           mergeBaseFindings: findings,
+          onRoutingUpdate: (u) => {
+            onRoutingUpdateCb?.(u);
+            handleRoutingUpdateWithPopup(u, false);
+          },
+          onFlexProgress: onFlexProgressCb,
+          switchToInstantSignal,
+          onModelResolved: ({ winningModel }) => {
+            if (winningModel) resolvedWinningModel = winningModel;
+          },
           onSpokenTemplateResolved: (resolved: SpokenTemplateResolution) => {
             hadSpokenTemplateOnContinue = true;
             continuePrompt = resolved.promptText;
@@ -2124,6 +2457,10 @@ const App: React.FC = () => {
           },
         }
       );
+      const finalWinningModel = newFindings.winningModel || resolvedWinningModel || requestedModel;
+      if (finalWinningModel && finalWinningModel !== requestedModel) {
+        syncSelectedModelFromFailover(finalWinningModel, requestedModel);
+      }
 
       let updatedFindings: string[];
       if (hadSpokenTemplateOnContinue) {
@@ -2159,7 +2496,7 @@ const App: React.FC = () => {
       setFindings(updatedFindings);
       setPatientReports(splitMultiPatientFindings(updatedFindings));
       
-      const chatSession = await createChat(mergedBlob, updatedFindings, continuePrompt, continueImages, selectedModel);
+      const chatSession = await createChat(mergedBlob, updatedFindings, continuePrompt, continueImages, finalWinningModel);
       setChat(chatSession);
 
       const aiGreeting = "I have updated the transcript with your new dictation. How can I help you further?";
@@ -2183,7 +2520,7 @@ const App: React.FC = () => {
       console.error("Error during dictation continuation:", err);
       throw err; // Propagate error to the UI component
     }
-  }, [audioBlob, compactedAudioBlob, findings, selectedModel, customPrompt, customImages, customDocx]);
+  }, [audioBlob, compactedAudioBlob, findings, customPrompt, customImages, customDocx, handleRoutingUpdateWithPopup, syncSelectedModelFromFailover]);
   handleContinueDictationRef.current = handleContinueDictation;
 
   const handleSendMessage = async (message: string | Blob) => {
@@ -2208,9 +2545,15 @@ const App: React.FC = () => {
         const textPart = { text: "Please analyze this audio in the context of our conversation." };
         messagePayload = [audioPart, textPart];
       }
-      const res = await sendChatMessageWithFailover(chat, messagePayload, selectedModel);
+      const requestedChatModel = selectedModelRef.current;
+      const res = await sendChatMessageWithFailover(chat, messagePayload, requestedChatModel, undefined, {
+        onRoutingUpdate: (u) => handleRoutingUpdateWithPopup(u, false),
+      });
       if (res.activeChat && res.activeChat !== chat) {
         setChat(res.activeChat);
+      }
+      if (res.activeModel && res.activeModel !== requestedChatModel && AVAILABLE_MODELS.some(m => m.value === res.activeModel)) {
+        syncSelectedModelFromFailover(res.activeModel, requestedChatModel);
       }
       setChatHistory(prev => [...prev, { author: 'AI', text: res.text }]);
     } catch (err) {
@@ -2382,6 +2725,7 @@ const App: React.FC = () => {
       ? prev.selectedModel
       : DEFAULT_SELECTED_MODEL;
     setSelectedModel(restoredModel);
+    safeLocalStorage.setRaw(SELECTED_MODEL_STORAGE_KEY, restoredModel);
     setIdentifiedErrors(prev.identifiedErrors);
     setQaAssessment(prev.qaAssessment ?? null);
     setErrorCheckStatus(prev.errorCheckStatus);
@@ -2488,12 +2832,47 @@ const App: React.FC = () => {
     downloadCompactedAudioBlob(compactedAudioBlob, 'radiology-dictation-compacted-vad');
   };
 
+  const handleGuardedRecorderClickCapture = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>, recorderStatus: AppStatus) => {
+      if (recorderStatus === AppStatus.Recording) return;
+      const micCheck = checkMicRecordingAllowed(selectedModelRef.current);
+      if (micCheck.allowed) {
+        setUpiRecorderGuardMsg(null);
+        return;
+      }
+      const btn = (e.target as HTMLElement | null)?.closest('button');
+      if (!btn) return;
+      const aria = (btn.getAttribute('aria-label') || '').trim();
+      const text = (btn.textContent || '').trim();
+      if (/^start recording$/i.test(aria) || /^(start recording|record audio)$/i.test(text)) {
+        e.preventDefault();
+        e.stopPropagation();
+        setUpiRecorderGuardMsg(micCheck.reason);
+      }
+    },
+    []
+  );
+
   const renderSingleModeContent = () => {
     switch (status) {
       case AppStatus.Idle:
       case AppStatus.Recording:
         return (
           <>
+             <BillingMicGuardBanner
+                selectedModel={selectedModel}
+                onSelectModel={handleManualModelSelect}
+                onOpenApiKeyModal={() => openApiKeyModal()}
+                onOpenHelpGuide={openHelpGuide}
+                isExperimentalAudioFilterEnabled={isExperimentalAudioFilterEnabled}
+                className="mb-4"
+             />
+             {upiRecorderGuardMsg && (
+                <div className="mb-4 p-3 rounded-xl border border-rose-300 dark:border-rose-700 bg-rose-50 dark:bg-rose-950/40 text-xs sm:text-sm text-rose-800 dark:text-rose-200 font-semibold flex items-center justify-between gap-2" role="alert">
+                  <span>{upiRecorderGuardMsg}</span>
+                  <button type="button" onClick={() => setUpiRecorderGuardMsg(null)} className="text-xs underline cursor-pointer shrink-0">Dismiss</button>
+                </div>
+             )}
              <CustomPromptInput
                 prompt={customPrompt}
                 onPromptChange={setCustomPrompt}
@@ -2526,12 +2905,14 @@ const App: React.FC = () => {
                 </button>
               </div>
             )}
-            <AudioRecorder
-              status={status}
-              setStatus={setStatus}
-              onRecordingComplete={handleRecordingComplete}
-              onMultipleFilesUploaded={(files) => setMultipleFilesModal(files)}
-            />
+            <div onClickCapture={(e) => handleGuardedRecorderClickCapture(e, status)}>
+              <AudioRecorder
+                status={status}
+                setStatus={setStatus}
+                onRecordingComplete={handleRecordingComplete}
+                onMultipleFilesUploaded={(files) => setMultipleFilesModal(files)}
+              />
+            </div>
           </>
         );
       case AppStatus.Processing:
@@ -2611,15 +2992,26 @@ const App: React.FC = () => {
                             let retryPrompt = targetBatch.customPrompt || customPromptRef.current;
                             let retryDocx = targetBatch.customDocx || customDocxRef.current;
                             let retryImages = targetBatch.customImages || customImages;
+                            const requestedRetryModel = selectedModelRef.current;
+                            let resolvedRetryModel = requestedRetryModel;
+                            const retrySwitchCtrl1 = new AbortController();
+                            flexSwitchAbortControllerRef.current = retrySwitchCtrl1;
+                            setProcessingFlexProgress(null);
                             const retriedFindings = await processAudio(
                               retryInput,
-                              selectedModel,
+                              requestedRetryModel,
                               retryPrompt,
                               retryImages,
                               undefined,
                               retryDocx,
                               undefined,
                               {
+                                onRoutingUpdate: (u) => handleRoutingUpdateWithPopup(u, true),
+                                onFlexProgress: setProcessingFlexProgress,
+                                switchToInstantSignal: retrySwitchCtrl1.signal,
+                                onModelResolved: ({ winningModel }) => {
+                                  if (winningModel) resolvedRetryModel = winningModel;
+                                },
                                 onSpokenTemplateResolved: (resolved: SpokenTemplateResolution) => {
                                   retryPrompt = resolved.promptText;
                                   retryDocx = resolved.docxData;
@@ -2627,10 +3019,17 @@ const App: React.FC = () => {
                                 },
                               }
                             );
+                            const finalRetryModel = retriedFindings.winningModel || resolvedRetryModel || requestedRetryModel;
+                            if (finalRetryModel && finalRetryModel !== requestedRetryModel) {
+                              syncSelectedModelFromFailover(finalRetryModel, requestedRetryModel);
+                            }
                             const firstLine = (retriedFindings[0] || '').replace(/^BOLD::/i, '').replace(/[*_#~`]+/g, '').trim();
                             targetBatch.findings = retriedFindings;
                             targetBatch.status = 'complete';
                             targetBatch.error = undefined;
+                            if (AVAILABLE_MODELS.some(m => m.value === finalRetryModel)) {
+                              targetBatch.selectedModel = finalRetryModel;
+                            }
                             targetBatch.prefilterStats = retryStats;
                             targetBatch.compactedAudioBlob = retryCompacted;
                             targetBatch.customPrompt = retryPrompt;
@@ -2650,9 +3049,18 @@ const App: React.FC = () => {
                             const msg = retryErr instanceof Error ? retryErr.message : 'Retry failed.';
                             firstDictationErrorRef.current = msg;
                             setFirstDictationError(msg);
+                          } finally {
+                            setProcessingRoutingState(null);
                           }
                         } else {
                           isFirstDictationProcessingRef.current = true;
+                          const requestedRetryModel = selectedModelRef.current;
+                          let resolvedRetryModel = requestedRetryModel;
+                          setProcessingRoutingState({
+                            requestedModel: requestedRetryModel,
+                            activeModel: requestedRetryModel,
+                            phase: 'attempting',
+                          });
                           try {
                             const { modelInput: retryInput, stats: retryStats, compactedAudioBlob: retryCompacted } = await runAudioPrefilterSafely(
                               blob,
@@ -2670,15 +3078,24 @@ const App: React.FC = () => {
                             let resolvedRetryPrompt = customPromptRef.current;
                             let resolvedRetryDocx = customDocxRef.current;
                             let resolvedRetryImages = customImages;
+                            const retrySwitchCtrl2 = new AbortController();
+                            flexSwitchAbortControllerRef.current = retrySwitchCtrl2;
+                            setProcessingFlexProgress(null);
                             const retriedFindings = await processAudio(
                               retryInput,
-                              selectedModel,
+                              requestedRetryModel,
                               resolvedRetryPrompt,
                               resolvedRetryImages,
                               undefined,
                               resolvedRetryDocx,
                               undefined,
                               {
+                                onRoutingUpdate: (u) => handleRoutingUpdateWithPopup(u, true),
+                                onFlexProgress: setProcessingFlexProgress,
+                                switchToInstantSignal: retrySwitchCtrl2.signal,
+                                onModelResolved: ({ winningModel }) => {
+                                  if (winningModel) resolvedRetryModel = winningModel;
+                                },
                                 onSpokenTemplateResolved: (resolved: SpokenTemplateResolution) => {
                                   resolvedRetryPrompt = resolved.promptText;
                                   resolvedRetryDocx = resolved.docxData;
@@ -2692,6 +3109,10 @@ const App: React.FC = () => {
                                 },
                               }
                             );
+                            const finalRetryModel = retriedFindings.winningModel || resolvedRetryModel || requestedRetryModel;
+                            if (finalRetryModel && finalRetryModel !== requestedRetryModel) {
+                              syncSelectedModelFromFailover(finalRetryModel, requestedRetryModel);
+                            }
                             isFirstDictationProcessingRef.current = false;
                             firstDictationFindingsRef.current = retriedFindings;
                             setFindings(retriedFindings);
@@ -2701,6 +3122,10 @@ const App: React.FC = () => {
                             const msg = retryErr instanceof Error ? retryErr.message : 'Retry failed.';
                             firstDictationErrorRef.current = msg;
                             setFirstDictationError(msg);
+                          } finally {
+                            setProcessingRoutingState(null);
+                            setProcessingFlexProgress(null);
+                            flexSwitchAbortControllerRef.current = null;
                           }
                         }
                       }}
@@ -2768,12 +3193,12 @@ const App: React.FC = () => {
                     )}
                     <p className={`text-slate-800 dark:text-slate-100 ${isSessionReady ? '' : 'mt-3'} text-lg font-bold`}>
                       {isSeparatingConcurrent
-                        ? 'Processing and organizing all dictations into Batch Mode...'
+                        ? `Processing and organizing all dictations into Batch Mode (${getModelDisplayLabel(processingRoutingState?.activeModel || selectedModel)})...`
                         : isConcurrentRecordingActiveRef.current
                           ? (activeConcurrentBatchesCount > 0
                               ? `Capturing Report #${nextNum}...`
                               : isFirstDictationProcessingRef.current
-                                ? 'Analyzing Dictation #1 while capturing Dictation #2...'
+                                ? `Analyzing Dictation #1 (${getModelDisplayLabel(processingRoutingState?.activeModel || selectedModel)}) while capturing Dictation #2...`
                                 : firstDictationError
                                   ? 'Capturing Dictation #2 (Dictation #1 error preserved above)...'
                                   : 'First dictation completed! Still capturing your ongoing dictation...')
@@ -2783,12 +3208,31 @@ const App: React.FC = () => {
                               ? 'Simultaneous Dictation Active'
                               : prefilterStatusMsg
                                 ? 'Pre-trimming audio (VAD Ogg/Opus 32 kbps)...'
-                                : 'Analyzing and correcting dictation...'}
+                                : processingRoutingState?.fromModel && processingRoutingState.fromModel !== processingRoutingState.activeModel
+                                  ? `Switched to ${getModelDisplayLabel(processingRoutingState.activeModel)} — finishing...`
+                                  : `Analyzing with ${getModelDisplayLabel(processingRoutingState?.activeModel || selectedModel)}...`}
                     </p>
                     {prefilterStatusMsg && !isSessionReady && (
                       <div className="mt-2.5 inline-flex items-center gap-2 px-3 py-1 rounded-full bg-amber-100/90 dark:bg-amber-900/40 border border-amber-300/80 dark:border-amber-700/60 text-xs font-semibold text-amber-900 dark:text-amber-200">
                         <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0" />
                         <span>{prefilterStatusMsg}</span>
+                      </div>
+                    )}
+                    {!isSessionReady && processingRoutingState?.fromModel && processingRoutingState.fromModel !== processingRoutingState.activeModel && (
+                      <div className="mt-2 inline-flex items-center gap-2 px-3 py-1 rounded-full bg-amber-100/95 dark:bg-amber-900/50 border border-amber-400/80 dark:border-amber-600/70 text-xs font-semibold text-amber-900 dark:text-amber-200">
+                        <RefreshCw className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                        <span>
+                          Switched from {getModelDisplayLabel(processingRoutingState.fromModel)} → {getModelDisplayLabel(processingRoutingState.activeModel)}
+                          {processingRoutingState.userMessage ? ` • ${processingRoutingState.userMessage}` : ''}
+                        </span>
+                      </div>
+                    )}
+                    {!isSessionReady && (
+                      <div className="mt-3 max-w-md mx-auto text-left">
+                        <FlexProgressBanner
+                          flexProgress={processingFlexProgress}
+                          onSwitchToInstant={() => flexSwitchAbortControllerRef.current?.abort()}
+                        />
                       </div>
                     )}
                     <p className="text-slate-600 dark:text-slate-300 mt-1 text-sm font-medium">
@@ -2920,33 +3364,51 @@ const App: React.FC = () => {
                         )}
                       </div>
 
-                      <AudioRecorder
-                        status={concurrentRecordingStatus}
-                        setStatus={(newSt) => {
-                          const wasRecording = isConcurrentRecordingActiveRef.current;
-                          setConcurrentRecordingStatus(newSt);
-                          isConcurrentRecordingActiveRef.current = (newSt === AppStatus.Recording);
-                          if (wasRecording && newSt !== AppStatus.Recording) {
-                            setTimeout(() => flushQueuedConcurrentIfReadyRef.current(), 0);
-                          }
-                        }}
-                        onRecordingIntentChange={(hasIntent) => {
-                          const wasIntent = isConcurrentIntentActiveRef.current;
-                          isConcurrentIntentActiveRef.current = hasIntent;
-                          if (wasIntent && !hasIntent) {
-                            setTimeout(() => flushQueuedConcurrentIfReadyRef.current(), 0);
-                          }
-                        }}
-                        onUnsavedStateChange={(hasUnsaved) => {
-                          const wasUnsaved = hasConcurrentUnsavedAudioRef.current;
-                          hasConcurrentUnsavedAudioRef.current = hasUnsaved;
-                          if (wasUnsaved && !hasUnsaved) {
-                            setTimeout(() => flushQueuedConcurrentIfReadyRef.current(), 0);
-                          }
-                        }}
-                        onRecordingComplete={handleConcurrentRecordingComplete}
-                        onMultipleFilesUploaded={(files) => setMultipleFilesModal(files)}
+                      <BillingMicGuardBanner
+                        selectedModel={selectedModel}
+                        onSelectModel={handleManualModelSelect}
+                        onOpenApiKeyModal={() => openApiKeyModal()}
+                        onOpenHelpGuide={openHelpGuide}
+                        isExperimentalAudioFilterEnabled={isExperimentalAudioFilterEnabled}
+                        compact={true}
+                        className="mb-3"
                       />
+                      {upiRecorderGuardMsg && (
+                        <div className="mb-3 p-2.5 rounded-xl border border-rose-300 dark:border-rose-700 bg-rose-50 dark:bg-rose-950/40 text-xs text-rose-800 dark:text-rose-200 font-semibold flex items-center justify-between gap-2" role="alert">
+                          <span>{upiRecorderGuardMsg}</span>
+                          <button type="button" onClick={() => setUpiRecorderGuardMsg(null)} className="text-xs underline cursor-pointer shrink-0">Dismiss</button>
+                        </div>
+                      )}
+
+                      <div onClickCapture={(e) => handleGuardedRecorderClickCapture(e, concurrentRecordingStatus)}>
+                        <AudioRecorder
+                          status={concurrentRecordingStatus}
+                          setStatus={(newSt) => {
+                            const wasRecording = isConcurrentRecordingActiveRef.current;
+                            setConcurrentRecordingStatus(newSt);
+                            isConcurrentRecordingActiveRef.current = (newSt === AppStatus.Recording);
+                            if (wasRecording && newSt !== AppStatus.Recording) {
+                              setTimeout(() => flushQueuedConcurrentIfReadyRef.current(), 0);
+                            }
+                          }}
+                          onRecordingIntentChange={(hasIntent) => {
+                            const wasIntent = isConcurrentIntentActiveRef.current;
+                            isConcurrentIntentActiveRef.current = hasIntent;
+                            if (wasIntent && !hasIntent) {
+                              setTimeout(() => flushQueuedConcurrentIfReadyRef.current(), 0);
+                            }
+                          }}
+                          onUnsavedStateChange={(hasUnsaved) => {
+                            const wasUnsaved = hasConcurrentUnsavedAudioRef.current;
+                            hasConcurrentUnsavedAudioRef.current = hasUnsaved;
+                            if (wasUnsaved && !hasUnsaved) {
+                              setTimeout(() => flushQueuedConcurrentIfReadyRef.current(), 0);
+                            }
+                          }}
+                          onRecordingComplete={handleConcurrentRecordingComplete}
+                          onMultipleFilesUploaded={(files) => setMultipleFilesModal(files)}
+                        />
+                      </div>
                     </div>
                 </>
               );
@@ -3076,7 +3538,8 @@ const App: React.FC = () => {
             onSendMessage={handleSendMessage}
             onSwitchToBatch={() => setMode('batch')}
             selectedModel={selectedModel}
-            onModelChange={setSelectedModel}
+            onModelChange={handleManualModelSelect}
+            onAutoSyncModel={syncSelectedModelFromFailover}
             onReprocess={handleReprocess}
             onUpdateFinding={handleUpdateFinding}
             onAllFindingsUpdate={handleAllFindingsUpdate}
@@ -3097,6 +3560,8 @@ const App: React.FC = () => {
             patientReports={patientReports}
             storageScopeKey={`single_${getTabId()}`}
             onOpenMacrosModal={() => setIsMacrosModalOpen(true)}
+            onOpenApiKeyModal={() => openApiKeyModal()}
+            onOpenHelpGuide={openHelpGuide}
             />
           </ErrorBoundary>
         );
@@ -3125,7 +3590,7 @@ const App: React.FC = () => {
                 <select
                   id="error-model-select"
                   value={selectedModel}
-                  onChange={(e) => setSelectedModel(e.target.value)}
+                  onChange={(e) => handleManualModelSelect(e.target.value)}
                   className="bg-slate-50 border border-slate-300 text-slate-900 text-sm rounded-lg focus:ring-blue-500 focus:border-blue-500 block p-2 w-full sm:w-auto dark:bg-slate-700 dark:border-slate-600 dark:text-white"
                 >
                   <TieredModelOptgroups />
@@ -3240,12 +3705,30 @@ const App: React.FC = () => {
                 )}
               </div>
 
-              <AudioRecorder
-                status={errorRecorderStatus}
-                setStatus={setErrorRecorderStatus}
-                onRecordingComplete={handleSubsequentDictationAfterError}
-                onMultipleFilesUploaded={(files) => handleSubsequentFileSelectAfterError(files)}
+              <BillingMicGuardBanner
+                selectedModel={selectedModel}
+                onSelectModel={handleManualModelSelect}
+                onOpenApiKeyModal={() => openApiKeyModal()}
+                onOpenHelpGuide={openHelpGuide}
+                isExperimentalAudioFilterEnabled={isExperimentalAudioFilterEnabled}
+                compact={true}
+                className="mb-3"
               />
+              {upiRecorderGuardMsg && (
+                <div className="mb-3 p-2.5 rounded-xl border border-rose-300 dark:border-rose-700 bg-rose-50 dark:bg-rose-950/40 text-xs text-rose-800 dark:text-rose-200 font-semibold flex items-center justify-between gap-2" role="alert">
+                  <span>{upiRecorderGuardMsg}</span>
+                  <button type="button" onClick={() => setUpiRecorderGuardMsg(null)} className="text-xs underline cursor-pointer shrink-0">Dismiss</button>
+                </div>
+              )}
+
+              <div onClickCapture={(e) => handleGuardedRecorderClickCapture(e, errorRecorderStatus)}>
+                <AudioRecorder
+                  status={errorRecorderStatus}
+                  setStatus={setErrorRecorderStatus}
+                  onRecordingComplete={handleSubsequentDictationAfterError}
+                  onMultipleFilesUploaded={(files) => handleSubsequentFileSelectAfterError(files)}
+                />
+              </div>
             </div>
           </div>
         );
@@ -3448,6 +3931,17 @@ const App: React.FC = () => {
               </div>
               <div className="flex items-center gap-1 shrink-0 overflow-x-auto no-scrollbar py-0.5">
                 <button
+                  id="help-guide-header-btn-mobile"
+                  type="button"
+                  onClick={() => openHelpGuide('quick_start')}
+                  className="px-2 py-1.5 rounded-lg text-slate-700 dark:text-slate-200 bg-slate-100/90 dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700 min-h-[34px] flex items-center justify-center gap-1 cursor-pointer shadow-xs text-xs font-semibold"
+                  aria-label="Open Help Guide"
+                  title="Guide — Modes, Voice Commands, UPI Prepay & 50% Savings"
+                >
+                  <HelpCircle className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                  <span>Guide</span>
+                </button>
+                <button
                   id="macros-header-btn-mobile"
                   onClick={() => setIsMacrosModalOpen(true)}
                   className="p-1.5 rounded-lg text-indigo-600 dark:text-indigo-400 bg-indigo-50/80 dark:bg-indigo-950/40 border border-indigo-200/70 dark:border-indigo-800/60 min-h-[34px] min-w-[34px] flex items-center justify-center cursor-pointer shadow-xs"
@@ -3460,23 +3954,31 @@ const App: React.FC = () => {
                   id="api-keys-header-btn-mobile"
                   onClick={() => openApiKeyModal()}
                   className={`p-1.5 rounded-lg border min-h-[34px] min-w-[34px] flex items-center justify-center relative cursor-pointer shadow-xs ${
-                    customKeysCount > 0
+                    billingStatus.isPaidMissingKeys || billingStatus.isUpiMissingKey
+                      ? 'text-rose-700 bg-rose-50 dark:bg-rose-950/40 border-rose-300 dark:border-rose-700/60 animate-pulse'
+                      : billingStatus.tierMode === 'paid'
+                      ? 'text-indigo-700 bg-indigo-50 dark:bg-indigo-950/40 border-indigo-300 dark:border-indigo-700/60'
+                      : billingStatus.tierMode === 'upi_gateway'
+                      ? 'text-teal-700 bg-teal-50 dark:bg-teal-950/40 border-teal-300 dark:border-teal-700/60'
+                      : customKeysCount > 0
                       ? 'text-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-700/60'
                       : isSecretUnlocked
                       ? 'text-purple-700 bg-purple-50 dark:bg-purple-950/40 border-purple-300 dark:border-purple-700/60'
                       : 'text-amber-700 bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700/60 animate-pulse'
                   }`}
-                  aria-label="Gemini API Keys"
-                  title={
-                    customKeysCount > 0
-                      ? `Free Gemini API Keys (${customKeysCount} active)`
-                      : isSecretUnlocked
-                      ? 'API Keys (Secret Mode: 9 built-in keys active)'
-                      : 'No API Key — Click to add your Free AI Studio Gemini API Key'
-                  }
+                  aria-label="API Billing Mode & Keys"
+                  title="API Billing Mode & Keys (Free / Paid Google / UPI Gateways)"
                 >
                   <Key className="w-4 h-4" />
-                  {customKeysCount > 0 ? (
+                  {billingStatus.tierMode === 'paid' ? (
+                    <span className={`absolute -top-1 -right-1 w-3.5 h-3.5 text-white rounded-full text-[9px] font-bold flex items-center justify-center ${billingStatus.hasPaidKeys ? 'bg-indigo-600' : 'bg-rose-500'}`}>
+                      {billingStatus.hasPaidKeys ? '₹' : '!'}
+                    </span>
+                  ) : billingStatus.tierMode === 'upi_gateway' ? (
+                    <span className={`absolute -top-1 -right-1 w-3.5 h-3.5 text-white rounded-full text-[9px] font-bold flex items-center justify-center ${billingStatus.hasUpiKey ? 'bg-teal-600' : 'bg-amber-500'}`}>
+                      {billingStatus.hasUpiKey ? 'U' : '!'}
+                    </span>
+                  ) : customKeysCount > 0 ? (
                     <span className="absolute -top-1 -right-1 w-3.5 h-3.5 bg-emerald-500 text-white rounded-full text-[9px] font-bold flex items-center justify-center">
                       {customKeysCount}
                     </span>
@@ -3542,6 +4044,19 @@ const App: React.FC = () => {
             </div>
             <div className="justify-self-end flex items-center gap-1.5 sm:gap-2">
               <button
+                id="help-guide-header-btn"
+                type="button"
+                onClick={() => openHelpGuide('quick_start')}
+                className="p-2 sm:px-2.5 sm:py-2 rounded-xl text-slate-700 dark:text-slate-200 bg-slate-100/80 dark:bg-slate-800/80 hover:bg-slate-200/80 dark:hover:bg-slate-700 transition-colors shrink-0 shadow-sm border border-slate-200/80 dark:border-slate-700 cursor-pointer min-h-[36px] flex items-center justify-center gap-1.5"
+                aria-label="Help Guide"
+                title="Open Help Guide (Modes, Voice Commands, UPI Prepay & 50% Savings)"
+              >
+                <HelpCircle className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                <span className="text-xs font-semibold hidden md:inline whitespace-nowrap">
+                  ? Guide
+                </span>
+              </button>
+              <button
                 id="macros-header-btn"
                 onClick={() => setIsMacrosModalOpen(true)}
                 className="p-2 sm:p-2.5 rounded-xl text-indigo-600 dark:text-indigo-400 bg-indigo-50/80 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 transition-colors shrink-0 shadow-sm border border-indigo-200/70 dark:border-indigo-800/60 cursor-pointer min-h-[36px] min-w-[36px] flex items-center justify-center gap-1.5"
@@ -3557,31 +4072,49 @@ const App: React.FC = () => {
                 id="api-keys-header-btn"
                 onClick={() => openApiKeyModal()}
                 className={`p-2 sm:p-2.5 rounded-xl transition-colors shrink-0 shadow-sm border cursor-pointer min-h-[36px] min-w-[36px] flex items-center justify-center gap-1.5 relative ${
-                  customKeysCount > 0
+                  billingStatus.isPaidMissingKeys || billingStatus.isUpiMissingKey
+                    ? 'text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border-rose-300 dark:border-rose-700/60 hover:bg-rose-100 dark:hover:bg-rose-900/60'
+                    : billingStatus.tierMode === 'paid'
+                    ? 'text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/40 border-indigo-300 dark:border-indigo-700/60 hover:bg-indigo-100 dark:hover:bg-indigo-900/60'
+                    : billingStatus.tierMode === 'upi_gateway'
+                    ? 'text-teal-700 dark:text-teal-300 bg-teal-50 dark:bg-teal-950/40 border-teal-300 dark:border-teal-700/60 hover:bg-teal-100 dark:hover:bg-teal-900/60'
+                    : customKeysCount > 0
                     ? 'text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-700/60 hover:bg-emerald-100 dark:hover:bg-emerald-900/60'
                     : isSecretUnlocked
                     ? 'text-purple-700 dark:text-purple-300 bg-purple-50 dark:bg-purple-950/40 border-purple-300 dark:border-purple-700/60 hover:bg-purple-100 dark:hover:bg-purple-900/60'
                     : 'text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700/60 hover:bg-amber-100 dark:hover:bg-amber-900/60'
                 }`}
-                aria-label="Gemini API Keys & Backup Settings"
-                title={
-                  customKeysCount > 0
-                    ? `Free Gemini API Keys (${customKeysCount} active)`
-                    : isSecretUnlocked
-                    ? 'API Keys (Secret Mode: 9 rotating keys active)'
-                    : 'No API Key Configured — Click to Add Free Gemini API Key'
-                }
+                aria-label="Gemini API Keys & Billing Settings"
+                title="API Billing Mode & Keys (Free / Paid Google / Indian UPI Gateways)"
               >
                 <Key className={`w-5 h-5 shrink-0 ${
-                  customKeysCount > 0
+                  billingStatus.isPaidMissingKeys || billingStatus.isUpiMissingKey
+                    ? 'text-rose-600 dark:text-rose-400'
+                    : billingStatus.tierMode === 'paid'
+                    ? 'text-indigo-600 dark:text-indigo-400'
+                    : billingStatus.tierMode === 'upi_gateway'
+                    ? 'text-teal-600 dark:text-teal-400'
+                    : customKeysCount > 0
                     ? 'text-emerald-600 dark:text-emerald-400'
                     : isSecretUnlocked
                     ? 'text-purple-600 dark:text-purple-400'
                     : 'text-amber-600 dark:text-amber-400'
                 }`} />
-                <span className="text-xs font-semibold hidden md:inline">
-                  {customKeysCount > 0
-                    ? `API Keys (${customKeysCount})`
+                <span className="text-xs font-semibold hidden md:inline whitespace-nowrap">
+                  {billingStatus.tierMode === 'paid'
+                    ? billingStatus.hasPaidKeys
+                      ? billingStatus.paidFlexEnabled
+                        ? 'Paid • 50% Flex'
+                        : 'Paid • Instant'
+                      : 'Paid Key (!)'
+                    : billingStatus.tierMode === 'upi_gateway'
+                    ? billingStatus.hasUpiKey
+                      ? billingStatus.upiPreset.supportsBrowserAudio
+                        ? 'UPI: Voice+Text'
+                        : 'UPI: Text Only'
+                      : 'UPI Key (!)'
+                    : customKeysCount > 0
+                    ? `Free Keys (${customKeysCount})`
                     : isSecretUnlocked
                     ? 'Secret Keys (9)'
                     : 'Add API Key (!)'}
@@ -3691,16 +4224,68 @@ const App: React.FC = () => {
             </nav>
           </div>
 
-          {/* Settings Bar */}
+          {/* Settings Bar + Active Billing Mode Badge */}
           <div className="mt-4 flex flex-col gap-2.5 bg-slate-100/80 dark:bg-slate-800/60 p-2.5 sm:p-3 rounded-xl border border-slate-200/70 dark:border-slate-700/60 max-w-4xl mx-auto">
+            {/* Active Billing / Tier Status Pill */}
+            <div className="flex flex-wrap items-center justify-center gap-2 pb-2 border-b border-slate-200/80 dark:border-slate-700/70">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Billing Mode:
+              </span>
+              <button
+                type="button"
+                onClick={() => openApiKeyModal()}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold border transition-colors cursor-pointer ${
+                  billingStatus.tierMode === 'paid'
+                    ? 'bg-indigo-100 text-indigo-800 border-indigo-300 dark:bg-indigo-950/60 dark:text-indigo-200 dark:border-indigo-700'
+                    : billingStatus.tierMode === 'upi_gateway'
+                    ? billingStatus.upiPreset.supportsBrowserAudio
+                      ? 'bg-teal-100 text-teal-800 border-teal-300 dark:bg-teal-950/60 dark:text-teal-200 dark:border-teal-700'
+                      : 'bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-950/60 dark:text-amber-200 dark:border-amber-700'
+                    : 'bg-emerald-100 text-emerald-800 border-emerald-300 dark:bg-emerald-950/60 dark:text-emerald-200 dark:border-emerald-700'
+                }`}
+                title="Click to switch Free / Paid Google / Indian UPI Gateways"
+              >
+                <span className={`w-2 h-2 rounded-full ${
+                  billingStatus.tierMode === 'paid'
+                    ? 'bg-indigo-500'
+                    : billingStatus.tierMode === 'upi_gateway'
+                    ? billingStatus.upiPreset.supportsBrowserAudio
+                      ? 'bg-teal-500'
+                      : 'bg-amber-500'
+                    : 'bg-emerald-500'
+                }`} />
+                <span>
+                  {billingStatus.tierMode === 'paid'
+                    ? billingStatus.paidFlexEnabled
+                      ? 'Paid • 50% Flex'
+                      : 'Paid • Instant'
+                    : billingStatus.tierMode === 'upi_gateway'
+                    ? billingStatus.upiConfig.providerId === 'openrouter'
+                      ? 'UPI: OpenRouter (Voice+Text)'
+                      : billingStatus.upiPreset.supportsBrowserAudio
+                      ? `UPI: ${billingStatus.upiPreset.displayName} (Voice+Text)`
+                      : 'UPI: Text/Notes Only'
+                    : 'Free Tier'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => openHelpGuide('upi_paid_savings')}
+                className="inline-flex items-center gap-0.5 text-[11px] font-bold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                title="Learn about Free Mode, Paid UPI Prepay, 50% Flex/Batch Savings & OpenRouter"
+              >
+                <HelpCircle className="w-3.5 h-3.5" />
+                <span>?</span>
+              </button>
+            </div>
             <div className="flex flex-col sm:flex-row sm:flex-wrap justify-center items-center gap-3 sm:gap-x-5 sm:gap-y-2.5">
               {(status === AppStatus.Idle || isContinuousSessionReady) && (mode === 'single' || mode === 'batch' || mode === 'autonomous') && (
                   <div className="flex items-center gap-2 w-full sm:w-auto justify-between sm:justify-start">
-                      <label htmlFor="model-select" className="text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-300 whitespace-nowrap">AI Model:</label>
-                      <select 
+                      <label htmlFor="model-select" className="text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-300 whitespace-nowrap" title="Choose which Gemini model writes your report">AI Model:</label>
+                      <select
                           id="model-select"
                           value={selectedModel}
-                          onChange={(e) => setSelectedModel(e.target.value)}
+                          onChange={(e) => handleManualModelSelect(e.target.value)}
                           className="bg-white border border-slate-300 text-slate-900 text-xs sm:text-sm rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 block p-2 flex-grow sm:flex-grow-0 dark:bg-slate-700 dark:border-slate-600 dark:placeholder-slate-400 dark:text-white font-medium"
                       >
                           <TieredModelOptgroups />
@@ -3708,9 +4293,20 @@ const App: React.FC = () => {
                   </div>
               )}
               <div className="flex items-center gap-2 w-full sm:w-auto justify-between sm:justify-start">
-                  <label htmlFor="routing-policy-select" className="text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-300 whitespace-nowrap" title="Controls how backup models are selected automatically if a model is temporarily busy or reaches its daily quota">
-                      Routing Policy:
-                  </label>
+                  <div className="flex items-center gap-1 whitespace-nowrap">
+                    <label htmlFor="routing-policy-select" className="text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-300" title="Controls how backup models are selected automatically if a model is temporarily busy or reaches its daily limit">
+                      Backup Switching:
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => openHelpGuide('settings')}
+                      className="text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
+                      title="Explain Backup Switching & Settings"
+                      aria-label="Explain Backup Switching"
+                    >
+                      <HelpCircle className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                   <select
                       id="routing-policy-select"
                       value={fallbackPolicy}
@@ -3721,22 +4317,33 @@ const App: React.FC = () => {
                       }}
                       className="bg-white border border-slate-300 text-slate-900 text-xs sm:text-sm rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 block p-2 flex-grow sm:flex-grow-0 dark:bg-slate-700 dark:border-slate-600 dark:text-white font-medium"
                   >
-                      <option value="top_and_medium">Top + Medium Auto</option>
-                      <option value="top_only">Top Quality Only</option>
+                      <option value="top_and_medium">Best + Fast Auto</option>
+                      <option value="top_only">Best Quality Only</option>
                       <option value="selected_only">Selected Model Only</option>
                   </select>
               </div>
               <div className="flex items-center gap-2.5 w-full sm:w-auto justify-between sm:justify-start">
-                  <label
-                      htmlFor="error-check-toggle"
-                      className="text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-300 cursor-pointer flex items-center gap-1.5"
-                      title="Runs single-pass Gemini Decision-1 QA (laterality, contradictions, impression numbers, critical STAT alert & completeness score) before conditional explanation generation"
-                  >
-                      <span>Automatic Error Finding</span>
-                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-blue-100 text-blue-700 dark:bg-blue-900/60 dark:text-blue-300 border border-blue-200/70 dark:border-blue-800/60">
-                        Decision-1 QA
-                      </span>
-                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <label
+                        htmlFor="error-check-toggle"
+                        className="text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-300 cursor-pointer flex items-center gap-1.5"
+                        title="Automatically checks finished reports for laterality mismatches, contradictions, missing impressions, and critical findings"
+                    >
+                        <span>Auto Error Check</span>
+                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-blue-100 text-blue-700 dark:bg-blue-900/60 dark:text-blue-300 border border-blue-200/70 dark:border-blue-800/60">
+                          Clinical QA
+                        </span>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => openHelpGuide('settings')}
+                      className="text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
+                      title="Explain Auto Error Check"
+                      aria-label="Explain Auto Error Check"
+                    >
+                      <HelpCircle className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                   <button
                       onClick={() => setIsErrorCheckEnabled(!isErrorCheckEnabled)}
                       className={`relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 dark:focus:ring-offset-slate-900 ${
@@ -3754,16 +4361,27 @@ const App: React.FC = () => {
                   </button>
               </div>
               <div className="flex items-center gap-2.5 w-full sm:w-auto justify-between sm:justify-start">
-                  <label
-                      htmlFor="experimental-audio-filter-toggle"
-                      className="text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-300 cursor-pointer flex items-center gap-1.5"
-                      title="Strips empty no-speech pauses locally via Web Audio VAD and encodes to 32 kbps Ogg/Opus before sending audio to Gemini (0 API cost)."
-                  >
-                      <span>Silence Trim</span>
-                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-amber-100 text-amber-800 dark:bg-amber-900/60 dark:text-amber-200 border border-amber-200/80 dark:border-amber-700/60">
-                        (VAD • 0 Cost)
-                      </span>
-                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <label
+                        htmlFor="experimental-audio-filter-toggle"
+                        className="text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-300 cursor-pointer flex items-center gap-1.5"
+                        title="Trims silent pauses locally in your browser (₹0 cost) and shrinks long recordings to fit 14.5 MB limits cleanly"
+                    >
+                        <span>Silence Trim</span>
+                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-amber-100 text-amber-800 dark:bg-amber-900/60 dark:text-amber-200 border border-amber-200/80 dark:border-amber-700/60">
+                          Shrinks Audio • ₹0
+                        </span>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => openHelpGuide('settings')}
+                      className="text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
+                      title="Explain Silence Trim"
+                      aria-label="Explain Silence Trim"
+                    >
+                      <HelpCircle className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                   <button
                       type="button"
                       onClick={() => setIsExperimentalAudioFilterEnabled(prev => !prev)}
@@ -3773,7 +4391,7 @@ const App: React.FC = () => {
                       role="switch"
                       aria-checked={isExperimentalAudioFilterEnabled}
                       id="experimental-audio-filter-toggle"
-                      title="Strips empty no-speech pauses locally via Web Audio VAD and encodes to 32 kbps Ogg/Opus before sending audio to Gemini (0 API cost)."
+                      title="Trims silent pauses locally in your browser (₹0 cost) and shrinks long recordings to fit 14.5 MB limits cleanly"
                   >
                       <span
                       className={`inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
@@ -3784,29 +4402,34 @@ const App: React.FC = () => {
               </div>
               <div className="flex items-center gap-2.5 w-full sm:w-auto justify-between sm:justify-start">
                   <label
-                      htmlFor="prose-polish-toggle"
+                      htmlFor="auto-pause-busy-models-toggle"
                       className="text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-300 cursor-pointer flex items-center gap-1.5"
-                      title="When a backup model (e.g. Robotics ER-2 or Gemini 3.6 Flash) wins automatically, runs a fast text-only pass to refine grammar and IMPRESSION bullets."
+                      title="Temporarily skips busy models for 5–60 minutes so repeat reports stay fast. Turn OFF to always try your chosen model first."
                   >
-                      <span>Prose Polish (2-Pass)</span>
+                      <span>Pause Busy Models</span>
+                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-slate-200/80 text-slate-700 dark:bg-slate-700 dark:text-slate-200 border border-slate-300/70 dark:border-slate-600">
+                        {isAutoPauseOnBusy ? '5m–60m Skip' : 'Always Try First'}
+                      </span>
                   </label>
                   <button
                       type="button"
                       onClick={() => {
-                        const next = !isProsePolishEnabled;
-                        setMediumProsePolishEnabled(next);
-                        setIsProsePolishEnabled(next);
+                        const next = !isAutoPauseOnBusy;
+                        setAutoPauseOnBusyEnabled(next);
+                        setIsAutoPauseOnBusy(next);
+                        setOverloadedModels(getOverloadedModelStates());
                       }}
-                      className={`relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-teal-500 focus:ring-offset-2 dark:focus:ring-offset-slate-900 ${
-                        isProsePolishEnabled ? 'bg-teal-600' : 'bg-gray-300 dark:bg-slate-600'
+                      className={`relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-amber-500 focus:ring-offset-2 dark:focus:ring-offset-slate-900 ${
+                        isAutoPauseOnBusy ? 'bg-amber-500' : 'bg-gray-300 dark:bg-slate-600'
                       }`}
                       role="switch"
-                      aria-checked={isProsePolishEnabled}
-                      id="prose-polish-toggle"
+                      aria-checked={isAutoPauseOnBusy}
+                      id="auto-pause-busy-models-toggle"
+                      title="Temporarily skips busy models for 5–60 minutes so repeat reports stay fast. Turn OFF to always try your chosen model first."
                   >
                       <span
                       className={`inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-                          isProsePolishEnabled ? 'translate-x-5' : 'translate-x-0'
+                          isAutoPauseOnBusy ? 'translate-x-5' : 'translate-x-0'
                       }`}
                       />
                   </button>
@@ -3816,9 +4439,9 @@ const App: React.FC = () => {
                     <label
                         htmlFor="retry-top-tier-all-keys-toggle"
                         className="text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-300 cursor-pointer flex items-center gap-1.5"
-                        title="Users with 2 or more keys who only do a few dictations a day can keep trying Gemini 4 Hydrogen / Gemini 3.8 Flash across keys when busy, even though it uses extra daily quota."
+                        title="If you have 2 or more keys, keeps trying top models across every key before falling back to backup models"
                     >
-                        <span>Try All Keys on Top Models When Busy</span>
+                        <span>Retry All Keys on Top Models</span>
                         <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-amber-100 text-amber-800 dark:bg-amber-900/60 dark:text-amber-200 border border-amber-200/80 dark:border-amber-700/60">
                           Uses Extra Quota
                         </span>
@@ -3848,7 +4471,15 @@ const App: React.FC = () => {
               )}
             </div>
 
-            {overloadedModels.length > 0 && (
+            {!isAutoPauseOnBusy && (
+              <div className="flex items-center justify-center pt-2 border-t border-slate-200/80 dark:border-slate-700/70">
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-slate-200/80 text-slate-700 dark:bg-slate-700/80 dark:text-slate-200 border border-slate-300 dark:border-slate-600">
+                  Auto-Pause Busy Models is OFF — 5m–60m auto-skips disabled; always tries your chosen model first.
+                </span>
+              </div>
+            )}
+
+            {isAutoPauseOnBusy && overloadedModels.length > 0 && (
               <div className="flex flex-wrap items-center justify-center gap-2 pt-2 border-t border-slate-200/80 dark:border-slate-700/70">
                 {overloadedModels.map((item) => {
                   const mins = Math.max(1, Math.ceil(item.remainingMs / 60000));
@@ -3878,21 +4509,39 @@ const App: React.FC = () => {
           </div>
         </header>
 
-        {/* Friendly Quick-Setup Callout when no free Gemini API key is configured */}
-        {customKeysCount === 0 && !isSecretUnlocked && (
+        {/* Friendly Quick-Setup Callout when selected mode has no API key configured */}
+        {((billingStatus.tierMode === 'free' && customKeysCount === 0 && !isSecretUnlocked) ||
+          billingStatus.isPaidMissingKeys ||
+          billingStatus.isUpiMissingKey) && (
           <div
-            className="mb-4 max-w-3xl mx-auto p-3 sm:p-3.5 bg-gradient-to-r from-amber-50 to-orange-50 dark:from-amber-950/50 dark:to-orange-950/40 border border-amber-300 dark:border-amber-700/80 rounded-xl shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 transition-all"
+            className={`mb-4 max-w-3xl mx-auto p-3 sm:p-3.5 rounded-xl shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 transition-all border ${
+              billingStatus.isPaidMissingKeys
+                ? 'bg-gradient-to-r from-rose-50 to-amber-50 dark:from-rose-950/50 dark:to-amber-950/40 border-rose-300 dark:border-rose-700/80'
+                : 'bg-gradient-to-r from-amber-50 to-orange-50 dark:from-amber-950/50 dark:to-orange-950/40 border-amber-300 dark:border-amber-700/80'
+            }`}
           >
             <div className="flex items-center gap-2.5 min-w-0">
-              <div className="p-2 rounded-lg bg-amber-100 dark:bg-amber-900/70 text-amber-700 dark:text-amber-300 shrink-0">
+              <div className={`p-2 rounded-lg shrink-0 ${
+                billingStatus.isPaidMissingKeys
+                  ? 'bg-rose-100 dark:bg-rose-900/70 text-rose-700 dark:text-rose-300'
+                  : 'bg-amber-100 dark:bg-amber-900/70 text-amber-700 dark:text-amber-300'
+              }`}>
                 <Key className="w-4 h-4" />
               </div>
               <div className="min-w-0">
-                <p className="text-xs sm:text-sm font-bold text-amber-950 dark:text-amber-100">
-                  Free Gemini API Key Needed to Transcribe
+                <p className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100">
+                  {billingStatus.isPaidMissingKeys
+                    ? 'Paid Google API Key Required (9 Free Keys Are Isolated)'
+                    : billingStatus.isUpiMissingKey
+                    ? `${billingStatus.upiPreset.displayName} API Key Needed`
+                    : 'Free Gemini API Key Needed to Transcribe'}
                 </p>
-                <p className="text-[11px] sm:text-xs text-amber-800 dark:text-amber-300">
-                  Add one or more free Google AI Studio keys to start dictating right away. Adding 2+ keys boosts reliability when a model is busy.
+                <p className="text-[11px] sm:text-xs text-slate-700 dark:text-slate-300">
+                  {billingStatus.isPaidMissingKeys
+                    ? 'Paid Mode never falls back to free keys. Add your billed AI Studio API key or switch back to Free Tier (₹0).'
+                    : billingStatus.isUpiMissingKey
+                    ? 'Paste your gateway key inside API Billing Mode settings, or switch back to Free Tier (₹0).'
+                    : 'Add one or more free Google AI Studio keys to start dictating right away. Adding 2+ keys boosts reliability when a model is busy.'}
                 </p>
               </div>
             </div>
@@ -3900,10 +4549,29 @@ const App: React.FC = () => {
               <button
                 type="button"
                 onClick={() => openApiKeyModal()}
-                className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs shadow-2xs cursor-pointer"
+                className={`px-3 py-1.5 rounded-lg text-white font-bold text-xs shadow-2xs cursor-pointer ${
+                  billingStatus.isPaidMissingKeys
+                    ? 'bg-indigo-600 hover:bg-indigo-700'
+                    : billingStatus.isUpiMissingKey
+                    ? 'bg-teal-600 hover:bg-teal-700'
+                    : 'bg-amber-600 hover:bg-amber-700'
+                }`}
               >
-                Add Free API Key
+                {billingStatus.isPaidMissingKeys
+                  ? 'Add Paid Key'
+                  : billingStatus.isUpiMissingKey
+                  ? 'Add Gateway Key'
+                  : 'Add Free API Key'}
               </button>
+              {(billingStatus.isPaidMissingKeys || billingStatus.isUpiMissingKey) && (
+                <button
+                  type="button"
+                  onClick={() => setApiKeyTierMode('free')}
+                  className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-xs cursor-pointer"
+                >
+                  Switch to Free Mode (₹0)
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -4025,6 +4693,9 @@ const App: React.FC = () => {
                 onSaveToDrive={(res) => {
                   setDriveSaveResult(res);
                 }}
+                onAutoSyncGlobalModel={handleBatchAutoSyncGlobalModel}
+                onOpenApiKeyModal={() => openApiKeyModal()}
+                onOpenHelpGuide={openHelpGuide}
                 onBack={() => {
                   setMode('single');
                 }} 
@@ -4033,7 +4704,14 @@ const App: React.FC = () => {
           </div>
           <div className={mode === 'live' ? 'block' : 'hidden'}>
             <ErrorBoundary sectionName="Live Dictation" onReset={() => setMode('single')}>
-              <LiveDictation onComplete={handleLiveDictationComplete} onBack={() => setMode('single')} onOpenMacrosModal={() => setIsMacrosModalOpen(true)} />
+              <LiveDictation
+                onComplete={handleLiveDictationComplete}
+                onBack={() => setMode('single')}
+                onOpenMacrosModal={() => setIsMacrosModalOpen(true)}
+                onOpenApiKeyModal={() => openApiKeyModal()}
+                onOpenHelpGuide={openHelpGuide}
+                onAutoSyncGlobalModel={syncSelectedModelFromFailover}
+              />
             </ErrorBoundary>
           </div>
           <div className={mode === 'autonomous' ? 'block' : 'hidden'}>
@@ -4046,6 +4724,10 @@ const App: React.FC = () => {
                 onSaveToDrive={(res) => {
                   setDriveSaveResult(res);
                 }}
+                onAutoSyncGlobalModel={syncSelectedModelFromFailover}
+                onOpenApiKeyModal={() => openApiKeyModal()}
+                onOpenHelpGuide={openHelpGuide}
+                onSelectModel={handleManualModelSelect}
               />
             </ErrorBoundary>
           </div>
@@ -4365,34 +5047,59 @@ const App: React.FC = () => {
           isOpen={isApiKeyModalOpen}
           onClose={() => setIsApiKeyModalOpen(false)}
           selectedModel={selectedModel}
+          onOpenHelpGuide={openHelpGuide}
         />
 
-        {/* Non-blocking Bottom-Left Backup Model Notice */}
-        {failoverToast && (
+        {/* Comprehensive Clinical User Guide Modal */}
+        <HelpGuideModal
+          isOpen={isHelpGuideOpen}
+          onClose={() => setIsHelpGuideOpen(false)}
+          initialTab={helpGuideTab}
+          onOpenApiKeyModal={() => openApiKeyModal()}
+        />
+
+        {/* High-Visibility Mid-Flight Routing & Completion Auto-Sync Popup */}
+        {routingPopup && (
           <div
+            id="routing-status-popup"
             role="status"
             aria-live="polite"
-            className="fixed bottom-4 left-4 z-50 max-w-sm bg-slate-900/95 dark:bg-slate-800 text-white border border-amber-500/50 rounded-xl shadow-xl px-3.5 py-2.5 flex items-start gap-2.5 text-xs animate-in fade-in slide-in-from-bottom-2 duration-200"
+            className={`fixed top-4 right-4 z-50 max-w-sm w-[calc(100%-2rem)] backdrop-blur-md text-white rounded-2xl shadow-2xl px-4 py-3 flex items-start gap-3 text-xs border animate-in fade-in slide-in-from-top-2 duration-200 ${
+              routingPopup.kind === 'completed_switch'
+                ? 'bg-slate-900/95 dark:bg-slate-800/95 border-emerald-500/70'
+                : 'bg-slate-900/95 dark:bg-slate-800/95 border-amber-500/70'
+            }`}
           >
-            <RefreshCw className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            {routingPopup.kind === 'completed_switch' ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+            ) : (
+              <RefreshCw className="w-4 h-4 text-amber-400 shrink-0 mt-0.5 animate-spin" />
+            )}
             <div className="min-w-0 flex-1">
-              <p className="font-bold text-amber-200">
-                Switched to Backup Model ({failoverToast.reasonLabel || (failoverToast.reason === 'service_unavailable' ? 'High Demand' : failoverToast.reason === 'rate_limit' || failoverToast.reason === 'rpd_ledger' ? 'Quota Reached' : 'Connection Retry')})
+              <p className={`font-bold ${routingPopup.kind === 'completed_switch' ? 'text-emerald-300' : 'text-amber-200'}`}>
+                {routingPopup.kind === 'completed_switch'
+                  ? `Model Auto-Synced • ${routingPopup.toModelLabel}`
+                  : `Routing Update • Active: ${routingPopup.toModelLabel}`}
               </p>
-              <p className="text-slate-200 mt-0.5 break-words">
-                <span className="font-medium">{failoverToast.fromModelLabel || getModelDisplayLabel(failoverToast.fromModel)}</span> → <span className="font-bold text-emerald-300">{failoverToast.toModelLabel || getModelDisplayLabel(failoverToast.toModel)}</span>
-              </p>
-              {failoverToast.userMessage && (
-                <p className="text-[11px] text-slate-300 mt-0.5 break-words">
-                  {failoverToast.userMessage}
+              {routingPopup.fromModelLabel && routingPopup.fromModelLabel !== routingPopup.toModelLabel && (
+                <p className="text-slate-200 mt-0.5 break-words">
+                  <span className="font-medium">{routingPopup.fromModelLabel}</span>
+                  {routingPopup.reasonLabel ? ` (${routingPopup.reasonLabel})` : ''}
+                  {' → '}
+                  <span className="font-bold text-emerald-300">{routingPopup.toModelLabel}</span>
+                </p>
+              )}
+              {routingPopup.userMessage && (
+                <p className="text-[11px] text-slate-300 mt-1 break-words leading-snug">
+                  {routingPopup.userMessage}
                 </p>
               )}
             </div>
             <button
               type="button"
-              onClick={() => setFailoverToast(null)}
+              onClick={() => setRoutingPopup(null)}
               className="p-1 text-slate-400 hover:text-white rounded cursor-pointer shrink-0"
-              aria-label="Dismiss backup model notice"
+              aria-label="Dismiss routing notice"
             >
               <X className="w-3.5 h-3.5" />
             </button>

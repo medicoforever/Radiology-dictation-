@@ -539,6 +539,8 @@ test('executeAutonomousPlan resolves and strips per-patient spoken and structure
     }) as any;
 
     let appliedBatches: any[] = [];
+    const routingPhases: string[] = [];
+    let resolvedInfo: { requestedModel: string; winningModel: string } | null = null;
     const execRes = await executeAutonomousPlan(
       {
         summary: '2 patients with per-patient template IDs',
@@ -562,6 +564,10 @@ test('executeAutonomousPlan resolves and strips per-patient spoken and structure
       },
       {
         selectedModel: 'gemini-4-hydrogen',
+        onRoutingUpdate: (u) => routingPhases.push(`${u.phase}:${u.activeModel}`),
+        onModelResolved: (info) => {
+          resolvedInfo = info;
+        },
         onApplyBatchReports: (batches) => {
           appliedBatches = batches;
         },
@@ -569,11 +575,120 @@ test('executeAutonomousPlan resolves and strips per-patient spoken and structure
     );
 
     assert.equal(execRes.success, true);
+    assert.equal(execRes.winningModel, 'gemini-4-hydrogen');
+    assert.equal(execRes.requestedModel, 'gemini-4-hydrogen');
+    assert.deepEqual(resolvedInfo, { requestedModel: 'gemini-4-hydrogen', winningModel: 'gemini-4-hydrogen' });
+    assert.ok(routingPhases.includes('attempting:gemini-4-hydrogen'));
     assert.equal(execRes.batchPatients.length, 2);
     assert.equal(execRes.batchPatients[0].templateUsed, REPORT_TEMPLATES[0].name);
     assert.equal(execRes.batchPatients[1].templateUsed, REPORT_TEMPLATES[199].name);
     assert.equal(appliedBatches.length, 2);
     assert.equal(appliedBatches[1].findings.some((f: string) => f.includes('{template id')), false);
+  } finally {
+    resetApiKeyHealthState();
+    (globalThis as any).window = prevWindow;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('processAudio propagates winningModel when spoken template merge fails over to a backup model', async () => {
+  const prevWindow = (globalThis as any).window;
+  const prevFetch = globalThis.fetch;
+  const localMap = new Map<string, string>();
+  (globalThis as any).window = {
+    localStorage: {
+      getItem: (k: string) => localMap.get(k) ?? null,
+      setItem: (k: string, v: string) => localMap.set(k, String(v)),
+      removeItem: (k: string) => localMap.delete(k),
+    },
+    sessionStorage: {
+      getItem: () => null,
+      setItem: () => {},
+      removeItem: () => {},
+    },
+    dispatchEvent: () => true,
+  };
+
+  try {
+    resetApiKeyHealthState();
+    setUserApiKeys(['AIzaSyMergeFailoverKey01']);
+
+    let callNum = 0;
+    globalThis.fetch = (async (url: string) => {
+      const u = String(url);
+      callNum++;
+      // Stage-1 dictation transcription succeeds on gemini-4-hydrogen
+      if (callNum === 1 && u.includes('gemini-4-hydrogen')) {
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        findings: ['{template id 1}', 'BOLD::Small right subdural hematoma.'],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      // Stage-2 merge fails 503 on gemini-4-hydrogen and succeeds on gemini-3.8-flash
+      if (u.includes('gemini-4-hydrogen')) {
+        return new Response(JSON.stringify({ error: { message: 'busy' } }), { status: 503 });
+      }
+      if (u.includes('gemini-3.8-flash')) {
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        findings: [
+                          REPORT_TEMPLATES[0].name,
+                          '*Clinical Profile:*',
+                          'BOLD::Small right subdural hematoma.',
+                          'IMPRESSION:###Right subdural hematoma.',
+                        ],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    }) as any;
+
+    let resolvedInfo: any = null;
+    const out = await processAudio(
+      new Blob([new Uint8Array([1, 2, 3])], { type: 'audio/ogg' }),
+      'gemini-4-hydrogen',
+      undefined,
+      null,
+      undefined,
+      null,
+      undefined,
+      {
+        onModelResolved: (info) => {
+          resolvedInfo = info;
+        },
+      }
+    );
+
+    assert.equal(out.requestedModel, 'gemini-4-hydrogen');
+    assert.equal(out.winningModel, 'gemini-3.8-flash');
+    assert.deepEqual(resolvedInfo, { requestedModel: 'gemini-4-hydrogen', winningModel: 'gemini-3.8-flash' });
   } finally {
     resetApiKeyHealthState();
     (globalThis as any).window = prevWindow;
