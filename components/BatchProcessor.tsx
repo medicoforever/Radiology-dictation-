@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useAudioRecorder } from '../hooks/useAudioRecorder';
-import { processAudio, createChat, blobToBase64, continueAudioDictation, base64ToBlob, modifyFindingWithAudio, modifyReportWithAudio, runComplexImpressionGeneration, transcribeAudioForPrompt, detectAndExtractTemplate, mergeDictatedFindingsWithTemplate, runClinicalQaErrorCheck, ClinicalQaAssessment, SpokenTemplateResolution, sendChatMessageWithFailover } from '../services/geminiService';
+import { processAudio, createChat, blobToBase64, continueAudioDictation, base64ToBlob, modifyFindingWithAudio, modifyReportWithAudio, runComplexImpressionGeneration, transcribeAudioForPrompt, detectAndExtractTemplate, mergeDictatedFindingsWithTemplate, runClinicalQaErrorCheck, ClinicalQaAssessment, SpokenTemplateResolution, sendChatMessageWithFailover, RoutingProgressUpdate, FlexProgressUpdate, resolveApiTargetModel, BatchSubmissionItem, PaidBatchJobItemResult, submitGeminiBatchJob, pollGeminiBatchJob, downloadGeminiBatchResults, cancelGeminiBatchJob } from '../services/geminiService';
 import ClinicalQaPanel, { getUrgencyBadgeMeta } from './ui/ClinicalQaPanel';
 import { saveAudioBlob, getAudioBlob, clearUnusedAudioBlobs, saveReportSession, getReportSession, deleteReportSession, deleteDictateChangesAudio } from '../services/audioStorage';
 import { mergeMultipleAudioBlobs, triggerAudioDownload } from '../services/audioMerger';
@@ -47,13 +47,22 @@ import CustomPromptInput, { DocxTemplateData } from './ui/CustomPromptInput';
 import ImageIcon from './icons/ImageIcon';
 import SparklesIcon from './icons/SparklesIcon';
 import { IdentifiedError } from '../types';
-import { AVAILABLE_MODELS, REPORT_TEMPLATES, ReportTemplate } from '../constants';
+import { AVAILABLE_MODELS, DEFAULT_SELECTED_MODEL, REPORT_TEMPLATES, ReportTemplate, getModelDisplayLabel } from '../constants';
 import WarningIcon from './icons/WarningIcon';
 import BrainIcon from './icons/BrainIcon';
 import { autoSaveBatchDictations, SaveResult, BatchFolderInfo, isDriveConnected, subscribeToAuth } from '../services/googleDriveService';
 import { generateDocxFromMarkdown, downloadFile, isTableRowFinding, parseTableRow, parseMarkdownTable, tableToPlainText, formatImpressionOutput, findingsToStandardHtml, isPureCorrelationOrRecommendation, isReportTitle, isAnatomicalSubheading, sanitizeHtmlForClipboard, escapeHtml } from '../services/docxService';
-import { isClinicalProfileFinding, formatClinicalProfileText, TieredModelOptgroups } from './ResultsDisplay';
-import { getCandidateKeysForOperation } from '../services/apiKeyService';
+import { isClinicalProfileFinding, formatClinicalProfileText, TieredModelOptgroups, FlexProgressBanner, BillingMicGuardBanner, checkMicRecordingAllowed, useBillingAndGatewayStatus } from './ResultsDisplay';
+import type { HelpGuideTab } from './HelpGuideModal';
+import {
+    clearModelTemporarilyUnavailable,
+    getCandidateKeysForOperation,
+    PAID_BATCH_JOBS_UPDATED_EVENT,
+    StoredPaidBatchJobMeta,
+    getStoredPaidBatchJobs,
+    removeStoredPaidBatchJob,
+    clearCompletedPaidBatchJobs,
+} from '../services/apiKeyService';
 
 const BATCH_DRIVE_FOLDER_KEY = 'radiologyDictationBatchDriveFolder';
 const BATCH_SESSION_TIMESTAMP_KEY = 'radiologyDictationBatchSessionTimestamp';
@@ -98,6 +107,9 @@ interface BatchProcessorProps {
     initialFiles?: File[] | null;
     onClearInitialFiles?: () => void;
     onSaveToDrive?: (result: SaveResult) => void;
+    onAutoSyncGlobalModel?: (winningModel: string, requestedModel: string) => void;
+    onOpenApiKeyModal?: () => void;
+    onOpenHelpGuide?: (tab?: HelpGuideTab) => void;
 }
 
 const BATCH_MODE_STORAGE_KEY = 'radiologyDictationBatchMode';
@@ -203,8 +215,89 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
     isExperimentalAudioFilterEnabled: isExperimentalAudioFilterProp,
     initialFiles, 
     onClearInitialFiles,
-    onSaveToDrive
+    onSaveToDrive,
+    onAutoSyncGlobalModel,
+    onOpenApiKeyModal,
+    onOpenHelpGuide,
 }) => {
+    const billingStatus = useBillingAndGatewayStatus();
+    const [batchRoutingProgress, setBatchRoutingProgress] = useState<Record<string, RoutingProgressUpdate>>({});
+    const [batchFlexProgress, setBatchFlexProgress] = useState<Record<string, FlexProgressUpdate>>({});
+    const batchSwitchCtrlRefs = useRef<Record<string, AbortController>>({});
+    const [agenticRoutingStates, setAgenticRoutingStates] = useState<Record<string, RoutingProgressUpdate | null>>({});
+
+    // Paid Async Batch (50% Off, All 7 Models) persistent tracker state
+    const [storedPaidBatchJobs, setStoredPaidBatchJobs] = useState<Record<string, StoredPaidBatchJobMeta>>(() => getStoredPaidBatchJobs());
+    const [isSubmittingPaidAsyncBatch, setIsSubmittingPaidAsyncBatch] = useState<boolean>(false);
+    const [activePaidBatchJobOp, setActivePaidBatchJobOp] = useState<string | null>(null);
+    const [paidBatchJobsError, setPaidBatchJobsError] = useState<string | null>(null);
+    const [paidBatchClockTs, setPaidBatchClockTs] = useState<number>(() => Date.now());
+
+    useEffect(() => {
+        const refreshJobs = () => setStoredPaidBatchJobs(getStoredPaidBatchJobs());
+        window.addEventListener(PAID_BATCH_JOBS_UPDATED_EVENT, refreshJobs);
+        return () => window.removeEventListener(PAID_BATCH_JOBS_UPDATED_EVENT, refreshJobs);
+    }, []);
+
+    useEffect(() => {
+        const hasPending = (Object.values(storedPaidBatchJobs) as StoredPaidBatchJobMeta[]).some((j) => !j.done);
+        if (!hasPending) return;
+        const timer = setInterval(() => setPaidBatchClockTs(Date.now()), 5000);
+        return () => clearInterval(timer);
+    }, [storedPaidBatchJobs]);
+
+    const setBatchFlex = useCallback((batchId: string, update: FlexProgressUpdate | null) => {
+        setBatchFlexProgress((prev) => {
+            if (!update || update.stage === 'completed') {
+                if (!(batchId in prev)) return prev;
+                const next = { ...prev };
+                delete next[batchId];
+                return next;
+            }
+            return { ...prev, [batchId]: update };
+        });
+    }, []);
+
+    const startBatchFlexController = useCallback((batchId: string): AbortController => {
+        const ctrl = new AbortController();
+        batchSwitchCtrlRefs.current[batchId] = ctrl;
+        setBatchFlex(batchId, null);
+        return ctrl;
+    }, [setBatchFlex]);
+
+    const clearBatchFlexController = useCallback((batchId: string, ctrl?: AbortController) => {
+        if (!ctrl || batchSwitchCtrlRefs.current[batchId] === ctrl) {
+            delete batchSwitchCtrlRefs.current[batchId];
+        }
+        setBatchFlex(batchId, null);
+    }, [setBatchFlex]);
+
+    const setBatchRouting = useCallback((batchId: string, update: RoutingProgressUpdate | null) => {
+        setBatchRoutingProgress(prev => {
+            if (!update) {
+                if (!(batchId in prev)) return prev;
+                const next = { ...prev };
+                delete next[batchId];
+                return next;
+            }
+            return { ...prev, [batchId]: update };
+        });
+    }, []);
+
+    const formatRoutingStatusLabel = useCallback((u: RoutingProgressUpdate | undefined, fallbackModel: string, defaultVerb = 'Analyzing') => {
+        if (u?.fromModel && u.fromModel !== u.activeModel) {
+            return `Switched to ${getModelDisplayLabel(u.activeModel)} — finishing...`;
+        }
+        return `${defaultVerb} with ${getModelDisplayLabel(u?.activeModel || fallbackModel)}...`;
+    }, []);
+
+    const handleBatchAutoSync = useCallback((batchId: string, winningModel: string, requestedModel: string) => {
+        if (!winningModel || winningModel === requestedModel) return;
+        if (!AVAILABLE_MODELS.some(m => m.value === winningModel)) return;
+        // Programmatic auto-sync: update only the batch card's model without clearing the failed model's pause pill
+        setBatches(prev => prev.map(b => b.id === batchId ? { ...b, selectedModel: winningModel } : b));
+        onAutoSyncGlobalModel?.(winningModel, requestedModel);
+    }, [onAutoSyncGlobalModel]);
     const useExperimentalAudioFilter = isExperimentalAudioFilterProp !== undefined
         ? Boolean(isExperimentalAudioFilterProp)
         : (safeLocalStorage.getRaw(EXPERIMENTAL_AUDIO_FILTER_KEY, '') !== ''
@@ -317,21 +410,44 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
         setBatchRtfViewIds(prev => ({ ...prev, [batchId]: true }));
 
         try {
+            const requested = targetBatch.selectedModel || selectedModel;
+            let resolvedModel = requested;
+            const switchCtrl = startBatchFlexController(batchId);
+            setBatchRouting(batchId, {
+                requestedModel: requested,
+                activeModel: requested,
+                phase: 'attempting',
+            });
             const mergedFindings = await mergeDictatedFindingsWithTemplate(
                 targetBatch.findings,
                 templates,
-                targetBatch.selectedModel || selectedModel,
+                requested,
                 targetBatch.audioBlobs,
                 bundle.promptText,
                 bundle.docxData,
                 undefined,
-                mergedImages
+                mergedImages,
+                {
+                    onRoutingUpdate: (u) => setBatchRouting(batchId, u),
+                    onFlexProgress: (u) => setBatchFlex(batchId, u),
+                    switchToInstantSignal: switchCtrl.signal,
+                    onModelResolved: ({ winningModel }) => {
+                        if (winningModel) resolvedModel = winningModel;
+                    },
+                }
             );
+            if (mergedFindings.winningModel) {
+                resolvedModel = mergedFindings.winningModel;
+            }
 
             setBatches(prev => prev.map(b => b.id === batchId ? {
                 ...b,
                 findings: mergedFindings,
+                ...(AVAILABLE_MODELS.some(m => m.value === resolvedModel) ? { selectedModel: resolvedModel } : {}),
             } : b));
+            if (resolvedModel && resolvedModel !== requested) {
+                handleBatchAutoSync(batchId, resolvedModel, requested);
+            }
             setBatchRtfViewIds(prev => ({ ...prev, [batchId]: true }));
 
             showNotification(`Merged ${targetBatch.name} with ${templateName}!`);
@@ -349,6 +465,8 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
         } finally {
             setMergingBatchId(null);
             setMergingTemplateName(null);
+            setBatchRouting(batchId, null);
+            clearBatchFlexController(batchId);
         }
     };
 
@@ -644,9 +762,14 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                         (await getAudioBlob(`batch_compacted_audio_${savedBatch.id}`));
 
                     const { audioCount: _, audioBlobs: __, hasCompactedAudio: ___, ...batchFields } = savedBatch;
+                    const resolvedSavedModel = resolveApiTargetModel(batchFields.selectedModel);
+                    const sanitizedSelectedModel = AVAILABLE_MODELS.some((m) => m.value === resolvedSavedModel)
+                        ? resolvedSavedModel
+                        : DEFAULT_SELECTED_MODEL;
 
                     return {
                         ...batchFields,
+                        selectedModel: sanitizedSelectedModel,
                         audioBlobs,
                         compactedAudioBlob: compactedAudioBlob || null,
                         chat: null,
@@ -1150,6 +1273,11 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
 
     const handleRecordOrResume = async (batch: Batch) => {
         if (isBusy) return;
+        const micCheck = checkMicRecordingAllowed(batch.selectedModel || selectedModel);
+        if (!micCheck.allowed) {
+            showNotification(micCheck.reason);
+            return;
+        }
         setIsBusy(true);
 
         const targetBatchId = batch.id;
@@ -1274,6 +1402,8 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
             try { batchAbortControllersRef.current[batchId].abort(); } catch {}
             delete batchAbortControllersRef.current[batchId];
         }
+        clearBatchFlexController(batchId);
+        setBatchRouting(batchId, null);
         setBatches(prev => prev.map(b => {
             if (b.id === batchId && b.status === 'processing') {
                 return {
@@ -1509,25 +1639,53 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                 spokenImages = mergeTemplateImages(batch.customImages, resolved.images);
                 setBatchRtfViewIds(prev => ({ ...prev, [batch.id]: true }));
             };
+            const requestedModel = batch.selectedModel;
+            let resolvedModel = requestedModel;
+            const switchCtrl = startBatchFlexController(batch.id);
+            setBatchRouting(batch.id, {
+                requestedModel,
+                activeModel: requestedModel,
+                phase: 'attempting',
+            });
             const findings = await processAudio(
                 modelInput,
-                batch.selectedModel,
+                requestedModel,
                 effectivePrompt,
                 batch.customImages,
                 undefined,
                 effectiveDocx,
                 abortController.signal,
-                { onSpokenTemplateResolved: makeSpokenHandler() }
+                {
+                    onSpokenTemplateResolved: makeSpokenHandler(),
+                    onRoutingUpdate: (u) => {
+                        if (!abortController.signal.aborted && batchProcessingIdRef.current[batch.id] === currentReqId) {
+                            setBatchRouting(batch.id, u);
+                        }
+                    },
+                    onFlexProgress: (u) => {
+                        if (!abortController.signal.aborted && batchProcessingIdRef.current[batch.id] === currentReqId) {
+                            setBatchFlex(batch.id, u);
+                        }
+                    },
+                    switchToInstantSignal: switchCtrl.signal,
+                    onModelResolved: ({ winningModel }) => {
+                        if (winningModel) resolvedModel = winningModel;
+                    },
+                }
             );
+            if (findings.winningModel) {
+                resolvedModel = findings.winningModel;
+            }
 
             if (abortController.signal.aborted || batchProcessingIdRef.current[batch.id] !== currentReqId) return;
 
-            const chatSession = await createChat(modelInput, findings, spokenPrompt, spokenImages, batch.selectedModel);
+            const chatSession = await createChat(modelInput, findings, spokenPrompt, spokenImages, resolvedModel);
             const aiGreeting = "I have reviewed the audio and transcript for this dictation. How can I help you further?";
             const initialChatHistory = [{ author: 'AI' as const, text: `${findings.join('\n\n')}\n\n${aiGreeting}` }];
 
             if (abortController.signal.aborted || batchProcessingIdRef.current[batch.id] !== currentReqId) return;
 
+            const isValidSynced = Boolean(resolvedModel && AVAILABLE_MODELS.some(m => m.value === resolvedModel));
             setBatches(prev => prev.map(b => b.id === batch.id ? {
                 ...b,
                 status: 'complete',
@@ -1537,13 +1695,19 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                 isChatting: false,
                 prefilterStats,
                 compactedAudioBlob,
+                ...(isValidSynced ? { selectedModel: resolvedModel } : {}),
                 ...(hadSpokenTemplate ? { customPrompt: spokenPrompt, customDocx: spokenDocx, customImages: spokenImages } : {}),
             } : b));
+            if (isValidSynced && resolvedModel !== requestedModel) {
+                handleBatchAutoSync(batch.id, resolvedModel, requestedModel);
+            }
         } catch (err: any) {
             if (err?.name === 'AbortError' || abortController.signal.aborted || batchProcessingIdRef.current[batch.id] !== currentReqId) return;
             const errorMessage = err instanceof Error ? err.message : 'An unknown error occurred.';
             setBatches(prev => prev.map(b => b.id === batch.id ? { ...b, status: 'error', error: errorMessage } : b));
         } finally {
+            setBatchRouting(batch.id, null);
+            clearBatchFlexController(batch.id);
             if (batchAbortControllersRef.current[batch.id] === abortController) {
                 delete batchAbortControllersRef.current[batch.id];
             }
@@ -1590,6 +1754,160 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                 return currentBatches;
             });
         }, 100);
+    };
+
+    const handleSubmitPaidAsyncBatch = async () => {
+        const readyBatches = batches.filter(
+            (b) => (b.status === 'complete' || b.status === 'paused' || b.status === 'idle') && (b.audioBlobs.length > 0 || (b.extraFiles && b.extraFiles.length > 0)) && !b.findings
+        );
+        if (readyBatches.length === 0) {
+            showNotification('Add audio, files, or pasted text to at least one queued batch first.');
+            return;
+        }
+        if (!billingStatus.hasPaidKeys) {
+            setPaidBatchJobsError('Paid Google Mode requires your own Paid Google AI Studio API key before submitting Async Batch jobs.');
+            onOpenApiKeyModal?.();
+            return;
+        }
+
+        setIsSubmittingPaidAsyncBatch(true);
+        setPaidBatchJobsError(null);
+        try {
+            const currentUpcoming = getUpcomingTemplate();
+            const targetModel = resolveApiTargetModel(readyBatches[0]?.selectedModel || selectedModel);
+            const items: BatchSubmissionItem[] = [];
+            for (const b of readyBatches) {
+                const blobs = [...b.audioBlobs, ...(b.extraFiles || [])];
+                const { modelInput } = await prepareModelInputsForBatch(blobs, false);
+                items.push({
+                    id: b.id,
+                    name: b.name,
+                    modelInput,
+                    customPrompt: b.customPrompt || (currentUpcoming ? currentUpcoming.promptText : globalCustomPrompt),
+                    customImages: b.customImages || null,
+                    customDocx: b.customDocx || (currentUpcoming ? (currentUpcoming.docxData || null) : globalCustomDocx),
+                });
+            }
+            const jobStatus = await submitGeminiBatchJob(items, targetModel, {
+                displayName: `Radiology Batch (${items.length} case${items.length === 1 ? '' : 's'})`,
+            });
+            setStoredPaidBatchJobs(getStoredPaidBatchJobs());
+            showNotification(`Submitted Paid Async Batch (${getModelDisplayLabel(jobStatus.model)}) — safe to close or refresh this tab.`);
+        } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Failed to submit Paid Async Batch job.';
+            setPaidBatchJobsError(msg);
+        } finally {
+            setIsSubmittingPaidAsyncBatch(false);
+        }
+    };
+
+    const handleRefreshPaidBatchJob = async (jobName: string) => {
+        setActivePaidBatchJobOp(jobName);
+        setPaidBatchJobsError(null);
+        try {
+            const status = await pollGeminiBatchJob(jobName, { autoDownload: false });
+            setStoredPaidBatchJobs(getStoredPaidBatchJobs());
+            showNotification(`Batch ${status.displayName || jobName}: ${status.state}`);
+        } catch (err) {
+            setPaidBatchJobsError(err instanceof Error ? err.message : 'Failed to refresh batch status.');
+        } finally {
+            setActivePaidBatchJobOp(null);
+        }
+    };
+
+    const handleLoadPaidBatchJobResults = async (job: StoredPaidBatchJobMeta) => {
+        setActivePaidBatchJobOp(job.jobName);
+        setPaidBatchJobsError(null);
+        try {
+            const status = await pollGeminiBatchJob(job.jobName, { autoDownload: true });
+            let results: PaidBatchJobItemResult[] = status.results || [];
+            if (results.length === 0 && status.responsesFile) {
+                results = await downloadGeminiBatchResults(status.responsesFile, {
+                    jobName: job.jobName,
+                    itemIds: job.itemIds,
+                    pinnedKeyFingerprint: job.keyFingerprint,
+                    model: job.model,
+                });
+            }
+            if (results.length === 0) {
+                showNotification(`Job is in state ${status.state}. No completed report outputs available yet.`);
+                setStoredPaidBatchJobs(getStoredPaidBatchJobs());
+                return;
+            }
+
+            const resolvedJobModel = resolveApiTargetModel(status.model || job.model);
+            const cleanJobModel = AVAILABLE_MODELS.some((m) => m.value === resolvedJobModel)
+                ? resolvedJobModel
+                : DEFAULT_SELECTED_MODEL;
+
+            let firstLoadedId: string | null = null;
+            setBatches((prev) => {
+                const updatedIds = new Set<string>();
+                const next = prev.map((b) => {
+                    const matched = results.find((r) => r.id === b.id);
+                    if (!matched) return b;
+                    updatedIds.add(b.id);
+                    if (!firstLoadedId) firstLoadedId = b.id;
+                    return {
+                        ...b,
+                        selectedModel: cleanJobModel,
+                        status: (matched.error ? 'error' : 'complete') as BatchStatus,
+                        findings: matched.error ? null : matched.findings,
+                        error: matched.error,
+                    };
+                });
+
+                const missingResults = results.filter((r) => !updatedIds.has(r.id));
+                const recoveredBatches: Batch[] = missingResults.map((r, idx) => {
+                    if (!firstLoadedId) firstLoadedId = r.id;
+                    return {
+                        id: r.id,
+                        name: `${job.displayName || 'Async Batch'} #${idx + 1}`,
+                        audioBlobs: [],
+                        findings: r.error ? null : r.findings,
+                        status: (r.error ? 'error' : 'complete') as BatchStatus,
+                        selectedModel: cleanJobModel,
+                        customPrompt: globalCustomPrompt,
+                        customImages: globalCustomImages,
+                        customDocx: globalCustomDocx,
+                        error: r.error,
+                    };
+                });
+                const combined = [...next, ...recoveredBatches];
+                setTimeout(() => saveBatchesToDrive(combined), 100);
+                return combined;
+            });
+
+            if (firstLoadedId) {
+                setOpenAccordion(firstLoadedId);
+            }
+            setStoredPaidBatchJobs(getStoredPaidBatchJobs());
+            showNotification(`Loaded ${results.length} transcript(s) from Paid Async Batch!`);
+        } catch (err) {
+            setPaidBatchJobsError(err instanceof Error ? err.message : 'Failed to load batch results.');
+        } finally {
+            setActivePaidBatchJobOp(null);
+        }
+    };
+
+    const handleCancelPaidBatchJob = async (job: StoredPaidBatchJobMeta) => {
+        setActivePaidBatchJobOp(job.jobName);
+        setPaidBatchJobsError(null);
+        try {
+            if (job.done) {
+                removeStoredPaidBatchJob(job.jobName);
+                setStoredPaidBatchJobs(getStoredPaidBatchJobs());
+                showNotification('Removed finished batch job from list.');
+                return;
+            }
+            await cancelGeminiBatchJob(job.jobName, { removeFromStorage: false });
+            setStoredPaidBatchJobs(getStoredPaidBatchJobs());
+            showNotification(`Cancellation requested for ${job.displayName || job.jobName}.`);
+        } catch (err) {
+            setPaidBatchJobsError(err instanceof Error ? err.message : 'Failed to cancel batch job.');
+        } finally {
+            setActivePaidBatchJobOp(null);
+        }
     };
 
     const handleReprocessBatch = async (batchId: string) => {
@@ -1661,19 +1979,41 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                 } : b));
             }
 
+            const requestedModel = batch.selectedModel;
+            let resolvedModel = requestedModel;
+            const switchCtrl = startBatchFlexController(batchId);
+            setBatchRouting(batchId, {
+                requestedModel,
+                activeModel: requestedModel,
+                phase: 'attempting',
+            });
             let spokenPrompt = batch.customPrompt;
             let spokenDocx = batch.customDocx;
             let spokenImages = batch.customImages;
             let hadSpokenTemplate = false;
             const findings = await processAudio(
                 modelInput,
-                batch.selectedModel,
+                requestedModel,
                 batch.customPrompt,
                 batch.customImages,
                 undefined,
                 batch.customDocx,
                 abortController.signal,
                 {
+                    onRoutingUpdate: (u) => {
+                        if (!abortController.signal.aborted && batchProcessingIdRef.current[batchId] === currentReqId) {
+                            setBatchRouting(batchId, u);
+                        }
+                    },
+                    onFlexProgress: (u) => {
+                        if (!abortController.signal.aborted && batchProcessingIdRef.current[batchId] === currentReqId) {
+                            setBatchFlex(batchId, u);
+                        }
+                    },
+                    switchToInstantSignal: switchCtrl.signal,
+                    onModelResolved: ({ winningModel }) => {
+                        if (winningModel) resolvedModel = winningModel;
+                    },
                     onSpokenTemplateResolved: (resolved: SpokenTemplateResolution) => {
                         if (abortController.signal.aborted || batchProcessingIdRef.current[batchId] !== currentReqId) return;
                         hadSpokenTemplate = true;
@@ -1684,15 +2024,19 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                     },
                 }
             );
+            if (findings.winningModel) {
+                resolvedModel = findings.winningModel;
+            }
             
             if (abortController.signal.aborted || batchProcessingIdRef.current[batchId] !== currentReqId) return;
 
-            const chatSession = await createChat(modelInput, findings, spokenPrompt, spokenImages, batch.selectedModel);
+            const chatSession = await createChat(modelInput, findings, spokenPrompt, spokenImages, resolvedModel);
             const aiGreeting = "I have reviewed the audio and transcript for this dictation. How can I help you further?";
             const initialChatHistory = [{ author: 'AI' as const, text: `${findings.join('\n\n')}\n\n${aiGreeting}` }];
 
             if (abortController.signal.aborted || batchProcessingIdRef.current[batchId] !== currentReqId) return;
 
+            const isValidSynced = Boolean(resolvedModel && AVAILABLE_MODELS.some(m => m.value === resolvedModel));
             setBatches(prev => {
                 const updated = prev.map(b => b.id === batchId ? {
                     ...b,
@@ -1703,16 +2047,22 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                     isChatting: false,
                     prefilterStats: nextPrefilterStats,
                     compactedAudioBlob: nextCompactedAudioBlob,
+                    ...(isValidSynced ? { selectedModel: resolvedModel } : {}),
                     ...(hadSpokenTemplate ? { customPrompt: spokenPrompt, customDocx: spokenDocx, customImages: spokenImages } : {}),
                 } : b);
                 saveBatchesToDrive(updated);
                 return updated;
             });
+            if (isValidSynced && resolvedModel !== requestedModel) {
+                handleBatchAutoSync(batchId, resolvedModel, requestedModel);
+            }
         } catch (err: any) {
             if (err?.name === 'AbortError' || abortController.signal.aborted || batchProcessingIdRef.current[batchId] !== currentReqId) return;
             const errorMessage = err instanceof Error ? err.message : 'An unknown error occurred.';
             setBatches(prev => prev.map(b => b.id === batchId ? { ...b, status: 'error', error: errorMessage, findings: null } : b));
         } finally {
+            setBatchRouting(batchId, null);
+            clearBatchFlexController(batchId);
             if (batchAbortControllersRef.current[batchId] === abortController) {
                 delete batchAbortControllersRef.current[batchId];
             }
@@ -1743,17 +2093,26 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                 const textPart = { text: "Please analyze this audio in the context of our conversation." };
                 messagePayload = [audioPart, textPart];
             }
-            const res = await sendChatMessageWithFailover(batch.chat, messagePayload, batch.selectedModel || selectedModel);
+            const requestedChatModel = batch.selectedModel || selectedModel;
+            const res = await sendChatMessageWithFailover(batch.chat, messagePayload, requestedChatModel, undefined, {
+                onRoutingUpdate: (u) => setBatchRouting(batchId, u),
+            });
+            const isValidSynced = Boolean(res.activeModel && AVAILABLE_MODELS.some(m => m.value === res.activeModel));
             setBatches(prev => prev.map(b => b.id === batchId ? {
                 ...b,
                 chat: res.activeChat || b.chat,
+                ...(isValidSynced ? { selectedModel: res.activeModel } : {}),
                 chatHistory: [...updatedHistory, { author: 'AI' as const, text: res.text }],
             } : b));
+            if (isValidSynced && res.activeModel !== requestedChatModel) {
+                handleBatchAutoSync(batchId, res.activeModel, requestedChatModel);
+            }
         } catch (err) {
             console.error("Chat error:", err);
             const errorMessage = err instanceof Error ? err.message : 'An unknown error occurred.';
             setBatches(prev => prev.map(b => b.id === batchId ? {...b, chatHistory: [...updatedHistory, { author: 'AI' as const, text: `Sorry, I encountered an error: ${errorMessage}` }]} : b));
         } finally {
+            setBatchRouting(batchId, null);
             setBatches(prev => prev.map(b => b.id === batchId ? {...b, isChatting: false} : b));
         }
     };
@@ -2212,6 +2571,13 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
     };
 
     const handleStartDictation = async (batchId: string, index: number) => {
+        const targetBatch = batches.find(b => b.id === batchId);
+        const micCheck = checkMicRecordingAllowed(targetBatch?.selectedModel || selectedModel);
+        if (!micCheck.allowed) {
+            setContinuationError({ batchId, index, message: micCheck.reason });
+            showNotification(micCheck.reason);
+            return;
+        }
         clearUndoStateForBatch(batchId);
         setEditingState(null);
         setProcessingState(null);
@@ -2232,10 +2598,32 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
         if (batch && batch.findings && audioBlob && audioBlob.size > 0) {
             setUndoStates(prev => ({ ...prev, [batchId]: [...batch.findings!] }));
             setProcessingState({ batchId, index });
+            const requested = batch.selectedModel || selectedModel;
+            const switchCtrl = startBatchFlexController(batchId);
+            setBatchRouting(batchId, {
+                requestedModel: requested,
+                activeModel: requested,
+                phase: 'attempting',
+            });
             try {
                 const existingText = batch.findings[index];
                 const { blob: filteredAudio } = await prefilterSingleAudioBlob(audioBlob);
-                const newText = await continueAudioDictation(existingText, filteredAudio, batch.customPrompt, batch.selectedModel);
+                const newText = await continueAudioDictation(
+                    existingText,
+                    filteredAudio,
+                    batch.customPrompt,
+                    requested,
+                    {
+                        onRoutingUpdate: (u) => setBatchRouting(batchId, u),
+                        onFlexProgress: (u) => setBatchFlex(batchId, u),
+                        switchToInstantSignal: switchCtrl.signal,
+                        onModelResolved: ({ requestedModel, winningModel }) => {
+                            if (winningModel && winningModel !== requestedModel) {
+                                handleBatchAutoSync(batchId, winningModel, requestedModel);
+                            }
+                        },
+                    }
+                );
                 const separator = existingText.trim().length > 0 && !existingText.endsWith(' ') ? ' ' : '';
                 const updatedText = existingText + separator + newText.trim();
                 handleUpdateFindingForBatch(batchId, index, updatedText);
@@ -2244,11 +2632,20 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                 setContinuationError({ batchId, index, message });
             } finally {
                 setProcessingState(null);
+                setBatchRouting(batchId, null);
+                clearBatchFlexController(batchId);
             }
         }
     };
     
     const handleStartDictateEditForBatch = async (batchId: string, index: number) => {
+        const targetBatch = batches.find(b => b.id === batchId);
+        const micCheck = checkMicRecordingAllowed(targetBatch?.selectedModel || selectedModel);
+        if (!micCheck.allowed) {
+            setContinuationError({ batchId, index, message: micCheck.reason });
+            showNotification(micCheck.reason);
+            return;
+        }
         clearUndoStateForBatch(batchId);
         setEditingState(null);
         setProcessingState(null);
@@ -2274,16 +2671,40 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
         if (batch && batch.findings && audioBlob && audioBlob.size > 0) {
             setUndoStates(prev => ({ ...prev, [batchId]: [...batch.findings!] }));
             setProcessingState({ batchId, index });
+            const requested = batch.selectedModel || selectedModel;
+            const switchCtrl = startBatchFlexController(batchId);
+            setBatchRouting(batchId, {
+                requestedModel: requested,
+                activeModel: requested,
+                phase: 'attempting',
+            });
             try {
                 const existingText = batch.findings[index];
                 const { blob: filteredAudio } = await prefilterSingleAudioBlob(audioBlob);
-                const newText = await modifyFindingWithAudio(existingText, filteredAudio, batch.customPrompt, batch.selectedModel);
+                const newText = await modifyFindingWithAudio(
+                    existingText,
+                    filteredAudio,
+                    batch.customPrompt,
+                    requested,
+                    {
+                        onRoutingUpdate: (u) => setBatchRouting(batchId, u),
+                        onFlexProgress: (u) => setBatchFlex(batchId, u),
+                        switchToInstantSignal: switchCtrl.signal,
+                        onModelResolved: ({ requestedModel, winningModel }) => {
+                            if (winningModel && winningModel !== requestedModel) {
+                                handleBatchAutoSync(batchId, winningModel, requestedModel);
+                            }
+                        },
+                    }
+                );
                 handleUpdateFindingForBatch(batchId, index, newText);
             } catch (err) {
                 const message = err instanceof Error ? err.message : 'An unknown error occurred.';
                 setContinuationError({ batchId, index, message });
             } finally {
                 setProcessingState(null);
+                setBatchRouting(batchId, null);
+                clearBatchFlexController(batchId);
             }
         }
     };
@@ -2295,6 +2716,13 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
     };
 
     const handleStartContinue = async (batchId: string) => {
+        const targetBatch = batches.find(b => b.id === batchId);
+        const micCheck = checkMicRecordingAllowed(targetBatch?.selectedModel || selectedModel);
+        if (!micCheck.allowed) {
+            setContinuationState({ batchId, status: 'idle', error: micCheck.reason });
+            showNotification(micCheck.reason);
+            return;
+        }
         clearUndoStateForBatch(batchId);
         try {
             await startBatchContinuation();
@@ -2320,6 +2748,14 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                  return;
             }
             setUndoStates(prev => ({ ...prev, [batchId]: [...batch.findings!] }));
+            const requested = batch.selectedModel || selectedModel;
+            let resolvedModel = requested;
+            const switchCtrl = startBatchFlexController(batchId);
+            setBatchRouting(batchId, {
+                requestedModel: requested,
+                activeModel: requested,
+                phase: 'attempting',
+            });
 
             try {
                 const { blob: filteredNewAudio, stats: continueStats, compactedAudioBlob: continueCompacted } = await prefilterSingleAudioBlob(newAudioBlob);
@@ -2352,7 +2788,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                 let hadSpokenTemplate = false;
                 const newFindings = await processAudio(
                     filteredNewAudio,
-                    batch.selectedModel,
+                    requested,
                     batch.customPrompt,
                     batch.customImages,
                     undefined,
@@ -2360,6 +2796,12 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                     undefined,
                     {
                         mergeBaseFindings: batch.findings || undefined,
+                        onRoutingUpdate: (u) => setBatchRouting(batchId, u),
+                        onFlexProgress: (u) => setBatchFlex(batchId, u),
+                        switchToInstantSignal: switchCtrl.signal,
+                        onModelResolved: ({ winningModel }) => {
+                            if (winningModel) resolvedModel = winningModel;
+                        },
                         onSpokenTemplateResolved: (resolved: SpokenTemplateResolution) => {
                             hadSpokenTemplate = true;
                             spokenPrompt = resolved.promptText;
@@ -2369,12 +2811,16 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                         },
                     }
                 );
+                if (newFindings.winningModel) {
+                    resolvedModel = newFindings.winningModel;
+                }
                 const updatedFindings = hadSpokenTemplate ? newFindings : [...batch.findings, ...newFindings];
 
-                const chatSession = await createChat(chatAudioInput, updatedFindings, spokenPrompt, spokenImages, batch.selectedModel);
+                const chatSession = await createChat(chatAudioInput, updatedFindings, spokenPrompt, spokenImages, resolvedModel);
                 const aiGreeting = "I have updated the transcript with your new dictation. How can I help you further?";
                 const updatedChatHistory = [{ author: 'AI' as const, text: `${updatedFindings.join('\n\n')}\n\n${aiGreeting}` }];
 
+                const isValidSynced = Boolean(resolvedModel && AVAILABLE_MODELS.some(m => m.value === resolvedModel));
                 setBatches(prev => {
                     const updated = prev.map(b => b.id === batchId ? { 
                         ...b,
@@ -2383,6 +2829,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                         compactedAudioBlob: updatedCompactedBlob,
                         chat: chatSession,
                         chatHistory: updatedChatHistory,
+                        ...(isValidSynced ? { selectedModel: resolvedModel } : {}),
                         prefilterStats: useExperimentalAudioFilter
                             ? mergePrefilterStats(b.prefilterStats, continueStats)
                             : b.prefilterStats,
@@ -2391,12 +2838,18 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                     saveBatchesToDrive(updated);
                     return updated;
                 });
+                if (isValidSynced && resolvedModel !== requested) {
+                    handleBatchAutoSync(batchId, resolvedModel, requested);
+                }
 
                 setContinuationState({ batchId: null, status: 'idle', error: null });
 
             } catch (err) {
                 const message = err instanceof Error ? err.message : 'An unknown error occurred.';
                 setContinuationState({ batchId, status: 'idle', error: message });
+            } finally {
+                setBatchRouting(batchId, null);
+                clearBatchFlexController(batchId);
             }
         } else {
             setContinuationState({ batchId: null, status: 'idle', error: null });
@@ -2404,6 +2857,13 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
     };
 
     const handleStartModification = async (batchId: string) => {
+        const targetBatch = batches.find(b => b.id === batchId);
+        const micCheck = checkMicRecordingAllowed(targetBatch?.selectedModel || selectedModel);
+        if (!micCheck.allowed) {
+            setModificationError({ batchId, message: micCheck.reason });
+            showNotification(micCheck.reason);
+            return;
+        }
         clearUndoStateForBatch(batchId);
         setModificationError({ batchId: null, message: null });
         try {
@@ -2432,6 +2892,14 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                  return;
             }
             setUndoStates(prev => ({ ...prev, [batchId]: [...batchToModify.findings!] }));
+            const requested = batchToModify.selectedModel || selectedModel;
+            let resolvedModel = requested;
+            const switchCtrl = startBatchFlexController(batchId);
+            setBatchRouting(batchId, {
+                requestedModel: requested,
+                activeModel: requested,
+                phase: 'attempting',
+            });
     
             try {
                 const { blob: filteredModAudio } = await prefilterSingleAudioBlob(audioBlob);
@@ -2442,11 +2910,17 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                 const newFindings = await modifyReportWithAudio(
                     batchToModify.findings,
                     filteredModAudio,
-                    batchToModify.selectedModel,
+                    requested,
                     batchToModify.customPrompt,
                     batchToModify.customImages,
                     batchToModify.customDocx,
                     {
+                        onRoutingUpdate: (u) => setBatchRouting(batchId, u),
+                        onFlexProgress: (u) => setBatchFlex(batchId, u),
+                        switchToInstantSignal: switchCtrl.signal,
+                        onModelResolved: ({ winningModel }) => {
+                            if (winningModel) resolvedModel = winningModel;
+                        },
                         onSpokenTemplateResolved: (resolved: SpokenTemplateResolution) => {
                             hadSpokenTemplate = true;
                             spokenPrompt = resolved.promptText;
@@ -2456,25 +2930,36 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                         },
                     }
                 );
+                if (newFindings.winningModel) {
+                    resolvedModel = newFindings.winningModel;
+                }
                 
                 const { modelInput: chatAudioInput } = await prepareModelInputsForBatch(batchToModify.audioBlobs, true);
-                const chatSession = await createChat(chatAudioInput, newFindings, spokenPrompt, spokenImages, batchToModify.selectedModel);
+                const chatSession = await createChat(chatAudioInput, newFindings, spokenPrompt, spokenImages, resolvedModel);
                 const aiGreeting = "I have updated the transcript with your new dictation. How can I help you further?";
                 const updatedChatHistory = [{ author: 'AI' as const, text: `${newFindings.join('\n\n')}\n\n${aiGreeting}` }];
     
+                const isValidSynced = Boolean(resolvedModel && AVAILABLE_MODELS.some(m => m.value === resolvedModel));
                 setBatches(prev => prev.map(b => b.id === batchId ? { 
                     ...b, 
                     findings: newFindings,
                     chat: chatSession,
                     chatHistory: updatedChatHistory,
                     isChatting: false,
+                    ...(isValidSynced ? { selectedModel: resolvedModel } : {}),
                     ...(hadSpokenTemplate ? { customPrompt: spokenPrompt, customDocx: spokenDocx, customImages: spokenImages } : {}),
                  } : b));
+                if (isValidSynced && resolvedModel !== requested) {
+                    handleBatchAutoSync(batchId, resolvedModel, requested);
+                }
                 setModificationState({ batchId: null, status: 'idle' });
             } catch (err) {
                 const message = err instanceof Error ? err.message : 'An unknown error occurred.';
                 setModificationError({ batchId, message });
                 setModificationState({ batchId: null, status: 'idle' });
+            } finally {
+                setBatchRouting(batchId, null);
+                clearBatchFlexController(batchId);
             }
         } else {
             setModificationState({ batchId: null, status: 'idle' });
@@ -2501,6 +2986,13 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                 setIsTranscribingComplex(prev => ({ ...prev, [batchId]: false }));
             }
         } else {
+            const currentBatch = batches.find(b => b.id === batchId);
+            const micCheck = checkMicRecordingAllowed(currentBatch?.selectedModel || selectedModel);
+            if (!micCheck.allowed) {
+                setAgenticErrors(prev => ({ ...prev, [batchId]: micCheck.reason }));
+                showNotification(micCheck.reason);
+                return;
+            }
             try {
                 await complexInputRecorder.startRecording();
             } catch (err) {
@@ -2517,6 +3009,10 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
         setAgenticStates(prev => ({ ...prev, [batchId]: 'processing' }));
         setAgenticErrors(prev => ({ ...prev, [batchId]: null }));
         setAgenticProgressTexts(prev => ({ ...prev, [batchId]: 'Starting complex impression workflow...' }));
+        setAgenticRoutingStates(prev => ({
+            ...prev,
+            [batchId]: { requestedModel: 'gemini-3.8-flash', activeModel: 'gemini-3.8-flash', phase: 'attempting' },
+        }));
         setExpertNotesForBatches(prev => ({ ...prev, [batchId]: null }));
 
         try {
@@ -2525,7 +3021,8 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
             const result = await runComplexImpressionGeneration(
                 batch.findings, 
                 complexInput,
-                (statusText) => setAgenticProgressTexts(prev => ({ ...prev, [batchId]: statusText }))
+                (statusText) => setAgenticProgressTexts(prev => ({ ...prev, [batchId]: statusText })),
+                { onRoutingUpdate: (u) => setAgenticRoutingStates(prev => ({ ...prev, [batchId]: u })) }
             );
             
             setBatches(prevBatches => prevBatches.map(b => b.id === batchId ? { ...b, findings: result.findings } : b));
@@ -2540,6 +3037,8 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
             setAgenticErrors(prev => ({ ...prev, [batchId]: `Failed to generate impression: ${message}` }));
             setAgenticStates(prev => ({ ...prev, [batchId]: 'error' }));
             setAgenticProgressTexts(prev => ({ ...prev, [batchId]: '' }));
+        } finally {
+            setAgenticRoutingStates(prev => ({ ...prev, [batchId]: null }));
         }
     };
 
@@ -2991,6 +3490,14 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
             )}
             <input type="file" ref={fileInputRef} onChange={handleFileSelect} className="hidden" accept="audio/*,video/*,image/*,.pdf,.doc,.docx,.txt,.csv,.rtf,.webm,.mp4,.mp3,.wav,.m4a,.png,.jpg,.jpeg" multiple aria-hidden="true" />
 
+            <BillingMicGuardBanner
+                selectedModel={selectedModel}
+                onOpenApiKeyModal={onOpenApiKeyModal}
+                onOpenHelpGuide={onOpenHelpGuide}
+                isExperimentalAudioFilterEnabled={useExperimentalAudioFilter}
+                className="mb-4"
+            />
+
             {/* General Drag and Drop Dropzone for New Batches */}
             <div 
                 className={`relative border-2 border-dashed rounded-xl p-6 mb-6 text-center transition-all duration-200 cursor-pointer ${
@@ -3305,18 +3812,33 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                             )}
                                             {(batch.status === 'complete') && batch.audioBlobs.length > 0 && batch.findings === null && <span className="text-green-600 dark:text-green-400 font-semibold text-sm">Ready to Process</span>}
                                             {batch.status === 'processing' && (
-                                                <div className="flex items-center gap-2 flex-wrap">
-                                                    <Spinner className="w-6 h-6" />
-                                                    {batch.audioBlobs.length > 0 && (
-                                                        <button onClick={() => handleDownload(batch)} className="flex items-center gap-2 bg-slate-500 text-white p-2 rounded-lg hover:bg-slate-600 transition-colors text-sm px-3" aria-label={`Download audio for ${batch.name}`} title={batch.compactedAudioBlob ? 'Download original unfiltered audio' : 'Download audio for this batch'}>
-                                                            <DownloadIcon className="w-4 h-4" /> {batch.compactedAudioBlob ? 'Original' : 'Download'}
-                                                        </button>
-                                                    )}
-                                                    {batch.compactedAudioBlob && batch.compactedAudioBlob.size > 0 && (
-                                                        <button onClick={() => handleDownloadCompacted(batch)} className="flex items-center gap-1.5 bg-amber-600 text-white p-2 rounded-lg hover:bg-amber-700 transition-colors text-sm px-3" aria-label={`Download compacted audio for ${batch.name}`} title="Download VAD-trimmed Ogg/Opus (32 kbps) compacted audio">
-                                                            <DownloadIcon className="w-4 h-4" /> Compacted
-                                                        </button>
-                                                    )}
+                                                <div className="flex flex-col gap-1.5">
+                                                    <div className="flex items-center gap-2 flex-wrap">
+                                                        <Spinner className="w-6 h-6" />
+                                                        <span className="text-xs font-semibold text-blue-700 dark:text-blue-300 px-2 py-0.5 rounded-full bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800/70">
+                                                            {formatRoutingStatusLabel(batchRoutingProgress[batch.id], batch.selectedModel, 'Analyzing')}
+                                                        </span>
+                                                        {batchRoutingProgress[batch.id]?.fromModel && batchRoutingProgress[batch.id].fromModel !== batchRoutingProgress[batch.id].activeModel && (
+                                                            <span className="text-[11px] font-semibold text-amber-800 dark:text-amber-200 px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700/70">
+                                                                {getModelDisplayLabel(batchRoutingProgress[batch.id].fromModel!)} → {getModelDisplayLabel(batchRoutingProgress[batch.id].activeModel)}
+                                                            </span>
+                                                        )}
+                                                        {batch.audioBlobs.length > 0 && (
+                                                            <button onClick={() => handleDownload(batch)} className="flex items-center gap-2 bg-slate-500 text-white p-2 rounded-lg hover:bg-slate-600 transition-colors text-sm px-3" aria-label={`Download audio for ${batch.name}`} title={batch.compactedAudioBlob ? 'Download original unfiltered audio' : 'Download audio for this batch'}>
+                                                                <DownloadIcon className="w-4 h-4" /> {batch.compactedAudioBlob ? 'Original' : 'Download'}
+                                                            </button>
+                                                        )}
+                                                        {batch.compactedAudioBlob && batch.compactedAudioBlob.size > 0 && (
+                                                            <button onClick={() => handleDownloadCompacted(batch)} className="flex items-center gap-1.5 bg-amber-600 text-white p-2 rounded-lg hover:bg-amber-700 transition-colors text-sm px-3" aria-label={`Download compacted audio for ${batch.name}`} title="Download VAD-trimmed Ogg/Opus (32 kbps) compacted audio">
+                                                                <DownloadIcon className="w-4 h-4" /> Compacted
+                                                            </button>
+                                                        )}
+                                                    </div>
+                                                    <FlexProgressBanner
+                                                        flexProgress={batchFlexProgress[batch.id] || null}
+                                                        onSwitchToInstant={() => batchSwitchCtrlRefs.current[batch.id]?.abort()}
+                                                        compact={true}
+                                                    />
                                                 </div>
                                             )}
                                             {batch.status === 'error' && !batch.findings && (
@@ -3360,9 +3882,18 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                                             </button>
                                                         </div>
                                                     ) : continuationState.status === 'processing' && continuationState.batchId === batch.id ? (
-                                                        <div className="flex items-center gap-1.5 bg-slate-100 dark:bg-slate-700 px-2.5 py-1 rounded-lg">
-                                                            <Spinner className="w-4 h-4" />
-                                                            <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">Appending...</span>
+                                                        <div className="flex flex-col gap-1">
+                                                            <div className="flex items-center gap-1.5 bg-slate-100 dark:bg-slate-700 px-2.5 py-1 rounded-lg">
+                                                                <Spinner className="w-4 h-4" />
+                                                                <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                                                                    {formatRoutingStatusLabel(batchRoutingProgress[batch.id], batch.selectedModel, 'Appending')}
+                                                                </span>
+                                                            </div>
+                                                            <FlexProgressBanner
+                                                                flexProgress={batchFlexProgress[batch.id] || null}
+                                                                onSwitchToInstant={() => batchSwitchCtrlRefs.current[batch.id]?.abort()}
+                                                                compact={true}
+                                                            />
                                                         </div>
                                                     ) : (
                                                         <>
@@ -3437,6 +3968,28 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                     ))}
             </div>
 
+            {billingStatus.tierMode === 'paid' && (
+                <div className="mt-5 p-3.5 rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/70 dark:bg-indigo-950/30 text-xs text-indigo-950 dark:text-indigo-200 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                        <p className="font-bold text-indigo-900 dark:text-indigo-100">
+                            Paid Async Batch (50% Off, All 7 Models)
+                        </p>
+                        <p className="mt-0.5 leading-relaxed opacity-90">
+                            Half price across all 7 models (including Robotics ER-2); takes minutes to hours — safe to close or refresh this tab and load completed reports later.
+                        </p>
+                    </div>
+                    {onOpenHelpGuide && (
+                        <button
+                            type="button"
+                            onClick={() => onOpenHelpGuide('upi_paid_savings')}
+                            className="text-xs font-bold underline cursor-pointer shrink-0"
+                        >
+                            How Async Batch Works ?
+                        </button>
+                    )}
+                </div>
+            )}
+
             <div className="mt-6 flex flex-col sm:flex-row gap-3 flex-wrap">
                 <button onClick={addBatch} className="bg-slate-200 text-slate-800 font-bold py-2 px-4 rounded-lg hover:bg-slate-300 w-full sm:w-auto dark:bg-slate-700 dark:text-slate-200 dark:hover:bg-slate-600">Add Dictation Batch</button>
                 <button
@@ -3464,6 +4017,21 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                 >
                     {allProcessed ? 'Create All Transcripts' : <><Spinner className="w-5 h-5 inline mr-2" /> Processing...</>}
                 </button>
+                {billingStatus.tierMode === 'paid' && (
+                    <button
+                        type="button"
+                        onClick={handleSubmitPaidAsyncBatch}
+                        disabled={isSubmittingPaidAsyncBatch || !batches.some(b => (b.status === 'complete' || b.status === 'paused' || b.status === 'idle') && (b.audioBlobs.length > 0 || (b.extraFiles && b.extraFiles.length > 0)) && !b.findings) || isBusy}
+                        className="bg-indigo-600 hover:bg-indigo-700 disabled:bg-indigo-300 dark:disabled:bg-indigo-900/50 disabled:cursor-not-allowed text-white font-bold py-2 px-4 rounded-lg w-full sm:w-auto flex items-center justify-center gap-2 shadow-xs cursor-pointer"
+                        title="Submit queued cases for 50% off asynchronous Gemini Batch processing across all 7 models"
+                    >
+                        {isSubmittingPaidAsyncBatch ? (
+                            <><Spinner className="w-4 h-4" /> Submitting Async Batch...</>
+                        ) : (
+                            <span>Submit Paid Async Batch (50% Off)</span>
+                        )}
+                    </button>
+                )}
                 <button
                     onClick={handleDownloadHTML}
                     disabled={!hasAnyResults}
@@ -3479,6 +4047,127 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                     Clear All Batches
                 </button>
             </div>
+
+            {/* Persistent Paid Async Batch Jobs Tracker */}
+            {(() => {
+                const jobsList: StoredPaidBatchJobMeta[] = (Object.values(storedPaidBatchJobs) as StoredPaidBatchJobMeta[]).sort(
+                    (a, b) => (b.createdAt || 0) - (a.createdAt || 0)
+                );
+                if (jobsList.length === 0 && !paidBatchJobsError) return null;
+                const formatElapsed = (createdAt: number) => {
+                    const sec = Math.max(0, Math.floor((paidBatchClockTs - createdAt) / 1000));
+                    const hrs = Math.floor(sec / 3600);
+                    const mins = Math.floor((sec % 3600) / 60);
+                    const remSec = sec % 60;
+                    if (hrs > 0) return `${hrs}h ${mins}m`;
+                    if (mins > 0) return `${mins}m ${remSec}s`;
+                    return `${remSec}s`;
+                };
+                return (
+                    <div className="mt-5 p-4 rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-white dark:bg-slate-900/50 space-y-3 shadow-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                                <span className="text-sm font-bold text-slate-900 dark:text-white">
+                                    Async Batch Jobs ({jobsList.length})
+                                </span>
+                                <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-200">
+                                    50% Off • Persisted Across Refresh
+                                </span>
+                            </div>
+                            {jobsList.some((j) => j.done) && (
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        clearCompletedPaidBatchJobs();
+                                        setStoredPaidBatchJobs(getStoredPaidBatchJobs());
+                                    }}
+                                    className="text-xs font-semibold text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 underline cursor-pointer"
+                                >
+                                    Clear Finished
+                                </button>
+                            )}
+                        </div>
+                        {paidBatchJobsError && (
+                            <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300 font-medium">
+                                {paidBatchJobsError}
+                            </div>
+                        )}
+                        <div className="space-y-2">
+                            {jobsList.map((job) => {
+                                const stateStr = String(job.state || 'JOB_STATE_PENDING');
+                                const isSucceeded = stateStr.includes('SUCCEEDED');
+                                const isFailedOrCancelled = stateStr.includes('FAILED') || stateStr.includes('CANCELLED') || stateStr.includes('EXPIRED');
+                                const isJobBusy = activePaidBatchJobOp === job.jobName;
+                                return (
+                                    <div
+                                        key={job.jobName}
+                                        className="p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
+                                    >
+                                        <div className="space-y-1 min-w-0">
+                                            <div className="flex flex-wrap items-center gap-1.5">
+                                                <span className="font-bold text-slate-800 dark:text-slate-100 truncate">
+                                                    {job.displayName || job.jobName}
+                                                </span>
+                                                <span
+                                                    className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                                                        isSucceeded
+                                                            ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200'
+                                                            : isFailedOrCancelled
+                                                            ? 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-200'
+                                                            : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-200'
+                                                    }`}
+                                                >
+                                                    {stateStr}
+                                                </span>
+                                                <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-200">
+                                                    {getModelDisplayLabel(job.model)}
+                                                </span>
+                                                {job.maskedKey && (
+                                                    <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                                                        {job.maskedKey}
+                                                    </span>
+                                                )}
+                                            </div>
+                                            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                                {job.itemIds.length} case{job.itemIds.length === 1 ? '' : 's'} • Elapsed: {formatElapsed(job.createdAt)} • Job ID:{' '}
+                                                <code className="font-mono">{job.jobName}</code>
+                                            </div>
+                                        </div>
+                                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                            <button
+                                                type="button"
+                                                disabled={isJobBusy}
+                                                onClick={() => handleRefreshPaidBatchJob(job.jobName)}
+                                                className="px-2.5 py-1.5 rounded-lg bg-slate-200 hover:bg-slate-300 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-100 font-semibold cursor-pointer disabled:opacity-50"
+                                            >
+                                                {isJobBusy ? 'Working...' : 'Refresh Status'}
+                                            </button>
+                                            {(isSucceeded || job.done) && !isFailedOrCancelled && (
+                                                <button
+                                                    type="button"
+                                                    disabled={isJobBusy}
+                                                    onClick={() => handleLoadPaidBatchJobResults(job)}
+                                                    className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer disabled:opacity-50"
+                                                >
+                                                    Load Completed Results
+                                                </button>
+                                            )}
+                                            <button
+                                                type="button"
+                                                disabled={isJobBusy}
+                                                onClick={() => handleCancelPaidBatchJob(job)}
+                                                className="px-2.5 py-1.5 rounded-lg border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 font-semibold cursor-pointer disabled:opacity-50"
+                                            >
+                                                {job.done ? 'Remove' : 'Cancel'}
+                                            </button>
+                                        </div>
+                                    </div>
+                                );
+                            })}
+                        </div>
+                    </div>
+                );
+            })()}
             
             {hasAnyResults && (
                 <div ref={findingsContainerRef} className="mt-8 border-t dark:border-slate-700 pt-6">
@@ -3606,11 +4295,24 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                             <div className="text-center p-8">
                                                 <Spinner />
                                                 <p className="text-slate-600 dark:text-slate-300 mt-4 text-lg font-medium">
-                                                Analyzing and correcting text...
+                                                {formatRoutingStatusLabel(batchRoutingProgress[batch.id], batch.selectedModel, 'Analyzing')}
                                                 </p>
+                                                {batchRoutingProgress[batch.id]?.fromModel && batchRoutingProgress[batch.id].fromModel !== batchRoutingProgress[batch.id].activeModel && (
+                                                    <div className="mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-100 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700/70 text-xs font-semibold text-amber-800 dark:text-amber-200">
+                                                        <span>
+                                                            {getModelDisplayLabel(batchRoutingProgress[batch.id].fromModel!)} → {getModelDisplayLabel(batchRoutingProgress[batch.id].activeModel)}
+                                                        </span>
+                                                    </div>
+                                                )}
                                                 <p className="text-slate-500 dark:text-slate-400 mt-1 text-sm">
                                                 This may take a moment.
                                                 </p>
+                                                <div className="mt-3 max-w-md mx-auto text-left">
+                                                    <FlexProgressBanner
+                                                        flexProgress={batchFlexProgress[batch.id] || null}
+                                                        onSwitchToInstant={() => batchSwitchCtrlRefs.current[batch.id]?.abort()}
+                                                    />
+                                                </div>
                                                 <div className="mt-4 flex justify-center">
                                                     <button
                                                         onClick={() => handleCancelBatchProcessing(batch.id)}
@@ -3674,13 +4376,26 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                                 {mergingBatchId === batch.id && (
                                                     <div className="mb-4 p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-700/80 flex items-center gap-3 animate-fade-in shadow-xs" role="status">
                                                         <Spinner className="w-5 h-5 text-emerald-600 dark:text-emerald-400 flex-shrink-0" />
-                                                        <div>
+                                                        <div className="min-w-0 flex-1">
                                                             <p className="text-sm font-bold text-emerald-900 dark:text-emerald-200">
-                                                                Merging dictated findings with {mergingTemplateName || 'template'}...
+                                                                {batchRoutingProgress[batch.id]?.fromModel && batchRoutingProgress[batch.id].fromModel !== batchRoutingProgress[batch.id].activeModel
+                                                                    ? `Switched to ${getModelDisplayLabel(batchRoutingProgress[batch.id].activeModel)} — merging ${mergingTemplateName || 'template'}...`
+                                                                    : `Merging dictated findings with ${mergingTemplateName || 'template'} (${getModelDisplayLabel(batchRoutingProgress[batch.id]?.activeModel || batch.selectedModel)})...`}
                                                             </p>
+                                                            {batchRoutingProgress[batch.id]?.fromModel && batchRoutingProgress[batch.id].fromModel !== batchRoutingProgress[batch.id].activeModel && (
+                                                                <p className="text-xs font-semibold text-amber-700 dark:text-amber-300 mt-0.5">
+                                                                    {getModelDisplayLabel(batchRoutingProgress[batch.id].fromModel!)} → {getModelDisplayLabel(batchRoutingProgress[batch.id].activeModel)}
+                                                                </p>
+                                                            )}
                                                             <p className="text-xs text-emerald-700 dark:text-emerald-400 mt-0.5">
                                                                 Preserving normal template findings, updating dictated findings with bold formatting, and generating impression.
                                                             </p>
+                                                            <FlexProgressBanner
+                                                                flexProgress={batchFlexProgress[batch.id] || null}
+                                                                onSwitchToInstant={() => batchSwitchCtrlRefs.current[batch.id]?.abort()}
+                                                                compact={true}
+                                                                className="mt-2"
+                                                            />
                                                         </div>
                                                     </div>
                                                 )}
@@ -3692,7 +4407,11 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                                             <select 
                                                                 id={`model-select-${batch.id}`}
                                                                 value={batch.selectedModel}
-                                                                onChange={(e) => updateBatchModel(batch.id, e.target.value)}
+                                                                onChange={(e) => {
+                                                                    const chosen = e.target.value;
+                                                                    clearModelTemporarilyUnavailable(chosen);
+                                                                    updateBatchModel(batch.id, chosen);
+                                                                }}
                                                                 className="bg-white border border-slate-300 text-slate-900 text-sm rounded-lg focus:ring-blue-500 focus:border-blue-500 block p-2 w-full sm:w-auto dark:bg-slate-700 dark:border-slate-600 dark:text-white"
                                                                 aria-label="Select AI model for reprocessing"
                                                             >
@@ -4282,9 +5001,18 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                                                         </div>
                                                                     </div>
                                                                   ) : isProcessingThis ? (
-                                                                    <div className="flex items-center gap-2">
-                                                                        <Spinner className="w-5 h-5" />
-                                                                        <p className="font-semibold text-slate-600 dark:text-slate-300">Processing...</p>
+                                                                    <div className="space-y-2">
+                                                                        <div className="flex flex-wrap items-center gap-2">
+                                                                            <Spinner className="w-5 h-5" />
+                                                                            <p className="font-semibold text-slate-600 dark:text-slate-300">
+                                                                                {formatRoutingStatusLabel(batchRoutingProgress[batch.id], batch.selectedModel, 'Processing')}
+                                                                            </p>
+                                                                        </div>
+                                                                        <FlexProgressBanner
+                                                                            flexProgress={batchFlexProgress[batch.id] || null}
+                                                                            onSwitchToInstant={() => batchSwitchCtrlRefs.current[batch.id]?.abort()}
+                                                                            compact={true}
+                                                                        />
                                                                     </div>
                                                                 ) : hasErrorThis ? (
                                                                     <div className="text-red-600 dark:text-red-400">
@@ -4475,9 +5203,18 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                                                     </button>
                                                                 </div>
                                                             ) : modificationState.status === 'processing' ? (
-                                                                <div className="w-full flex items-center justify-center gap-2 bg-slate-100 dark:bg-slate-700 p-2 rounded-lg">
-                                                                    <Spinner className="w-6 h-6"/>
-                                                                    <span className="font-semibold text-slate-700 dark:text-slate-300">Applying Changes...</span>
+                                                                <div className="w-full space-y-2">
+                                                                    <div className="w-full flex items-center justify-center gap-2 bg-slate-100 dark:bg-slate-700 p-2 rounded-lg">
+                                                                        <Spinner className="w-6 h-6"/>
+                                                                        <span className="font-semibold text-slate-700 dark:text-slate-300 text-xs sm:text-sm">
+                                                                            {formatRoutingStatusLabel(batchRoutingProgress[batch.id], batch.selectedModel, 'Applying Changes')}
+                                                                        </span>
+                                                                    </div>
+                                                                    <FlexProgressBanner
+                                                                        flexProgress={batchFlexProgress[batch.id] || null}
+                                                                        onSwitchToInstant={() => batchSwitchCtrlRefs.current[batch.id]?.abort()}
+                                                                        compact={true}
+                                                                    />
                                                                 </div>
                                                             ) : null}
                                                         </div>
@@ -4498,7 +5235,11 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                                                     {agenticProgressTexts[batch.id] || 'Running agentic analysis...'}
                                                                 </p>
                                                                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-2">
-                                                                    Default: Gemini 3.8 Flash • Automatic backup & retry
+                                                                    Active: {getModelDisplayLabel(agenticRoutingStates[batch.id]?.activeModel || 'gemini-3.8-flash')}
+                                                                    {agenticRoutingStates[batch.id]?.fromModel && agenticRoutingStates[batch.id]?.fromModel !== agenticRoutingStates[batch.id]?.activeModel
+                                                                        ? ` (switched from ${getModelDisplayLabel(agenticRoutingStates[batch.id]!.fromModel!)})`
+                                                                        : ''}
+                                                                    {' • Automatic backup & retry'}
                                                                 </p>
                                                             </div>
                                                         ) : (
@@ -4622,9 +5363,18 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                                         </div>
                                                     )}
                                                     {continuationState.status === 'processing' && continuationState.batchId === batch.id && (
-                                                        <div className="w-full flex items-center justify-center gap-2 bg-slate-100 dark:bg-slate-700 p-2 rounded-lg">
-                                                            <Spinner className="w-6 h-6"/>
-                                                            <span className="font-semibold text-slate-700 dark:text-slate-300">Processing...</span>
+                                                        <div className="w-full space-y-2">
+                                                            <div className="w-full flex items-center justify-center gap-2 bg-slate-100 dark:bg-slate-700 p-2 rounded-lg">
+                                                                <Spinner className="w-6 h-6"/>
+                                                                <span className="font-semibold text-slate-700 dark:text-slate-300 text-xs sm:text-sm">
+                                                                    {formatRoutingStatusLabel(batchRoutingProgress[batch.id], batch.selectedModel, 'Processing')}
+                                                                </span>
+                                                            </div>
+                                                            <FlexProgressBanner
+                                                                flexProgress={batchFlexProgress[batch.id] || null}
+                                                                onSwitchToInstant={() => batchSwitchCtrlRefs.current[batch.id]?.abort()}
+                                                                compact={true}
+                                                            />
                                                         </div>
                                                     )}
                                                 </div>
@@ -4655,7 +5405,11 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                                     <select
                                                         id={`error-model-select-${batch.id}`}
                                                         value={batch.selectedModel}
-                                                        onChange={(e) => updateBatchModel(batch.id, e.target.value)}
+                                                        onChange={(e) => {
+                                                            const chosen = e.target.value;
+                                                            clearModelTemporarilyUnavailable(chosen);
+                                                            updateBatchModel(batch.id, chosen);
+                                                        }}
                                                         className="bg-slate-50 border border-slate-300 text-slate-900 text-sm rounded-lg focus:ring-blue-500 focus:border-blue-500 block p-2 w-full sm:w-auto dark:bg-slate-700 dark:border-slate-600 dark:text-white"
                                                     >
                                                         <TieredModelOptgroups />

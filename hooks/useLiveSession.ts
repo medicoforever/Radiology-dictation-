@@ -4,8 +4,10 @@ import {
   stopRepeatingInterruptedAlert,
   unlockAudioContext,
 } from '../services/soundService';
-import { processLiveAudioChunk, synthesizeLiveReport, LiveHistoryContext, CustomDocxInput } from '../services/geminiService';
-import { DEFAULT_SELECTED_MODEL, DEFAULT_LIVE_MODEL } from '../constants';
+import { processLiveAudioChunk, synthesizeLiveReport, resolveApiTargetModel, LiveHistoryContext, CustomDocxInput } from '../services/geminiService';
+import { DEFAULT_SELECTED_MODEL, DEFAULT_LIVE_MODEL, getModelDisplayLabel } from '../constants';
+import { hasUserApiKeys, isPaidDirectActive } from '../services/apiKeyService';
+import { getUpiGatewayAudioLimitationReason, isUpiGatewayActive } from '../services/upiGatewayService';
 
 export const LIVE_CHUNK_MIN_SPEECH_SEC = 3.0;
 export const LIVE_CHUNK_SILENCE_MS = 900;
@@ -217,6 +219,10 @@ export const useLiveSession = () => {
   const isProcessingChunkRef = useRef<boolean>(false);
   const schedulerIntervalRef = useRef<any>(null);
   const selectedModelRef = useRef<string>(DEFAULT_LIVE_MODEL);
+  const requestedModelRef = useRef<string>(DEFAULT_LIVE_MODEL);
+  const onActiveModelChangeRef = useRef<
+    ((activeModel: string, requestedModel: string, meta?: { isFailover: boolean; reason?: string }) => void) | null
+  >(null);
   const customPromptRef = useRef<string>('');
   const customImagesRef = useRef<Array<{ data: string; mimeType: string }> | null>(null);
   const customDocxRef = useRef<CustomDocxInput>(null);
@@ -350,9 +356,9 @@ export const useLiveSession = () => {
 
     isProcessingChunkRef.current = true;
 
-    const modelName = selectedModelRef.current || DEFAULT_LIVE_MODEL || 'gemini-4-hydrogen';
+    const modelName = resolveApiTargetModel(selectedModelRef.current || DEFAULT_LIVE_MODEL || 'gemini-4-hydrogen');
     const timeLabel = chunkIdx === 0 ? '0s-5s' : chunkIdx === 1 ? '0s-10s' : `${Math.round(startSample / 16000)}s-${Math.round(endSample / 16000)}s`;
-    setStatus(`⚡ Transcribing [${timeLabel}] with ${modelName}...`);
+    setStatus(`⚡ Transcribing [${timeLabel}] with ${getModelDisplayLabel(modelName)}...`);
 
     const chunkBlob = pcmRangeToWavBlob(recordedPcmChunksRef.current, startSample, endSample, 16000);
 
@@ -375,18 +381,33 @@ export const useLiveSession = () => {
         chunkIdx,
         customPromptRef.current,
         (failedModel, nextModel, reason) => {
-          setStatus(`⚡ Auto-failover: ${failedModel} failed (${reason}) — switching to subsequent model ${nextModel}...`);
+          setStatus(`⚡ Auto-failover: ${getModelDisplayLabel(failedModel)} (${reason}) — switching to ${getModelDisplayLabel(nextModel)}...`);
+          onActiveModelChangeRef.current?.(nextModel, requestedModelRef.current, {
+            isFailover: true,
+            reason,
+          });
         },
         historyContext,
         customImagesRef.current,
         customDocxRef.current
       );
 
+      if (!Array.isArray(result) && result.error) {
+        if ((isPaidDirectActive() && !hasUserApiKeys()) || isUpiGatewayActive()) {
+          setError(result.error);
+        }
+        setStatus(result.error);
+        return;
+      }
+
       const updatedFindings = Array.isArray(result) ? result : result.findings;
       const activeModel = Array.isArray(result) ? modelName : (result.activeModel || modelName);
 
       if (activeModel !== selectedModelRef.current) {
         selectedModelRef.current = activeModel;
+        onActiveModelChangeRef.current?.(activeModel, requestedModelRef.current, {
+          isFailover: activeModel !== requestedModelRef.current,
+        });
       }
 
       if (Array.isArray(updatedFindings)) {
@@ -427,7 +448,7 @@ export const useLiveSession = () => {
 
       lastProcessedSampleRef.current = endSample;
       currentChunkIndexRef.current = chunkIdx + 1;
-      setStatus(`🎙️ Live Dictation active (${Math.round(endSample / 16000)}s elapsed with ${activeModel}). Listening...`);
+      setStatus(`🎙️ Live Dictation active (${Math.round(endSample / 16000)}s elapsed with ${getModelDisplayLabel(activeModel)}). Listening...`);
     } catch (err: any) {
       console.warn(`Live chunk #${chunkIdx + 1} processing issue:`, err);
       // Keep lastProcessedSampleRef untouched so subsequent interval recovers the audio
@@ -490,12 +511,31 @@ export const useLiveSession = () => {
     customPrompt?: string,
     model: string = DEFAULT_SELECTED_MODEL,
     customImages?: Array<{ data: string; mimeType: string }> | null,
-    customDocx?: CustomDocxInput
+    customDocx?: CustomDocxInput,
+    onActiveModelChange?: (
+      activeModel: string,
+      requestedModel: string,
+      meta?: { isFailover: boolean; reason?: string }
+    ) => void
   ) => {
     stopRepeatingInterruptedAlert();
     stopAudio();
     setError(null);
-    setStatus(`Initializing microphone stream for low-latency ${model}...`);
+    const initialModel = resolveApiTargetModel(model || DEFAULT_LIVE_MODEL || DEFAULT_SELECTED_MODEL);
+    if (isPaidDirectActive() && !hasUserApiKeys()) {
+      const msg =
+        "Paid Mode is active, but no Paid Gemini API key is saved yet. Click 'API Keys' to add your Google AI Studio Paid key, or switch back to Free Mode.";
+      setError(msg);
+      setStatus(msg);
+      return;
+    }
+    if (isUpiGatewayActive()) {
+      const msg = getUpiGatewayAudioLimitationReason();
+      setError(msg);
+      setStatus(msg);
+      return;
+    }
+    setStatus(`Initializing microphone stream for low-latency ${getModelDisplayLabel(initialModel)}...`);
     recordedPcmChunksRef.current = [];
     committedFindingsRef.current = [];
     lastDispatchedFindingsRef.current = [];
@@ -512,7 +552,9 @@ export const useLiveSession = () => {
     sessionStartTimeRef.current = Date.now();
     accumulatedPauseDurationRef.current = 0;
     pauseStartTimeRef.current = 0;
-    selectedModelRef.current = model || DEFAULT_SELECTED_MODEL;
+    selectedModelRef.current = initialModel;
+    requestedModelRef.current = initialModel;
+    onActiveModelChangeRef.current = onActiveModelChange || null;
     customPromptRef.current = customPrompt || '';
     customImagesRef.current = customImages || null;
     customDocxRef.current = customDocx || null;
@@ -757,7 +799,7 @@ export const useLiveSession = () => {
       }
     }, 200);
 
-    setStatus(`🎙️ Live Dictation active (${model}). Speak clearly...`);
+    setStatus(`🎙️ Live Dictation active (${getModelDisplayLabel(initialModel)}). Speak clearly...`);
   }, [stopAudio, dispatchLiveChunk]);
 
   const pauseSession = useCallback(() => {
@@ -778,7 +820,7 @@ export const useLiveSession = () => {
     }
     setIsPaused(false);
     requestScreenWakeLock().catch(() => {});
-    setStatus(`🎙️ Live Dictation Active (${selectedModelRef.current}). Listening...`);
+    setStatus(`🎙️ Live Dictation Active (${getModelDisplayLabel(selectedModelRef.current)}). Listening...`);
     if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
       try { audioContextRef.current.resume(); } catch (e) {}
     }
@@ -815,7 +857,7 @@ export const useLiveSession = () => {
       const vadMetrics = analyzePcmEnergy(recordedPcmChunksRef.current, startSample, endSample);
 
       if (vadMetrics.hasSpeech) {
-        setStatus(`Finalizing remaining clinical speech with ${selectedModelRef.current || DEFAULT_SELECTED_MODEL}...`);
+        setStatus(`Finalizing remaining clinical speech with ${getModelDisplayLabel(resolveApiTargetModel(selectedModelRef.current || DEFAULT_SELECTED_MODEL))}...`);
         const finalChunkBlob = pcmRangeToWavBlob(recordedPcmChunksRef.current, startSample, endSample, 16000);
 
         const historyContext: LiveHistoryContext = {
@@ -828,18 +870,31 @@ export const useLiveSession = () => {
         try {
           const finalResult = await processLiveAudioChunk(
             finalChunkBlob,
-            selectedModelRef.current || DEFAULT_SELECTED_MODEL,
+            resolveApiTargetModel(selectedModelRef.current || DEFAULT_SELECTED_MODEL),
             committedFindingsRef.current,
             currentChunkIndexRef.current,
             customPromptRef.current,
-            (failedModel, nextModel) => {
-              setStatus(`⚡ Finalizing: Switched to ${nextModel}...`);
+            (failedModel, nextModel, reason) => {
+              setStatus(`⚡ Finalizing: Switched to ${getModelDisplayLabel(nextModel)}...`);
+              onActiveModelChangeRef.current?.(nextModel, requestedModelRef.current, {
+                isFailover: true,
+                reason,
+              });
             },
             historyContext,
             customImagesRef.current,
             customDocxRef.current
           );
           const finalFindings = Array.isArray(finalResult) ? finalResult : finalResult.findings;
+          const finalChunkActiveModel = Array.isArray(finalResult)
+            ? selectedModelRef.current
+            : (finalResult.activeModel || selectedModelRef.current);
+          if (finalChunkActiveModel && finalChunkActiveModel !== selectedModelRef.current) {
+            selectedModelRef.current = finalChunkActiveModel;
+            onActiveModelChangeRef.current?.(finalChunkActiveModel, requestedModelRef.current, {
+              isFailover: finalChunkActiveModel !== requestedModelRef.current,
+            });
+          }
           if (Array.isArray(finalFindings) && finalFindings.length > 0) {
             committedFindingsRef.current = finalFindings;
           }
@@ -853,14 +908,33 @@ export const useLiveSession = () => {
     // Review entire report end-to-end to eliminate redundancies across chunk boundaries,
     // standardize anatomical terminology, and construct a cohesive, authoritative IMPRESSION.
     if (committedFindingsRef.current.length > 0) {
-      setStatus(`Harmonizing and reviewing comprehensive radiology report with ${selectedModelRef.current}...`);
+      setStatus(`Harmonizing and reviewing comprehensive radiology report with ${getModelDisplayLabel(resolveApiTargetModel(selectedModelRef.current || DEFAULT_SELECTED_MODEL))}...`);
       try {
         const synthesizedReport = await synthesizeLiveReport(
           committedFindingsRef.current,
-          selectedModelRef.current || DEFAULT_SELECTED_MODEL,
+          resolveApiTargetModel(selectedModelRef.current || DEFAULT_SELECTED_MODEL),
           customPromptRef.current,
           customImagesRef.current,
-          customDocxRef.current
+          customDocxRef.current,
+          {
+            onRoutingUpdate: (u) => {
+              if (u.phase === 'pre_skipped' || u.phase === 'failover') {
+                setStatus(u.userMessage || `Switched to ${getModelDisplayLabel(u.activeModel)}...`);
+                onActiveModelChangeRef.current?.(u.activeModel, requestedModelRef.current, {
+                  isFailover: true,
+                  reason: u.userMessage,
+                });
+              }
+            },
+            onModelResolved: ({ winningModel }) => {
+              if (winningModel && winningModel !== selectedModelRef.current) {
+                selectedModelRef.current = winningModel;
+                onActiveModelChangeRef.current?.(winningModel, requestedModelRef.current, {
+                  isFailover: winningModel !== requestedModelRef.current,
+                });
+              }
+            },
+          }
         );
         if (Array.isArray(synthesizedReport) && synthesizedReport.length > 0) {
           committedFindingsRef.current = synthesizedReport;
@@ -891,6 +965,7 @@ export const useLiveSession = () => {
     return {
       transcript: committedFindingsRef.current.join('\n'),
       audioBlob: finalAudioBlob,
+      activeModel: selectedModelRef.current,
     };
   }, [stopAudio, emitFindings]);
 

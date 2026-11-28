@@ -47,7 +47,6 @@ export const AVAILABLE_MODELS: AIModelOption[] = [
   { value: 'gemini-3-flash-preview', label: 'Gemini 3 Flash Preview', tier: 'medium' },
   { value: 'gemini-3.5-flash', label: 'Gemini 3.5 Flash', tier: 'medium', quotaBucket: 'gemini-3.6-flash' },
   { value: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', tier: 'low' },
-  { value: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro Preview', tier: 'top' },
 ];
 
 export const LIVE_DICTATION_MODELS: AIModelOption[] = [
@@ -58,7 +57,6 @@ export const LIVE_DICTATION_MODELS: AIModelOption[] = [
   { value: 'gemini-3-flash-preview', label: 'Gemini 3 Flash Preview', tier: 'medium' },
   { value: 'gemini-3.5-flash', label: 'Gemini 3.5 Flash', tier: 'medium', quotaBucket: 'gemini-3.6-flash' },
   { value: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', tier: 'low' },
-  { value: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro Preview', tier: 'top' },
 ];
 
 export function getModelDisplayLabel(modelId: string): string {
@@ -103,7 +101,7 @@ export function getModelQualityTier(model?: string): ModelQualityTier {
 /**
  * Builds the model fallback chain starting from `selectedModel`, deduplicating routed aliases
  * (`3.5-flash`/`3.6-flash`, `3.7-flash`/`3.8-flash`), respecting `policy`, and excluding
- * `gemini-3.5-flash-lite` and `gemini-3.1-pro-preview` from automatic fallback unless explicitly selected.
+ * `gemini-3.5-flash-lite` from automatic fallback unless explicitly selected.
  */
 export function getFreeTierModelFallbackChain(
   selectedModel: string,
@@ -193,22 +191,274 @@ export function getOptimalThinkingLevel(
   if (clean === 'gemini-3.5-flash-lite' || clean === 'gemini-3.1-flash-lite') {
     return taskType === 'reasoning' ? 'high' : 'minimal';
   }
-  if (clean === 'gemini-3.1-pro-preview') {
-    return taskType === 'reasoning' ? 'medium' : 'low';
-  }
 
   return taskType === 'live_chunk' ? 'low' : 'medium';
 }
 
 /**
- * Clinical precision & formatting directives verified in robotics_high_refined_v2
- * to elevate Medium-tier models to Gold Standard consistency.
+ * Returns empirically calibrated temperature per model (`0.0` for `gemini-robotics-er-2-preview`
+ * to maximize acoustic/clinical determinism in single-pass dictation).
  */
-export const ROBOTICS_QUALITY_DIRECTIVES = `CLINICAL PRECISION & PROSE REFINEMENT DIRECTIVES:
-1. Fracture & Pathology Polarity Fidelity: Strictly preserve the exact dictated status ("Undisplaced" vs "Displaced", "Right" vs "Left", "Bilateral", "Acute" vs "Chronic"). Never invert or omit "Undisplaced" or "Displaced" qualifiers.
-2. Clean Radiology Prose & Skull-Base Precision: Avoid conversational filler or trailing artifacts such as "there also" or "also there". Write concise, formal radiology sentences, and carefully verify exact skull-base / temporal bone anatomy ("petrous part", "tympanic part", "tegmen tympani" — never substitute "cribriform plate" or "squamous part" unless spoken).
-3. Anatomical Term Spacing: Keep multi-word anatomical terms cleanly spaced — write "extra axial" (NOT "extraaxial" or "extra-axial") and "intra axial" (NOT "intraaxial" or "intra-axial").
-4. Complete Synthesized IMPRESSION: Never emit lazy or truncated impressions such as "as detailed", "as detailed above", "as described", or "as noted". Synthesize all abnormal findings into a full, verb-free, measurement-free IMPRESSION using Smart Bullet Formatting ("IMPRESSION:###• Point 1###• Point 2" for multi-point findings, or flush single sentence for a single/normal summary).`;
+export function getOptimalTemperature(
+  model: string,
+  defaultTemperature: number = 0.1
+): number {
+  const clean = (model || '').replace(/^models\//, '').trim();
+  if (clean === 'gemini-robotics-er-2-preview') {
+    return 0.0;
+  }
+  return defaultTemperature;
+}
+
+const FLEX_SUPPORTED_MODELS = new Set([
+  'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+  'gemini-3.7-flash',
+  'gemini-3.6-flash',
+  'gemini-3-flash-preview',
+  'gemini-3.5-flash',
+  'gemini-3.5-flash-lite',
+]);
+
+const BATCH_SUPPORTED_MODELS = new Set([
+  'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+  'gemini-3.7-flash',
+  'gemini-robotics-er-2-preview',
+  'gemini-3.6-flash',
+  'gemini-3-flash-preview',
+  'gemini-3.5-flash',
+  'gemini-3.5-flash-lite',
+]);
+
+/**
+ * Returns true if the model supports 50%-off Flex inference via `/v1beta/interactions`.
+ * Supported on 6/7 selectable models; explicitly false for `gemini-robotics-er-2-preview`,
+ * `transcribe`, and `decision` models.
+ */
+export function supportsFlexServiceTier(model: string): boolean {
+  const clean = (model || '').replace(/^models\//, '').trim().toLowerCase();
+  if (!clean || clean.includes('robotics') || clean.includes('transcribe') || clean.includes('decision')) {
+    return false;
+  }
+  return FLEX_SUPPORTED_MODELS.has(clean);
+}
+
+/**
+ * Returns true if the model supports 50%-off Async Batch inference via `:batchGenerateContent`.
+ * Supported across all 7 selectable models; false for `transcribe` and `decision` models.
+ */
+export function supportsBatchServiceTier(model: string): boolean {
+  const clean = (model || '').replace(/^models\//, '').trim().toLowerCase();
+  if (!clean || clean.includes('transcribe') || clean.includes('decision')) {
+    return false;
+  }
+  return BATCH_SUPPORTED_MODELS.has(clean);
+}
+
+export type PaidCostEstimationMode =
+  | 'free'
+  | 'paid_standard'
+  | 'paid_flex'
+  | 'paid_batch'
+  | 'upi_gateway';
+
+export interface EstimatedReportCostInfo {
+  model: string;
+  modelLabel: string;
+  mode: PaidCostEstimationMode;
+  inrPer2Min: number;
+  formattedInr: string;
+  usdPer2Min: number;
+  discountLabel: string;
+  supportsRequestedTier: boolean;
+  fallbackNote?: string;
+  plainEnglishSummary: string;
+}
+
+interface ModelTokenPricingUsdPer1M {
+  textIn: number;
+  audioIn: number;
+  out: number;
+  upiGatewayMultiplier?: number;
+  supportedOnGateways: boolean;
+}
+
+// Rates verified from Google Gemini API pricing (2026-11-28), converted at ~₹93/USD + 18% GST.
+const MODEL_USD_PRICING_PER_1M: Record<string, ModelTokenPricingUsdPer1M> = {
+  'gemini-4-hydrogen': { textIn: 1.50, audioIn: 1.50, out: 7.50, upiGatewayMultiplier: 1.05, supportedOnGateways: true },
+  'gemini-3.8-flash': { textIn: 0.75, audioIn: 0.75, out: 3.75, upiGatewayMultiplier: 1.155, supportedOnGateways: true },
+  'gemini-3.7-flash': { textIn: 0.75, audioIn: 0.75, out: 3.75, upiGatewayMultiplier: 1.155, supportedOnGateways: true },
+  'gemini-robotics-er-2-preview': { textIn: 1.00, audioIn: 1.00, out: 5.00, supportedOnGateways: false },
+  'gemini-3.6-flash': { textIn: 0.75, audioIn: 0.75, out: 3.75, upiGatewayMultiplier: 2.1, supportedOnGateways: true },
+  'gemini-3-flash-preview': { textIn: 0.50, audioIn: 1.00, out: 3.00, upiGatewayMultiplier: 1.05, supportedOnGateways: true },
+  'gemini-3.5-flash': { textIn: 0.75, audioIn: 0.75, out: 3.75, upiGatewayMultiplier: 2.1, supportedOnGateways: true },
+  'gemini-3.5-flash-lite': { textIn: 0.30, audioIn: 0.30, out: 2.50, upiGatewayMultiplier: 1.05, supportedOnGateways: true },
+};
+
+const USD_TO_INR_WITH_GST = 93 * 1.18;
+const BASELINE_2MIN_PROMPT_TOKENS = 1500;
+const BASELINE_2MIN_AUDIO_TOKENS = 3840; // 120s * 32 audio tokens/sec
+const BASELINE_2MIN_OUTPUT_TOKENS = 800;
+
+function normalizeCostMode(mode: string): PaidCostEstimationMode {
+  const m = (mode || '').trim().toLowerCase();
+  if (m === 'free') return 'free';
+  if (m === 'flex' || m === 'paid_flex') return 'paid_flex';
+  if (m === 'batch' || m === 'paid_batch') return 'paid_batch';
+  if (m === 'upi_gateway' || m === 'upi') return 'upi_gateway';
+  return 'paid_standard';
+}
+
+/**
+ * Estimates plain-English INR cost per 2-minute radiology dictation (incl. 18% GST)
+ * for Free, Paid Instant Standard, Paid 50% Flex, Paid 50% Async Batch, and UPI Gateway modes.
+ */
+export function getEstimatedCostPer2MinInr(
+  model: string,
+  mode: PaidCostEstimationMode | 'standard' | 'flex' | 'batch' | 'paid' = 'paid_standard'
+): EstimatedReportCostInfo {
+  const clean = (model || DEFAULT_SELECTED_MODEL).replace(/^models\//, '').trim() || DEFAULT_SELECTED_MODEL;
+  const modelLabel = getModelDisplayLabel(clean);
+  const normalizedMode = normalizeCostMode(mode);
+
+  if (normalizedMode === 'free') {
+    return {
+      model: clean,
+      modelLabel,
+      mode: 'free',
+      inrPer2Min: 0,
+      formattedInr: '₹0',
+      usdPer2Min: 0,
+      discountLabel: 'Free daily quota',
+      supportsRequestedTier: true,
+      plainEnglishSummary: `${modelLabel} costs ₹0 in Free Mode (daily free quota resets at 1:30 PM IST).`,
+    };
+  }
+
+  const pricing = MODEL_USD_PRICING_PER_1M[clean] || MODEL_USD_PRICING_PER_1M['gemini-3.8-flash'];
+  const standardUsd =
+    (BASELINE_2MIN_PROMPT_TOKENS * pricing.textIn +
+      BASELINE_2MIN_AUDIO_TOKENS * pricing.audioIn +
+      BASELINE_2MIN_OUTPUT_TOKENS * pricing.out) /
+    1_000_000;
+
+  if (normalizedMode === 'paid_flex') {
+    if (!supportsFlexServiceTier(clean)) {
+      const inr = Math.round(standardUsd * USD_TO_INR_WITH_GST * 100) / 100;
+      const formattedInr = `₹${inr.toFixed(2)}`;
+      return {
+        model: clean,
+        modelLabel,
+        mode: 'paid_flex',
+        inrPer2Min: inr,
+        formattedInr,
+        usdPer2Min: Math.round(standardUsd * 100000) / 100000,
+        discountLabel: 'Instant Standard (Flex unavailable)',
+        supportsRequestedTier: false,
+        fallbackNote: `${modelLabel} does not support 50% Off Flex mode and automatically uses Instant Standard Paid.`,
+        plainEnglishSummary: `~${formattedInr}/report (incl. 18% GST) — ${modelLabel} uses Instant Standard (1–5s) because Flex is unavailable for this model.`,
+      };
+    }
+    const flexUsd = standardUsd * 0.5;
+    const inr = Math.round(flexUsd * USD_TO_INR_WITH_GST * 100) / 100;
+    const formattedInr = `₹${inr.toFixed(2)}`;
+    return {
+      model: clean,
+      modelLabel,
+      mode: 'paid_flex',
+      inrPer2Min: inr,
+      formattedInr,
+      usdPer2Min: Math.round(flexUsd * 100000) / 100000,
+      discountLabel: '50% Off Flex',
+      supportsRequestedTier: true,
+      plainEnglishSummary: `~${formattedInr}/report (incl. 18% GST, 50% off Standard) — usually finishes in 15–45 sec with zero model training.`,
+    };
+  }
+
+  if (normalizedMode === 'paid_batch') {
+    const supported = supportsBatchServiceTier(clean);
+    const batchUsd = supported ? standardUsd * 0.5 : standardUsd;
+    const inr = Math.round(batchUsd * USD_TO_INR_WITH_GST * 100) / 100;
+    const formattedInr = `₹${inr.toFixed(2)}`;
+    return {
+      model: clean,
+      modelLabel,
+      mode: 'paid_batch',
+      inrPer2Min: inr,
+      formattedInr,
+      usdPer2Min: Math.round(batchUsd * 100000) / 100000,
+      discountLabel: supported ? '50% Off Async Batch' : 'Batch unavailable',
+      supportsRequestedTier: supported,
+      plainEnglishSummary: supported
+        ? `~${formattedInr}/report (incl. 18% GST, 50% off Standard) — bulk queue runs in the background (minutes to hours).`
+        : `${modelLabel} does not support Async Batch mode.`,
+    };
+  }
+
+  if (normalizedMode === 'upi_gateway') {
+    const mult = pricing.upiGatewayMultiplier ?? 1.1;
+    const gwUsd = standardUsd * mult;
+    const inr = Math.round(gwUsd * USD_TO_INR_WITH_GST * 100) / 100;
+    const formattedInr = `₹${inr.toFixed(2)}`;
+    return {
+      model: clean,
+      modelLabel,
+      mode: 'upi_gateway',
+      inrPer2Min: inr,
+      formattedInr,
+      usdPer2Min: Math.round(gwUsd * 100000) / 100000,
+      discountLabel: pricing.supportedOnGateways ? 'Text/Notes Only (Gateway Markup)' : 'Unsupported on UPI Gateways',
+      supportsRequestedTier: pricing.supportedOnGateways,
+      fallbackNote: 'Third-party UPI gateways do not support browser Gemini audio dictation or 50% Flex/Batch.',
+      plainEnglishSummary: pricing.supportedOnGateways
+        ? `~${formattedInr} equivalent token cost (Text/Notes/Q&A only — audio dictation requires Google AI Studio Free or Paid).`
+        : `${modelLabel} is not available on AICredits or AIRouter. Choose another model or use Google AI Studio.`,
+    };
+  }
+
+  const inr = Math.round(standardUsd * USD_TO_INR_WITH_GST * 100) / 100;
+  const formattedInr = `₹${inr.toFixed(2)}`;
+  return {
+    model: clean,
+    modelLabel,
+    mode: 'paid_standard',
+    inrPer2Min: inr,
+    formattedInr,
+    usdPer2Min: Math.round(standardUsd * 100000) / 100000,
+    discountLabel: 'Instant Standard Paid',
+    supportsRequestedTier: true,
+    plainEnglishSummary: `~${formattedInr}/report (incl. 18% GST) — fastest 1–5 sec turnaround with zero model training.`,
+  };
+}
+
+/**
+ * Empirically verified top-level `systemInstruction` for `gemini-robotics-er-2-preview`
+ * (and Medium-tier fallback peers) achieving Top-Tier cohesion & clinical accuracy in 1 pass.
+ */
+export const ROBOTICS_SYSTEM_INSTRUCTION = `You are a senior subspecialty radiology transcriptionist and medical editor. While transcribing the dictated radiology audio according to the user's JSON report schema and formatting rules, strictly enforce these clinical-precision, prose-cohesion, and synthesis standards:
+
+1. COMPLETE AUDIO COVERAGE & CLINICAL-PHONETIC GROUNDING:
+   - Listen to and transcribe the ENTIRE audio from start to finish without omitting trailing Clinical Profile clauses (prior access/surgeries, patency status, scan indication) or late findings near the end of long studies (e.g., delayed-phase or additional vascular/arterial findings).
+   - Verify every prefix, polarity, laterality, level, score, and device against exact spoken phonetics and clinical context (transcribe ONLY what was spoken):
+     * Polarity & "un-" prefix fidelity: NEVER invert or omit "Undisplaced" vs "Displaced" — listen carefully for the leading "un-" syllable on every single bone/rib fracture. Strictly distinguish "hypo-" vs "hyper-" (e.g., "hypodense" vs "hyperdense", "hypointense" vs "hyperintense"), "Right" vs "Left", "Bilateral", "Acute" vs "Chronic".
+     * Exact levels, grades, dates, & airway/access devices: verify dictated vertebral/rib levels, listhesis/injury grades, dates, and GCS scores (especially intubated scores such as "7T/15" vs "15/15"). Carefully distinguish brief spoken "ET tube" / "endotracheal tube" from "tracheostomy tube" (ONLY write "Tracheostomy tube" if the full word "tracheostomy" is explicitly spoken).
+     * Valid medical anatomy & exact spelling ONLY — never invent non-existent words or substitute lookalikes: verify skull-base/temporal bone sub-parts ("petrous part", "tympanic part", "tegmen tympani" — never substitute "cribriform plate" or "squamous part" unless spoken), every spoken cisternal/dural space ("basal cisterns", "quadrigeminal cistern", "suprasellar cistern", "ambient cistern", "tentorial leaflets" — do not drop or swap cisterns), and retroperitoneal/fascial planes ("lateroconal fascia" — never non-existent "laterorenal fascia"; "pararenal" vs "perinephric"). Double-check medical spelling ("pericholecystic", "paraumbilical", "cholelithiasis", "spondylolysis").
+
+2. COHESIVE ANATOMICAL GROUPING & NATURAL RADIOLOGY PROSE:
+   - Combine closely related observations of the SAME organ, vessel segment, fracture complex, or catheter/effect into ONE cohesive \`BOLD::\` finding line rather than splitting them into choppy single-clause lines (e.g., combine thin + thick sulcal SAH; combine one organ's contusions, lacerations, and adjacent hematoma; combine catheter tip position with adjacent luminal narrowing; combine primary venous narrowing/occlusion with its immediate collateral drainage). Keep distinct organs or unrelated systems on separate \`BOLD::\` lines.
+   - Write complete, formal, non-repetitive radiology sentences: do NOT use "is noted" / "are noted" in consecutive findings — actively rotate natural finite radiology predicates ("is seen", "appears", "demonstrates", "shows", "reveals", "is present", "with ... extending into") while NEVER creating verbless fragments in body findings. Never repeat the same finding twice within one paragraph, and remove spoken fillers ("there also", "also there", "also noted").
+   - Exact spacing & hyphenation rules:
+     * Keep open two-word compound modifiers unhyphenated WITH a space: "extra axial", "intra axial", "non enhancing", "non dependent", "hook like", "well defined", "ill defined", "ring enhancing", "contrast enhancing", "soft tissue", "age related", "post operative", "post procedural", "injury related", "aspiration related", "ground glass".
+     * Keep single-word anatomical directional/regional terms unbroken as ONE word (NO space, NO hyphen): "posterolateral", "posteroinferior", "anterosuperior", "anteroinferior", "superolateral", "paraumbilical", "pericholecystic".
+     * Retain hyphens only in standard spinal/clinical labels ("L4-L5", "L5-S1", "D12-L1", "X-ray", "follow-up").
+
+3. COMPLETE, CLINICALLY CLUSTERED, VERB-FREE \`IMPRESSION\`:
+   - Audit EVERY abnormal body finding (including vascular/arterial thromboses, collateral pathways, fat stranding, degenerative bony projections, and secondary findings) so no clinically significant abnormality is omitted from \`IMPRESSION\`.
+   - Cluster related findings logically by organ/system/pathology into concise, measurement-free, strictly VERB-FREE noun-phrase points (omit mm/cm dimensions; eliminate finite verbs such as "is", "are", "needs", "shows", "noted" — e.g., write "... - clinical and laboratory correlation suggested", NEVER "needs exclusion"; preserve accurate fracture qualifiers without over-generalizing undisplaced fractures as displaced). NEVER emit lazy phrases like "as detailed", "as detailed above", "as described", or "as noted".
+   - Always use Smart Bullet Formatting: for 2 or more discrete findings (including 2-point impressions, overriding any unbulleted example), prefix EVERY point with "• " ("IMPRESSION:###• Point 1###• Point 2"); use a flush single line without a bullet only for a single/normal summary.`;
+
+export const ROBOTICS_QUALITY_DIRECTIVES = ROBOTICS_SYSTEM_INSTRUCTION;
 
 export const RADIOLOGY_CUSTOM_VOCABULARY = [
   'Radiology', 'CT', 'MRI', 'X-ray', 'Ultrasound', 'USG', 'Mammography', 'PET-CT', 'Fluoroscopy',

@@ -27,41 +27,67 @@ import {
   AVAILABLE_MODELS,
   DEFAULT_SELECTED_MODEL,
   FREE_TIER_MEDIUM_MODELS,
+  FREE_TIER_QUOTA_FALLBACK_ORDER,
+  FREE_TIER_TOP_MODELS,
   GEMINI_FLASH_LITE_MODEL,
   LIVE_DICTATION_MODELS,
-  ROBOTICS_QUALITY_DIRECTIVES,
+  ROBOTICS_SYSTEM_INSTRUCTION,
   getFreeTierModelFallbackChain,
   getLiveModelFallbackChain,
   getModelDisplayLabel,
+  getOptimalTemperature,
   getOptimalThinkingLevel,
   resolveQuotaPoolModel,
 } from '../constants';
 import {
+  AUTO_PAUSE_ON_BUSY_KEY,
+  DAILY_QUOTA_LEDGER_KEY,
+  DAILY_QUOTA_UPDATED_EVENT,
+  DailyQuotaExhaustedError,
   MODEL_FAILOVER_EVENT,
   clearAllModelUnavailableCooldowns,
+  clearDailyQuotaEntry,
+  clearDailyQuotaLedger,
   clearModelTemporarilyUnavailable,
+  computeDailyQuotaResetAt,
   executeWithApiKeyFailover,
+  getApiKeyFingerprint,
   getCandidateKeysForOperation,
+  getDailyQuotaLedger,
+  getModelDailyQuotaBlockStatus,
+  getNextDailyQuotaResetAt,
   getOverloadedModelStates,
   getTotalActiveApiKeyCount,
+  isAutoPauseOnBusyEnabled,
+  isDailyQuotaExhaustedError,
   isModelTemporarilyUnavailable,
   isNetworkFetchError,
   isRetryTopTierAllKeysOn503Enabled,
   lockBuiltinKeys,
   markModelTemporarilyUnavailable,
+  parseGoogleRetryDelayMs,
   resetApiKeyHealthState,
-  setMediumProsePolishEnabled,
+  setAutoPauseOnBusyEnabled,
   setModelFallbackPolicy,
   setRetryTopTierAllKeysOn503Enabled,
   setUserApiKeys,
   unlockBuiltinKeys,
 } from '../services/apiKeyService';
 import {
+  RoutingProgressUpdate,
+  continueAudioDictation,
   deleteUploadedFile,
+  executeWithFreeTierModelFallbackMeta,
   generateContentWithJsonFallback,
   generateContentWithJsonFallbackMeta,
+  mergeDictatedFindingsWithTemplate,
+  modifyFindingWithAudio,
+  modifyReportWithAudio,
   processAudio,
+  processLiveAudioChunk,
+  resolveApiTargetModel,
   runClinicalQaErrorCheck,
+  synthesizeLiveReport,
   uploadBlobViaFilesApi,
   waitForUploadedFileActive,
 } from '../services/geminiService';
@@ -743,7 +769,7 @@ test('filterAudioInputsForModel combines multi-audio inputs and downloads origin
   }
 });
 
-test('AVAILABLE_MODELS and LIVE_DICTATION_MODELS expose exact 8 free-tier selectable models in order', () => {
+test('AVAILABLE_MODELS and LIVE_DICTATION_MODELS expose exact 7 selectable models in order (no 3.1-pro)', () => {
   assert.equal(DEFAULT_SELECTED_MODEL, 'gemini-4-hydrogen');
   const expectedOrder = [
     'gemini-4-hydrogen',
@@ -753,10 +779,19 @@ test('AVAILABLE_MODELS and LIVE_DICTATION_MODELS expose exact 8 free-tier select
     'gemini-3-flash-preview',
     'gemini-3.5-flash',
     'gemini-3.5-flash-lite',
-    'gemini-3.1-pro-preview',
   ];
+  assert.equal(AVAILABLE_MODELS.length, 7);
+  assert.equal(LIVE_DICTATION_MODELS.length, 7);
   assert.deepEqual(AVAILABLE_MODELS.map((m) => m.value), expectedOrder);
   assert.deepEqual(LIVE_DICTATION_MODELS.map((m) => m.value), expectedOrder);
+  assert.equal(
+    AVAILABLE_MODELS.some((m) => m.value === 'gemini-3.1-pro-preview' || m.label === 'Gemini 3.1 Pro Preview'),
+    false
+  );
+  assert.equal(
+    LIVE_DICTATION_MODELS.some((m) => m.value === 'gemini-3.1-pro-preview' || m.label === 'Gemini 3.1 Pro Preview'),
+    false
+  );
   assert.deepEqual(FREE_TIER_MEDIUM_MODELS, [
     'gemini-robotics-er-2-preview',
     'gemini-3.6-flash',
@@ -765,15 +800,16 @@ test('AVAILABLE_MODELS and LIVE_DICTATION_MODELS expose exact 8 free-tier select
 
   assert.equal(AVAILABLE_MODELS[0].label, 'Gemini 4 Hydrogen');
   assert.equal(AVAILABLE_MODELS[0].tier, 'top');
+  assert.equal(AVAILABLE_MODELS[1].label, 'Gemini 3.8 Flash');
+  assert.equal(AVAILABLE_MODELS[1].tier, 'top');
   assert.equal(AVAILABLE_MODELS[2].label, 'Gemini Robotics ER-2 Preview');
   assert.equal(AVAILABLE_MODELS[2].tier, 'medium');
   assert.equal(AVAILABLE_MODELS[3].label, 'Gemini 3.6 Flash');
   assert.equal(AVAILABLE_MODELS[3].quotaBucket, 'gemini-3.6-flash');
   assert.equal(AVAILABLE_MODELS[4].label, 'Gemini 3 Flash Preview');
   assert.equal(AVAILABLE_MODELS[5].quotaBucket, 'gemini-3.6-flash');
+  assert.equal(AVAILABLE_MODELS[6].label, 'Gemini 3.5 Flash Lite');
   assert.equal(AVAILABLE_MODELS[6].tier, 'low');
-  assert.equal(AVAILABLE_MODELS[7].label, 'Gemini 3.1 Pro Preview');
-  assert.equal(AVAILABLE_MODELS[7].tier, 'top');
   for (const m of AVAILABLE_MODELS) {
     assert.equal('paidOnly' in m, false);
   }
@@ -1168,9 +1204,18 @@ test('key-count-aware 503 caps: 1 try for <=2 keys, 2 tries for >=3 keys (failFa
   }
 });
 
-test('tiered fallback chains dedup aliases, exclude flash-lite & 3.1-pro from auto-fallback, and respect policies', () => {
+test('tiered fallback chains dedup aliases, exclude flash-lite & 3.1-pro everywhere, migrate legacy 3.1-pro, and respect policies', () => {
   assert.equal(resolveQuotaPoolModel('gemini-3.5-flash'), 'gemini-3.6-flash');
   assert.equal(resolveQuotaPoolModel('gemini-3.7-flash'), 'gemini-3.8-flash');
+
+  // Legacy gemini-3.1-pro-preview is absent everywhere in catalog/chains and migrates cleanly to DEFAULT_SELECTED_MODEL
+  assert.equal(AVAILABLE_MODELS.some((m) => m.value === 'gemini-3.1-pro-preview'), false);
+  assert.equal(LIVE_DICTATION_MODELS.some((m) => m.value === 'gemini-3.1-pro-preview'), false);
+  assert.equal(FREE_TIER_TOP_MODELS.includes('gemini-3.1-pro-preview'), false);
+  assert.equal(FREE_TIER_MEDIUM_MODELS.includes('gemini-3.1-pro-preview'), false);
+  assert.equal(FREE_TIER_QUOTA_FALLBACK_ORDER.includes('gemini-3.1-pro-preview'), false);
+  assert.equal(resolveApiTargetModel('gemini-3.1-pro-preview'), DEFAULT_SELECTED_MODEL);
+  assert.equal(resolveApiTargetModel('models/gemini-3.1-pro-preview'), DEFAULT_SELECTED_MODEL);
 
   // top_and_medium includes Top + Medium (3.6-flash before 3-flash-preview), excludes 3.5-flash-lite & 3.1-pro-preview
   const fullChain = getFreeTierModelFallbackChain('gemini-4-hydrogen', 'top_and_medium');
@@ -1184,10 +1229,17 @@ test('tiered fallback chains dedup aliases, exclude flash-lite & 3.1-pro from au
   assert.equal(fullChain.includes(GEMINI_FLASH_LITE_MODEL), false);
   assert.equal(fullChain.includes('gemini-3.1-pro-preview'), false);
 
-  // Explicit 3.1-pro-preview puts it at index 0 with normal fallback chain behind it
-  const explicitPro = getFreeTierModelFallbackChain('gemini-3.1-pro-preview', 'top_and_medium');
-  assert.equal(explicitPro[0], 'gemini-3.1-pro-preview');
-  assert.equal(explicitPro[1], 'gemini-4-hydrogen');
+  for (const m of AVAILABLE_MODELS) {
+    for (const policy of ['top_and_medium', 'top_only', 'selected_only'] as const) {
+      assert.equal(getFreeTierModelFallbackChain(m.value, policy).includes('gemini-3.1-pro-preview'), false);
+      assert.equal(getLiveModelFallbackChain(m.value, policy).includes('gemini-3.1-pro-preview'), false);
+    }
+  }
+
+  // Migrated legacy 3.1-pro-preview routes via DEFAULT_SELECTED_MODEL
+  const migratedChain = getFreeTierModelFallbackChain(resolveApiTargetModel('gemini-3.1-pro-preview'), 'top_and_medium');
+  assert.equal(migratedChain[0], DEFAULT_SELECTED_MODEL);
+  assert.equal(migratedChain.includes('gemini-3.1-pro-preview'), false);
 
   // Alias deduplication: 3.5-flash removes 3.6-flash; 3.7-flash removes 3.8-flash
   const alias35 = getFreeTierModelFallbackChain('gemini-3.5-flash', 'top_and_medium');
@@ -1217,7 +1269,7 @@ test('tiered fallback chains dedup aliases, exclude flash-lite & 3.1-pro from au
   assert.equal(liveExplicitLite[0], GEMINI_FLASH_LITE_MODEL);
 });
 
-test('getOptimalThinkingLevel calibrates Robotics high thinking, quality directives, and 2-pass Flash-Lite polish', async () => {
+test('getOptimalThinkingLevel, getOptimalTemperature, and 1-pass Robotics systemInstruction (no 2-pass Flash-Lite)', async () => {
   assert.equal(getOptimalThinkingLevel('gemini-4-hydrogen', 'transcription'), 'low');
   assert.equal(getOptimalThinkingLevel('gemini-4-hydrogen', 'reasoning'), 'medium');
   assert.equal(getOptimalThinkingLevel('gemini-3.8-flash', 'transcription'), 'medium');
@@ -1231,6 +1283,9 @@ test('getOptimalThinkingLevel calibrates Robotics high thinking, quality directi
   assert.equal(getOptimalThinkingLevel('gemini-3.5-flash-lite', 'transcription'), 'minimal');
   assert.equal(getOptimalThinkingLevel('gemini-3.5-flash-lite', 'reasoning'), 'high');
 
+  assert.equal(getOptimalTemperature('gemini-robotics-er-2-preview', 0.1), 0.0);
+  assert.equal(getOptimalTemperature('gemini-4-hydrogen', 0.1), 0.1);
+
   const prevWindow = (globalThis as any).window;
   const prevFetch = globalThis.fetch;
   const mockEnv = createMockBrowserEnv();
@@ -1239,7 +1294,6 @@ test('getOptimalThinkingLevel calibrates Robotics high thinking, quality directi
   try {
     resetApiKeyHealthState();
     setModelFallbackPolicy('top_and_medium');
-    setMediumProsePolishEnabled(true);
     setUserApiKeys(['AIzaSyTestRoboticsKey0001']);
 
     const capturedCalls: Array<{ url: string; body: any }> = [];
@@ -1247,42 +1301,17 @@ test('getOptimalThinkingLevel calibrates Robotics high thinking, quality directi
       const parsedBody = JSON.parse(String(init?.body || '{}'));
       capturedCalls.push({ url: String(url), body: parsedBody });
 
-      if (String(url).includes('gemini-robotics-er-2-preview')) {
-        return new Response(
-          JSON.stringify({
-            candidates: [
-              {
-                content: {
-                  parts: [
-                    { text: 'internal reasoning', thought: true },
-                    {
-                      text: JSON.stringify({
-                        findings: [
-                          'BOLD::Undisplaced occipital bone fracture with extra axial hematoma.',
-                          'IMPRESSION:###• Undisplaced occipital bone fracture.###• Extra axial hematoma.',
-                        ],
-                      }),
-                    },
-                  ],
-                },
-              },
-            ],
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } }
-        );
-      }
-
-      // Stage-2 Flash-Lite polish call
       return new Response(
         JSON.stringify({
           candidates: [
             {
               content: {
                 parts: [
+                  { text: 'internal reasoning', thought: true },
                   {
                     text: JSON.stringify({
                       findings: [
-                        'BOLD::Undisplaced occipital bone fracture with extra axial hematoma (polished).',
+                        'BOLD::Undisplaced occipital bone fracture with extra axial hematoma.',
                         'IMPRESSION:###• Undisplaced occipital bone fracture.###• Extra axial hematoma.',
                       ],
                     }),
@@ -1299,33 +1328,33 @@ test('getOptimalThinkingLevel calibrates Robotics high thinking, quality directi
     const audioBlob = new Blob([encodePcmToWavBytes(makeSineBurst(16000, 0.3, 0.1), 16000)], { type: 'audio/wav' });
     const out = await processAudio(audioBlob, 'gemini-robotics-er-2-preview');
 
-    assert.equal(capturedCalls.length, 2);
-    // Pass 1: Robotics ER-2 with thinkingLevel: 'high' and ROBOTICS_QUALITY_DIRECTIVES injected
+    // Empirically verified 1-pass Robotics: no Flash-Lite Stage-2 pass
+    assert.equal(capturedCalls.length, 1);
     assert.ok(capturedCalls[0].url.includes('gemini-robotics-er-2-preview:generateContent'));
     assert.equal(capturedCalls[0].body.generationConfig.thinkingConfig.thinkingLevel, 'high');
+    assert.equal(capturedCalls[0].body.generationConfig.temperature, 0);
+    const sysText = capturedCalls[0].body.systemInstruction?.parts?.[0]?.text || '';
+    assert.equal(sysText, ROBOTICS_SYSTEM_INSTRUCTION);
+    assert.ok(sysText.includes('Undisplaced'));
+    assert.ok(sysText.includes('extra axial'));
     const roboticsTextParts = capturedCalls[0].body.contents[0].parts
       .map((p: any) => p.text || '')
       .join('\n');
-    assert.ok(roboticsTextParts.includes('Undisplaced'));
-    assert.ok(roboticsTextParts.includes('extra axial'));
-    assert.ok(roboticsTextParts.includes(ROBOTICS_QUALITY_DIRECTIVES));
+    assert.equal(roboticsTextParts.includes(ROBOTICS_SYSTEM_INSTRUCTION), false);
+    assert.ok(out[0].includes('Undisplaced occipital bone fracture'));
 
-    // Pass 2: Flash-Lite text polish with thinkingLevel: 'high'
-    assert.ok(capturedCalls[1].url.includes(`${GEMINI_FLASH_LITE_MODEL}:generateContent`));
-    assert.equal(capturedCalls[1].body.generationConfig.thinkingConfig.thinkingLevel, 'high');
-    assert.ok(out[0].includes('(polished)'));
-
-    // Verify Top-tier model skips ROBOTICS_QUALITY_DIRECTIVES and skips Flash-Lite Stage-2 polish
+    // Verify Top-tier model skips ROBOTICS_SYSTEM_INSTRUCTION and keeps temperature 0.1
     capturedCalls.length = 0;
     await generateContentWithJsonFallback('gemini-4-hydrogen', [{ text: 'Transcribe' }]);
     assert.equal(capturedCalls.length, 1);
     assert.equal(capturedCalls[0].body.generationConfig.thinkingConfig.thinkingLevel, 'low');
+    assert.equal(capturedCalls[0].body.generationConfig.temperature, 0.1);
+    assert.equal(capturedCalls[0].body.systemInstruction, undefined);
     assert.equal(
-      capturedCalls[0].body.contents[0].parts.some((p: any) => String(p.text || '').includes('CLINICAL PRECISION')),
+      capturedCalls[0].body.contents[0].parts.some((p: any) => String(p.text || '').includes('CLINICAL-PHONETIC')),
       false
     );
   } finally {
-    setMediumProsePolishEnabled(false);
     resetApiKeyHealthState();
     (globalThis as any).window = prevWindow;
     globalThis.fetch = prevFetch;
@@ -1577,5 +1606,496 @@ test('useLiveSession 5-RPM cadence constants and storageService enum/JSON valida
     assert.equal(mockEnv.sessionMap.has('raddoc_overloaded_models_v1'), false);
   } finally {
     (globalThis as any).window = prevWindow;
+  }
+});
+
+test('Daily RPD ledger computes 1:30 PM IST (08:00 UTC) reset boundary, parses retry delays, and classifies errors accurately', () => {
+  // 1) 1:30 PM IST === 08:00 UTC boundary check
+  const beforeReset = Date.UTC(2026, 10, 28, 7, 59, 59, 0); // 1:29:59 PM IST
+  const exactReset = Date.UTC(2026, 10, 28, 8, 0, 0, 0);    // 1:30:00 PM IST
+  const nextDayReset = Date.UTC(2026, 10, 29, 8, 0, 0, 0);
+
+  assert.equal(getNextDailyQuotaResetAt(beforeReset), exactReset);
+  assert.equal(getNextDailyQuotaResetAt(exactReset), nextDayReset);
+
+  // 2) Google retry delay parsing (RetryInfo, message strings, Retry-After header, safe ms ignoring)
+  assert.equal(
+    parseGoogleRetryDelayMs({ details: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '51840s' }] }),
+    51_840_000
+  );
+  assert.equal(
+    parseGoogleRetryDelayMs({ message: 'Quota exceeded. Please retry in 14h20m30s.' }),
+    (14 * 3600 + 20 * 60 + 30) * 1000
+  );
+  assert.equal(parseGoogleRetryDelayMs({ retryAfterHeader: '120' }), 120_000);
+  assert.equal(parseGoogleRetryDelayMs({ message: 'Latency 150ms' }), null);
+
+  // computeDailyQuotaResetAt prefers next 1:30 PM IST unless parsed >=1h delay exceeds it
+  const earlyMorningUtc = Date.UTC(2026, 10, 28, 2, 0, 0, 0); // 7:30 AM IST
+  assert.equal(
+    computeDailyQuotaResetAt({ message: 'PerDay limit: 0, please retry in 2h0m0s' }, earlyMorningUtc),
+    exactReset
+  );
+  assert.equal(
+    computeDailyQuotaResetAt({ message: 'PerDay limit: 0, please retry in 30m0s' }, beforeReset),
+    exactReset
+  );
+  const farLaterMs = 14 * 3600 * 1000;
+  assert.equal(
+    computeDailyQuotaResetAt({ message: 'Please retry in 14h' }, beforeReset),
+    beforeReset + farLaterMs
+  );
+
+  // 3) Error classification: 429 daily & 403 quota vs 65s RPM & 400/401/403-invalid/404/503
+  assert.equal(
+    isDailyQuotaExhaustedError({
+      status: 429,
+      errorStatus: 'RESOURCE_EXHAUSTED',
+      message: 'Quota exceeded for quota metric GenerateRequestsPerDayPerProjectPerModel-FreeTier, limit: 0',
+    }),
+    true
+  );
+  assert.equal(
+    isDailyQuotaExhaustedError({
+      status: 429,
+      details: [
+        {
+          '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+          violations: [{ quotaId: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier', quotaValue: '0' }],
+        },
+      ],
+      message: 'Resource exhausted',
+    }),
+    true
+  );
+  assert.equal(
+    isDailyQuotaExhaustedError({
+      status: 429,
+      message: 'Quota exceeded. Please retry in 14h12m.',
+    }),
+    true
+  );
+  // 403 quota classifies as daily exhaustion, whereas plain 403 invalid key does NOT
+  assert.equal(
+    isDailyQuotaExhaustedError({
+      status: 403,
+      errorStatus: 'PERMISSION_DENIED',
+      message: 'Quota exceeded for requests per day',
+    }),
+    true
+  );
+  assert.equal(
+    isDailyQuotaExhaustedError({
+      status: 403,
+      errorStatus: 'PERMISSION_DENIED',
+      message: 'API key not valid or permission denied',
+    }),
+    false
+  );
+  // Short RPM spikes never classify as daily exhaustion (even on repeated hit)
+  assert.equal(
+    isDailyQuotaExhaustedError(
+      { status: 429, message: 'Requests per minute (RPM) limit exceeded. Retry in 45s.' },
+      { priorRpmHitsInWindow: 2 }
+    ),
+    false
+  );
+  // Generic 429 stays RPM on 1st hit, promotes to daily on 2nd hit in 10m window
+  assert.equal(
+    isDailyQuotaExhaustedError({ status: 429, message: '429 RESOURCE_EXHAUSTED' }, { priorRpmHitsInWindow: 0 }),
+    false
+  );
+  assert.equal(
+    isDailyQuotaExhaustedError({ status: 429, message: '429 RESOURCE_EXHAUSTED' }, { priorRpmHitsInWindow: 1 }),
+    true
+  );
+  // Non-quota HTTP codes strictly return false
+  assert.equal(isDailyQuotaExhaustedError({ status: 400, message: 'Invalid argument' }), false);
+  assert.equal(isDailyQuotaExhaustedError({ status: 401, message: 'Unauthenticated' }), false);
+  assert.equal(isDailyQuotaExhaustedError({ status: 404, message: 'Model not found' }), false);
+  assert.equal(isDailyQuotaExhaustedError({ status: 503, message: 'Service unavailable' }), false);
+});
+
+test('Daily RPD ledger stores fingerprints safely, fast-skips blocked models with 0 wasted calls, and stays intact across key edits', async () => {
+  const prevWindow = (globalThis as any).window;
+  const prevFetch = globalThis.fetch;
+  const mockEnv = createMockBrowserEnv();
+  const events: any[] = [];
+  (mockEnv.window as any).dispatchEvent = (evt: any) => {
+    events.push(evt);
+    return true;
+  };
+  (globalThis as any).window = mockEnv.window;
+
+  try {
+    resetApiKeyHealthState();
+    setModelFallbackPolicy('top_and_medium');
+    lockBuiltinKeys();
+
+    const key1 = 'AIzaSyDailyQuotaTestKey0001';
+    const key2 = 'AIzaSyDailyQuotaTestKey0002';
+    setUserApiKeys([key1, key2]);
+
+    // 1) Key1 gets 429 PerDay on gemini-4-hydrogen, Key2 gets 403 quota on gemini-4-hydrogen -> fast failover to 3.8-flash
+    let hydrogenCalls = 0;
+    let flash38Calls = 0;
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      const headers = (init?.headers || {}) as Record<string, string>;
+      const usedKey = headers['x-goog-api-key'];
+      const u = String(url);
+      if (u.includes('gemini-4-hydrogen')) {
+        hydrogenCalls++;
+        if (usedKey === key1) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                status: 'RESOURCE_EXHAUSTED',
+                message: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier limit: 0',
+                details: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '50000s' }],
+              },
+            }),
+            { status: 429 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            error: {
+              status: 'PERMISSION_DENIED',
+              message: 'Daily quota exceeded for this project',
+            },
+          }),
+          { status: 403 }
+        );
+      }
+      if (u.includes('gemini-3.8-flash')) {
+        flash38Calls++;
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: '{"findings":["BOLD::Completed on 3.8 Flash."]}' }] } }],
+          }),
+          { status: 200 }
+        );
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    }) as any;
+
+    const r1 = await generateContentWithJsonFallbackMeta('gemini-4-hydrogen', [{ text: 'Transcribe' }]);
+    assert.equal(r1.winningModel, 'gemini-3.8-flash');
+    assert.equal(hydrogenCalls, 2);
+    assert.equal(flash38Calls, 1);
+
+    // Ledger persisted without raw keys, and did NOT trigger 503 busy pause pill
+    const rawLedger = mockEnv.localMap.get(DAILY_QUOTA_LEDGER_KEY) || '';
+    assert.ok(rawLedger.length > 0);
+    assert.equal(rawLedger.includes(key1), false);
+    assert.equal(rawLedger.includes(key2), false);
+    assert.ok(rawLedger.includes(getApiKeyFingerprint(key1)));
+    assert.ok(rawLedger.includes(getApiKeyFingerprint(key2)));
+    assert.equal(getDailyQuotaLedger().length, 2);
+    assert.equal(getOverloadedModelStates().length, 0);
+    assert.equal(getModelDailyQuotaBlockStatus('gemini-4-hydrogen').allKeysBlocked, true);
+    assert.equal(events.some((e) => e?.type === DAILY_QUOTA_UPDATED_EVENT), true);
+
+    // Adding a backup key preserves existing daily ledger entries!
+    const key3 = 'AIzaSyDailyQuotaTestKey0003';
+    setUserApiKeys([key1, key2, key3]);
+    assert.equal(getDailyQuotaLedger().length, 2);
+    const afterAddCandidates = getCandidateKeysForOperation('gemini-4-hydrogen');
+    assert.deepEqual(afterAddCandidates.candidateKeys, [key3]);
+    assert.equal(afterAddCandidates.dailyBlockedCount, 2);
+
+    // Remove key3 -> all active keys blocked on gemini-4-hydrogen -> 0 wasted API calls!
+    setUserApiKeys([key1, key2]);
+    assert.equal(getCandidateKeysForOperation('gemini-4-hydrogen').candidateKeys.length, 0);
+    await assert.rejects(
+      () =>
+        executeWithApiKeyFailover(async () => 'never', {
+          selectedModel: 'gemini-4-hydrogen',
+          delayMs: 0,
+        }),
+      (err: any) => err instanceof DailyQuotaExhaustedError && err.triedKeysCount === 0
+    );
+
+    // Subsequent generateContentWithJsonFallbackMeta on gemini-4-hydrogen skips directly to 3.8-flash with 0 calls to 4-hydrogen!
+    hydrogenCalls = 0;
+    flash38Calls = 0;
+    events.length = 0;
+    const r2 = await generateContentWithJsonFallbackMeta('gemini-4-hydrogen', [{ text: 'Transcribe' }]);
+    assert.equal(hydrogenCalls, 0);
+    assert.equal(flash38Calls, 1);
+    assert.equal(r2.winningModel, 'gemini-3.8-flash');
+    const rpdNotice = events.find((e) => e?.type === MODEL_FAILOVER_EVENT);
+    assert.ok(rpdNotice);
+    assert.equal(rpdNotice.detail.reason, 'rpd_ledger');
+    assert.ok(rpdNotice.detail.userMessage.includes('1:30 PM IST'));
+
+    // Also verify processLiveAudioChunk fast-skips daily-blocked gemini-4-hydrogen with 0 calls
+    let liveFetchCount = 0;
+    globalThis.fetch = (async (url: string) => {
+      liveFetchCount++;
+      assert.ok(String(url).includes('gemini-3.8-flash'));
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: '{"findings":["BOLD::Live ok."]}' }] } }],
+        }),
+        { status: 200 }
+      );
+    }) as any;
+    const liveRes = await processLiveAudioChunk(
+      new Blob([new Uint8Array([1, 2, 3])], { type: 'audio/wav' }),
+      'gemini-4-hydrogen'
+    );
+    assert.equal(liveFetchCount, 1);
+    assert.equal(liveRes.activeModel, 'gemini-3.8-flash');
+
+    // Alias bucket sharing: blocking gemini-3.5-flash also blocks gemini-3.6-flash
+    // Validate clearDailyQuotaEntry and storage validation pruning
+    clearDailyQuotaEntry(getApiKeyFingerprint(key1), 'gemini-4-hydrogen');
+    assert.equal(getModelDailyQuotaBlockStatus('gemini-4-hydrogen').allKeysBlocked, false);
+    assert.deepEqual(getCandidateKeysForOperation('gemini-4-hydrogen').candidateKeys, [key1]);
+
+    // validateAndCleanStorage purges expired or corrupted ledger entries
+    mockEnv.localMap.set(
+      DAILY_QUOTA_LEDGER_KEY,
+      JSON.stringify([
+        {
+          keyFingerprint: 'fp_expired',
+          maskedKey: 'AIzaSy••••••••1111',
+          poolModel: 'gemini-4-hydrogen',
+          blockedAt: Date.now() - 10_000,
+          resetAt: Date.now() - 1_000,
+          reason: 'expired',
+        },
+      ])
+    );
+    safeLocalStorage.validateAndCleanStorage();
+    assert.equal(mockEnv.localMap.has(DAILY_QUOTA_LEDGER_KEY), false);
+
+    mockEnv.localMap.set(DAILY_QUOTA_LEDGER_KEY, '{broken_json');
+    safeLocalStorage.validateAndCleanStorage();
+    assert.equal(mockEnv.localMap.has(DAILY_QUOTA_LEDGER_KEY), false);
+    clearDailyQuotaLedger();
+  } finally {
+    resetApiKeyHealthState();
+    (globalThis as any).window = prevWindow;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('Auto-Pause Busy Models toggle defaults true, clears pauses when turned OFF, and prevents 5m-60m skips', async () => {
+  const prevWindow = (globalThis as any).window;
+  const mockEnv = createMockBrowserEnv();
+  (globalThis as any).window = mockEnv.window;
+
+  try {
+    resetApiKeyHealthState();
+    assert.equal(isAutoPauseOnBusyEnabled(), true);
+
+    const t0 = Date.now();
+    const rec = markModelTemporarilyUnavailable('gemini-4-hydrogen', t0);
+    assert.ok(rec);
+    assert.equal(isModelTemporarilyUnavailable('gemini-4-hydrogen', t0 + 1000), true);
+    assert.equal(getOverloadedModelStates(t0 + 1000).length, 1);
+
+    // Turning OFF clears active pauses immediately and blocks future pauses
+    setAutoPauseOnBusyEnabled(false);
+    assert.equal(isAutoPauseOnBusyEnabled(), false);
+    assert.equal(mockEnv.localMap.get(AUTO_PAUSE_ON_BUSY_KEY), 'false');
+    assert.equal(isModelTemporarilyUnavailable('gemini-4-hydrogen', t0 + 1000), false);
+    assert.equal(getOverloadedModelStates(t0 + 1000).length, 0);
+    assert.equal(markModelTemporarilyUnavailable('gemini-3.8-flash', t0), null);
+    assert.equal(isModelTemporarilyUnavailable('gemini-3.8-flash', t0 + 1000), false);
+
+    // Enum validation preserves 'false' and removes invalid values
+    safeLocalStorage.validateAndCleanStorage();
+    assert.equal(mockEnv.localMap.get(AUTO_PAUSE_ON_BUSY_KEY), 'false');
+
+    mockEnv.localMap.set(AUTO_PAUSE_ON_BUSY_KEY, 'not_a_boolean');
+    safeLocalStorage.validateAndCleanStorage();
+    assert.equal(mockEnv.localMap.has(AUTO_PAUSE_ON_BUSY_KEY), false);
+    assert.equal(isAutoPauseOnBusyEnabled(), true);
+  } finally {
+    setAutoPauseOnBusyEnabled(true);
+    resetApiKeyHealthState();
+    (globalThis as any).window = prevWindow;
+  }
+});
+
+test('onRoutingUpdate emits live transitions, deduplicates consecutive pre-skips, and attaches non-enumerable winningModel', async () => {
+  const prevWindow = (globalThis as any).window;
+  const prevFetch = globalThis.fetch;
+  const mockEnv = createMockBrowserEnv();
+  const failoverEvents: any[] = [];
+  (mockEnv.window as any).dispatchEvent = (evt: any) => {
+    if (evt?.type === MODEL_FAILOVER_EVENT) failoverEvents.push(evt.detail);
+    return true;
+  };
+  (globalThis as any).window = mockEnv.window;
+
+  try {
+    resetApiKeyHealthState();
+    setAutoPauseOnBusyEnabled(true);
+    setModelFallbackPolicy('top_and_medium');
+    lockBuiltinKeys();
+    setUserApiKeys(['AIzaSyRoutingTestKey0001']);
+
+    // 1) Consecutive paused [gemini-4-hydrogen, gemini-3.8-flash] -> jumps once to gemini-robotics-er-2-preview
+    markModelTemporarilyUnavailable('gemini-4-hydrogen');
+    markModelTemporarilyUnavailable('gemini-3.8-flash');
+
+    const updates: RoutingProgressUpdate[] = [];
+    let resolvedInfo: { requestedModel: string; winningModel: string } | null = null;
+    let roboticsFetchCount = 0;
+
+    globalThis.fetch = (async (url: string) => {
+      const u = String(url);
+      if (u.includes('gemini-robotics-er-2-preview')) {
+        roboticsFetchCount++;
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        findings: ['BOLD::Normal lung fields.', 'IMPRESSION:###Normal chest study.'],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      throw new Error(`Unexpected URL (no Stage-2 Flash-Lite call expected): ${u}`);
+    }) as any;
+
+    const audioBlob = new Blob([encodePcmToWavBytes(makeSineBurst(16000, 0.3, 0.1), 16000)], { type: 'audio/wav' });
+    const out = await processAudio(audioBlob, 'gemini-4-hydrogen', undefined, null, undefined, undefined, undefined, {
+      onRoutingUpdate: (u) => updates.push(u),
+      onModelResolved: (info) => {
+        resolvedInfo = info;
+      },
+    });
+
+    // Only ONE pre-skip notice for consecutive paused models
+    assert.equal(failoverEvents.length, 1);
+    assert.equal(failoverEvents[0].fromModel, 'gemini-4-hydrogen');
+    assert.equal(failoverEvents[0].toModel, 'gemini-robotics-er-2-preview');
+    assert.equal(roboticsFetchCount, 1);
+
+    // Non-enumerable winningModel & requestedModel preserve array enumeration cleanly
+    assert.equal(Array.isArray(out), true);
+    assert.deepEqual(Object.keys(out), ['0', '1']);
+    assert.equal(out.requestedModel, 'gemini-4-hydrogen');
+    assert.equal(out.winningModel, 'gemini-robotics-er-2-preview');
+    assert.deepEqual(resolvedInfo, {
+      requestedModel: 'gemini-4-hydrogen',
+      winningModel: 'gemini-robotics-er-2-preview',
+    });
+
+    assert.ok(updates.some((u) => u.phase === 'pre_skipped' && u.activeModel === 'gemini-robotics-er-2-preview'));
+    assert.ok(updates.some((u) => u.phase === 'completed' && u.activeModel === 'gemini-robotics-er-2-preview'));
+
+    // Failed models remain paused until cooldown expires or user manually overrides
+    assert.equal(isModelTemporarilyUnavailable('gemini-4-hydrogen'), true);
+    assert.equal(isModelTemporarilyUnavailable('gemini-3.8-flash'), true);
+    clearAllModelUnavailableCooldowns();
+
+    // 2) Continue, Modify Finding, Modify Report, Synthesize Live also propagate onRoutingUpdate & winningModel
+    globalThis.fetch = (async (url: string) => {
+      const u = String(url);
+      if (u.includes('gemini-4-hydrogen')) {
+        return new Response(JSON.stringify({ error: { message: 'busy' } }), { status: 503 });
+      }
+      if (u.includes('gemini-3.8-flash')) {
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [{ text: '{"findings":["BOLD::Updated finding.","IMPRESSION:###Updated impression."]}' }],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    }) as any;
+
+    let synthResolved: any = null;
+    const synthOut = await synthesizeLiveReport(['BOLD::Draft finding.'], 'gemini-4-hydrogen', undefined, null, null, {
+      onModelResolved: (info) => {
+        synthResolved = info;
+      },
+    });
+    assert.equal(synthOut.winningModel, 'gemini-3.8-flash');
+    assert.deepEqual(synthResolved, { requestedModel: 'gemini-4-hydrogen', winningModel: 'gemini-3.8-flash' });
+
+    // Clear 4-hydrogen pause and test continueAudioDictation + modifyFindingWithAudio text responses
+    clearAllModelUnavailableCooldowns();
+    globalThis.fetch = (async (url: string) => {
+      if (String(url).includes('gemini-4-hydrogen')) {
+        return new Response(JSON.stringify({ error: { message: 'busy' } }), { status: 503 });
+      }
+      return new Response(
+        JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Added right pleural effusion.' }] } }] }),
+        { status: 200 }
+      );
+    }) as any;
+
+    let contResolved: any = null;
+    const contText = await continueAudioDictation(
+      'Lungs are clear.',
+      new Blob(['more'], { type: 'text/plain' }),
+      undefined,
+      'gemini-4-hydrogen',
+      { onModelResolved: (info) => (contResolved = info) }
+    );
+    assert.equal(contText, 'Added right pleural effusion.');
+    assert.deepEqual(contResolved, { requestedModel: 'gemini-4-hydrogen', winningModel: 'gemini-3.8-flash' });
+
+    clearAllModelUnavailableCooldowns();
+    let modFindingResolved: any = null;
+    const modFindingText = await modifyFindingWithAudio(
+      'Lungs are clear.',
+      new Blob(['edit'], { type: 'text/plain' }),
+      undefined,
+      'gemini-4-hydrogen',
+      { onModelResolved: (info) => (modFindingResolved = info) }
+    );
+    assert.equal(modFindingText, 'Added right pleural effusion.');
+    assert.deepEqual(modFindingResolved, { requestedModel: 'gemini-4-hydrogen', winningModel: 'gemini-3.8-flash' });
+
+    // 3) executeWithFreeTierModelFallbackMeta emits 'attempting', 'failover', 'completed' cleanly
+    clearAllModelUnavailableCooldowns();
+    const metaUpdates: RoutingProgressUpdate[] = [];
+    const metaRes = await executeWithFreeTierModelFallbackMeta(
+      'gemini-4-hydrogen',
+      async (m) => {
+        if (m === 'gemini-4-hydrogen') {
+          const err: any = new Error('503 overloaded');
+          err.status = 503;
+          throw err;
+        }
+        return `ok-${m}`;
+      },
+      { onRoutingUpdate: (u) => metaUpdates.push(u) }
+    );
+    assert.equal(metaRes.winningModel, 'gemini-3.8-flash');
+    assert.deepEqual(
+      metaUpdates.map((u) => `${u.phase}:${u.activeModel}`),
+      ['attempting:gemini-4-hydrogen', 'failover:gemini-3.8-flash', 'attempting:gemini-3.8-flash', 'completed:gemini-3.8-flash']
+    );
+  } finally {
+    setAutoPauseOnBusyEnabled(true);
+    resetApiKeyHealthState();
+    (globalThis as any).window = prevWindow;
+    globalThis.fetch = prevFetch;
   }
 });

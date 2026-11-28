@@ -252,7 +252,11 @@ export const safeLocalStorage = {
       }
 
       const enumKeys: Record<string, Set<string>> = {
+        raddoc_api_key_tier_mode: new Set(['free', 'paid', 'upi_gateway']),
         raddoc_model_fallback_policy: new Set(['top_and_medium', 'top_only', 'selected_only']),
+        raddoc_auto_pause_on_busy: new Set(['true', 'false']),
+        raddoc_paid_flex_mode: new Set(['true', 'false']),
+        raddoc_paid_flex_fallback_standard: new Set(['true', 'false']),
       };
       for (const [k, allowed] of Object.entries(enumKeys)) {
         try {
@@ -262,6 +266,108 @@ export const safeLocalStorage = {
             window.localStorage.removeItem(k);
           }
         } catch (_) {}
+      }
+
+      try {
+        const batchJobsRaw = window.localStorage.getItem('raddoc_paid_batch_jobs_v1');
+        if (batchJobsRaw !== null) {
+          const parsed = JSON.parse(batchJobsRaw);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            console.warn('safeLocalStorage: Removing invalid paid batch jobs metadata');
+            window.localStorage.removeItem('raddoc_paid_batch_jobs_v1');
+          } else {
+            const cleaned: Record<string, any> = {};
+            let mutated = false;
+            for (const [jobName, meta] of Object.entries(parsed)) {
+              if (
+                meta &&
+                typeof meta === 'object' &&
+                !Array.isArray(meta) &&
+                typeof (meta as any).jobName === 'string' &&
+                (meta as any).jobName.length > 0 &&
+                typeof (meta as any).keyFingerprint === 'string' &&
+                (meta as any).keyFingerprint.length > 0
+              ) {
+                const copy = { ...(meta as Record<string, any>) };
+                if ('apiKey' in copy) {
+                  delete copy.apiKey;
+                  mutated = true;
+                }
+                cleaned[jobName] = copy;
+              } else {
+                mutated = true;
+              }
+            }
+            if (Object.keys(cleaned).length === 0) {
+              window.localStorage.removeItem('raddoc_paid_batch_jobs_v1');
+            } else if (mutated) {
+              window.localStorage.setItem('raddoc_paid_batch_jobs_v1', JSON.stringify(cleaned));
+            }
+          }
+        }
+      } catch (e) {
+        console.warn('safeLocalStorage: Removing corrupted paid batch jobs metadata:', e);
+        window.localStorage.removeItem('raddoc_paid_batch_jobs_v1');
+      }
+
+      try {
+        const upiRaw = window.localStorage.getItem('raddoc_upi_gateway_config_v1');
+        if (upiRaw !== null) {
+          const parsed = JSON.parse(upiRaw);
+          const validProviders = new Set(['openrouter', 'aicredits', 'airouter', 'custom_openai']);
+          if (
+            !parsed ||
+            typeof parsed !== 'object' ||
+            Array.isArray(parsed) ||
+            typeof parsed.providerId !== 'string' ||
+            !validProviders.has(parsed.providerId) ||
+            typeof parsed.baseUrl !== 'string' ||
+            typeof parsed.apiKey !== 'string'
+          ) {
+            console.warn('safeLocalStorage: Removing invalid UPI gateway config');
+            window.localStorage.removeItem('raddoc_upi_gateway_config_v1');
+          }
+        }
+      } catch (e) {
+        console.warn('safeLocalStorage: Removing corrupted UPI gateway config:', e);
+        window.localStorage.removeItem('raddoc_upi_gateway_config_v1');
+      }
+
+      try {
+        const ledgerRaw = window.localStorage.getItem('raddoc_daily_quota_ledger_v1');
+        if (ledgerRaw !== null) {
+          const parsed = JSON.parse(ledgerRaw);
+          if (!Array.isArray(parsed)) {
+            console.warn('safeLocalStorage: Removing non-array daily quota ledger');
+            window.localStorage.removeItem('raddoc_daily_quota_ledger_v1');
+          } else {
+            const now = Date.now();
+            const validEntries = parsed.filter(
+              (entry: any) =>
+                entry &&
+                typeof entry === 'object' &&
+                typeof entry.keyFingerprint === 'string' &&
+                entry.keyFingerprint.length > 0 &&
+                typeof entry.maskedKey === 'string' &&
+                typeof entry.poolModel === 'string' &&
+                entry.poolModel.length > 0 &&
+                typeof entry.blockedAt === 'number' &&
+                Number.isFinite(entry.blockedAt) &&
+                typeof entry.resetAt === 'number' &&
+                Number.isFinite(entry.resetAt) &&
+                entry.resetAt > now &&
+                typeof entry.reason === 'string'
+            );
+            if (validEntries.length === 0) {
+              window.localStorage.removeItem('raddoc_daily_quota_ledger_v1');
+            } else if (validEntries.length !== parsed.length) {
+              window.localStorage.setItem('raddoc_daily_quota_ledger_v1', JSON.stringify(validEntries));
+            }
+          }
+        }
+      } catch (e) {
+        console.warn('safeLocalStorage: Removing corrupted daily quota ledger:', e);
+        window.localStorage.removeItem('raddoc_daily_quota_ledger_v1');
       }
 
       try {

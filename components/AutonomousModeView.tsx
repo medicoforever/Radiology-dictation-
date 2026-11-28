@@ -8,6 +8,14 @@ import {
   AutonomousExecutionPlan,
   AutonomousAttachedFile
 } from '../services/autonomousAgentService';
+import type { RoutingProgressUpdate, FlexProgressUpdate } from '../services/geminiService';
+import {
+  FlexProgressBanner,
+  BillingMicGuardBanner,
+  checkMicRecordingAllowed,
+  useBillingAndGatewayStatus,
+} from './ResultsDisplay';
+import type { HelpGuideTab } from './HelpGuideModal';
 import type { DocxTemplateData } from './ui/CustomPromptInput';
 import { SaveResult } from '../services/googleDriveService';
 import { triggerAudioDownload } from '../services/audioMerger';
@@ -28,7 +36,7 @@ import DownloadIcon from './icons/DownloadIcon';
 import UploadIcon from './icons/UploadIcon';
 import CopyIcon from './icons/CopyIcon';
 import PencilIcon from './icons/PencilIcon';
-import { getModelDisplayLabel } from '../constants';
+import { AVAILABLE_MODELS, getModelDisplayLabel } from '../constants';
 import { ALL_RADNITO_TEMPLATES } from '../services/builtInTemplates';
 import { getDynamicTemplateStats } from '../services/templateStorage';
 import { markTabActive, getTabId, getSingleModeStorageKey, getBatchModeStorageKey } from '../services/storageService';
@@ -65,6 +73,10 @@ interface AutonomousModeViewProps {
   onNavigateToBatch: () => void;
   onSaveToDrive?: (result: SaveResult) => void;
   isExperimentalAudioFilterEnabled?: boolean;
+  onAutoSyncGlobalModel?: (winningModel: string, requestedModel: string) => void;
+  onOpenApiKeyModal?: () => void;
+  onOpenHelpGuide?: (tab?: HelpGuideTab) => void;
+  onSelectModel?: (model: string) => void;
 }
 
 export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
@@ -76,7 +88,12 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
   onNavigateToBatch,
   onSaveToDrive,
   isExperimentalAudioFilterEnabled = false,
+  onAutoSyncGlobalModel,
+  onOpenApiKeyModal,
+  onOpenHelpGuide,
+  onSelectModel,
 }) => {
+  const billingStatus = useBillingAndGatewayStatus();
   const {
     isRecording,
     recordingDuration,
@@ -90,6 +107,9 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
   const [executionStep, setExecutionStep] = useState<string>('');
+  const [routingUpdate, setRoutingUpdate] = useState<RoutingProgressUpdate | null>(null);
+  const [mainFlexProgress, setMainFlexProgress] = useState<FlexProgressUpdate | null>(null);
+  const mainSwitchCtrlRef = useRef<AbortController | null>(null);
   const [executionResult, setExecutionResult] = useState<AutonomousExecutionResult | null>(null);
   const [lastPlan, setLastPlan] = useState<AutonomousExecutionPlan | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -125,6 +145,9 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
   const [feedbackTextInput, setFeedbackTextInput] = useState('');
   const [isProcessingFeedback, setIsProcessingFeedback] = useState(false);
   const [feedbackStep, setFeedbackStep] = useState<string>('');
+  const [feedbackRoutingUpdate, setFeedbackRoutingUpdate] = useState<RoutingProgressUpdate | null>(null);
+  const [feedbackFlexProgress, setFeedbackFlexProgress] = useState<FlexProgressUpdate | null>(null);
+  const feedbackSwitchCtrlRef = useRef<AbortController | null>(null);
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
   const [feedbackSuccessMessage, setFeedbackSuccessMessage] = useState<string | null>(null);
   const feedbackAudioUploadInputRef = useRef<HTMLInputElement>(null);
@@ -593,6 +616,11 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
   };
 
   const handleStartRecording = async () => {
+    const micCheck = checkMicRecordingAllowed(selectedModel);
+    if (!micCheck.allowed) {
+      setErrorMessage(micCheck.reason);
+      return;
+    }
     setErrorMessage(null);
     setExecutionResult(null);
     setRecordedBlob(null);
@@ -663,6 +691,11 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
     setFeedbackTextInput('');
     setFeedbackError(null);
     setFeedbackSuccessMessage(null);
+    setRoutingUpdate({
+      requestedModel: selectedModel,
+      activeModel: selectedModel,
+      phase: 'attempting',
+    });
 
     markTabActive('processing');
     const heartbeatTimer = setInterval(() => {
@@ -672,12 +705,24 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
     try {
       let sessionCompactedBlob: Blob | null = null;
       let sessionPrefilterStats: AudioPrefilterStats | null = null;
+      let effectiveModel = selectedModel;
       const modelDisplayName = getModelDisplayLabel(selectedModel);
       setExecutionStep(
         isExperimentalAudioFilterEnabled
           ? `Pre-trimming audio (VAD Ogg/Opus 32 kbps) & analyzing with ${modelDisplayName}...`
           : `Analyzing spoken audio with ${modelDisplayName}...`
       );
+      const handleSessionRoutingUpdate = (u: RoutingProgressUpdate) => {
+        setRoutingUpdate(u);
+        if (u.fromModel && u.fromModel !== u.activeModel) {
+          setExecutionStep(`Switched to ${getModelDisplayLabel(u.activeModel)} — analyzing spoken audio...`);
+        } else if (u.phase === 'attempting') {
+          setExecutionStep(`Analyzing spoken audio with ${getModelDisplayLabel(u.activeModel)}...`);
+        }
+      };
+      const parseSwitchCtrl = new AbortController();
+      mainSwitchCtrlRef.current = parseSwitchCtrl;
+      setMainFlexProgress(null);
       const plan: AutonomousExecutionPlan = await parseAutonomousAudioDictation(
         recordedBlob,
         selectedModel,
@@ -690,20 +735,48 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
             setCompactedAudioBlob(compacted);
             setPrefilterStats(stats);
           },
+          onRoutingUpdate: handleSessionRoutingUpdate,
+          onFlexProgress: setMainFlexProgress,
+          switchToInstantSignal: parseSwitchCtrl.signal,
+          onModelResolved: ({ winningModel }) => {
+            if (winningModel) effectiveModel = winningModel;
+          },
         }
       );
+      if (plan.winningModel) {
+        effectiveModel = plan.winningModel;
+      }
       setLastPlan(plan);
 
-      setExecutionStep('Correlating patients, handing over files & merging templates...');
+      setExecutionStep(`Correlating patients, handing over files & merging templates (${getModelDisplayLabel(effectiveModel)})...`);
+      const execSwitchCtrl = new AbortController();
+      mainSwitchCtrlRef.current = execSwitchCtrl;
+      setMainFlexProgress(null);
       const result = await executeAutonomousPlan(plan, {
-        selectedModel,
+        selectedModel: effectiveModel,
         audioBlob: recordedBlob,
         compactedAudioBlob: sessionCompactedBlob,
         prefilterStats: sessionPrefilterStats,
         attachedFiles,
         onApplyBatchReports,
         onDriveSaved: onSaveToDrive,
+        onFlexProgress: setMainFlexProgress,
+        switchToInstantSignal: execSwitchCtrl.signal,
+        onRoutingUpdate: (u) => {
+          setRoutingUpdate(u);
+          if (u.fromModel && u.fromModel !== u.activeModel) {
+            setExecutionStep(`Switched to ${getModelDisplayLabel(u.activeModel)} — finishing template merge & dispatch...`);
+          }
+        },
+        onModelResolved: ({ winningModel }) => {
+          if (winningModel) effectiveModel = winningModel;
+        },
       });
+
+      const finalWinningModel = result.winningModel || effectiveModel;
+      if (finalWinningModel && finalWinningModel !== selectedModel && AVAILABLE_MODELS.some(m => m.value === finalWinningModel)) {
+        onAutoSyncGlobalModel?.(finalWinningModel, selectedModel);
+      }
 
       if (!result.success) {
         setErrorMessage(result.error || 'Autonomous execution failed.');
@@ -715,8 +788,11 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
     } finally {
       clearInterval(heartbeatTimer);
       markTabActive('idle');
+      mainSwitchCtrlRef.current = null;
+      setMainFlexProgress(null);
       setIsProcessing(false);
       setExecutionStep('');
+      setRoutingUpdate(null);
     }
   };
 
@@ -741,6 +817,11 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
   };
 
   const handleStartFeedbackRecording = async () => {
+    const micCheck = checkMicRecordingAllowed(selectedModel);
+    if (!micCheck.allowed) {
+      setFeedbackError(micCheck.reason);
+      return;
+    }
     setFeedbackError(null);
     setFeedbackSuccessMessage(null);
     setFeedbackRecordedBlob(null);
@@ -802,11 +883,28 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
     setIsProcessingFeedback(true);
     setFeedbackError(null);
     setFeedbackSuccessMessage(null);
+    setFeedbackRoutingUpdate({
+      requestedModel: selectedModel,
+      activeModel: selectedModel,
+      phase: 'attempting',
+    });
 
     try {
       let nextCompactedBlob: Blob | null = compactedAudioBlob;
       let nextPrefilterStats: AudioPrefilterStats | null = prefilterStats;
+      let effectiveModel = selectedModel;
       setFeedbackStep(`Analyzing feedback dictation with ${getModelDisplayLabel(selectedModel)}...`);
+      const handleFeedbackRouting = (u: RoutingProgressUpdate) => {
+        setFeedbackRoutingUpdate(u);
+        if (u.fromModel && u.fromModel !== u.activeModel) {
+          setFeedbackStep(`Switched to ${getModelDisplayLabel(u.activeModel)} — analyzing feedback dictation...`);
+        } else if (u.phase === 'attempting') {
+          setFeedbackStep(`Analyzing feedback dictation with ${getModelDisplayLabel(u.activeModel)}...`);
+        }
+      };
+      const fbParseCtrl = new AbortController();
+      feedbackSwitchCtrlRef.current = fbParseCtrl;
+      setFeedbackFlexProgress(null);
       const updatedPlan = await parseAutonomousFeedbackDictation(
         lastPlan,
         executionResult,
@@ -824,8 +922,17 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
               nextCompactedBlob = compactedAudioBlob ? null : fbCompacted;
             }
           },
+          onRoutingUpdate: handleFeedbackRouting,
+          onFlexProgress: setFeedbackFlexProgress,
+          switchToInstantSignal: fbParseCtrl.signal,
+          onModelResolved: ({ winningModel }) => {
+            if (winningModel) effectiveModel = winningModel;
+          },
         }
       );
+      if (updatedPlan.winningModel) {
+        effectiveModel = updatedPlan.winningModel;
+      }
 
       if (isExperimentalAudioFilterEnabled && audioToUse && compactedAudioBlob && !nextCompactedBlob) {
         const combined = await combineAudioBlobsToCompact([compactedAudioBlob, audioToUse]);
@@ -835,17 +942,36 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
       if (nextPrefilterStats) setPrefilterStats(nextPrefilterStats);
 
       setLastPlan(updatedPlan);
-      setFeedbackStep('Applying modifications across patient reports & updating workstation...');
+      setFeedbackStep(`Applying modifications across patient reports (${getModelDisplayLabel(effectiveModel)})...`);
 
+      const fbExecCtrl = new AbortController();
+      feedbackSwitchCtrlRef.current = fbExecCtrl;
+      setFeedbackFlexProgress(null);
       const newResult = await executeAutonomousPlan(updatedPlan, {
-        selectedModel,
+        selectedModel: effectiveModel,
         audioBlob: audioToUse || recordedBlob,
         compactedAudioBlob: nextCompactedBlob,
         prefilterStats: nextPrefilterStats,
         attachedFiles,
         onApplyBatchReports,
         onDriveSaved: onSaveToDrive,
+        onFlexProgress: setFeedbackFlexProgress,
+        switchToInstantSignal: fbExecCtrl.signal,
+        onRoutingUpdate: (u) => {
+          setFeedbackRoutingUpdate(u);
+          if (u.fromModel && u.fromModel !== u.activeModel) {
+            setFeedbackStep(`Switched to ${getModelDisplayLabel(u.activeModel)} — applying modifications...`);
+          }
+        },
+        onModelResolved: ({ winningModel }) => {
+          if (winningModel) effectiveModel = winningModel;
+        },
       });
+
+      const finalWinningModel = newResult.winningModel || effectiveModel;
+      if (finalWinningModel && finalWinningModel !== selectedModel && AVAILABLE_MODELS.some(m => m.value === finalWinningModel)) {
+        onAutoSyncGlobalModel?.(finalWinningModel, selectedModel);
+      }
 
       if (!newResult.success) {
         setFeedbackError(newResult.error || 'Autonomous modification execution failed.');
@@ -858,8 +984,11 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
     } catch (err: any) {
       setFeedbackError(err?.message || 'Failed to apply feedback modifications.');
     } finally {
+      feedbackSwitchCtrlRef.current = null;
+      setFeedbackFlexProgress(null);
       setIsProcessingFeedback(false);
       setFeedbackStep('');
+      setFeedbackRoutingUpdate(null);
     }
   };
 
@@ -1116,18 +1245,27 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
           </div>
         </div>
 
+        <BillingMicGuardBanner
+          selectedModel={selectedModel}
+          onSelectModel={onSelectModel}
+          onOpenApiKeyModal={onOpenApiKeyModal}
+          onOpenHelpGuide={onOpenHelpGuide}
+          isExperimentalAudioFilterEnabled={isExperimentalAudioFilterEnabled}
+          compact={true}
+        />
+
         {/* Primary Action Buttons: Start Dictation & Upload Voice Audio */}
         <div className="flex flex-col sm:flex-row items-center justify-center gap-3 pt-2">
           {/* Record / Stop Button */}
           <button
             type="button"
             onClick={isRecording ? handleStopRecording : handleStartRecording}
-            disabled={isProcessing}
+            disabled={isProcessing || (!isRecording && billingStatus.isUpiMicBlocked)}
             className={`w-full sm:w-auto px-7 py-3.5 rounded-xl font-bold text-sm sm:text-base flex items-center justify-center gap-2.5 transition-all shadow-lg cursor-pointer ${
               isRecording
                 ? 'bg-red-600 hover:bg-red-700 text-white ring-4 ring-red-500/30 animate-pulse'
                 : 'bg-gradient-to-r from-blue-600 via-indigo-600 to-indigo-700 hover:from-blue-500 hover:to-indigo-600 text-white ring-2 ring-indigo-500/20 active:scale-95'
-            } disabled:opacity-50`}
+            } disabled:opacity-50 disabled:cursor-not-allowed`}
           >
             {isRecording ? (
               <>
@@ -1137,7 +1275,7 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
             ) : (
               <>
                 <MicIcon className="w-5 h-5 text-indigo-200" />
-                <span>Start Autonomous Dictation</span>
+                <span>{billingStatus.isUpiMicBlocked ? 'Mic Blocked (Text / Files Only)' : 'Start Autonomous Dictation'}</span>
               </>
             )}
           </button>
@@ -1230,14 +1368,30 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
 
         {/* Processing Indicator */}
         {isProcessing && (
-          <div className="p-4 rounded-xl bg-indigo-950/40 border border-indigo-800/70 space-y-3 animate-pulse text-center">
+          <div className="p-4 rounded-xl bg-indigo-950/40 border border-indigo-800/70 space-y-2.5 text-center">
             <div className="flex items-center justify-center gap-2 text-indigo-300 font-bold text-sm">
-              <div className="w-4 h-4 border-2 border-indigo-400 border-t-transparent rounded-full animate-spin"></div>
-              <span>{executionStep || 'Orchestrating autonomous actions...'}</span>
+              <div className="w-4 h-4 border-2 border-indigo-400 border-t-transparent rounded-full animate-spin shrink-0"></div>
+              <span>
+                {routingUpdate?.fromModel && routingUpdate.fromModel !== routingUpdate.activeModel
+                  ? `Switched to ${getModelDisplayLabel(routingUpdate.activeModel)} — finishing...`
+                  : executionStep || `Analyzing with ${getModelDisplayLabel(routingUpdate?.activeModel || selectedModel)}...`}
+              </span>
             </div>
+            {routingUpdate?.fromModel && routingUpdate.fromModel !== routingUpdate.activeModel && (
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-950/70 border border-amber-700/70 text-[11px] font-semibold text-amber-200">
+                <span>
+                  {getModelDisplayLabel(routingUpdate.fromModel)} → {getModelDisplayLabel(routingUpdate.activeModel)}
+                </span>
+              </div>
+            )}
             <p className="text-xs text-slate-400">
-              Using model <strong className="text-indigo-300">{getModelDisplayLabel(selectedModel)}</strong> to transcribe, resolve patient addenda, and dispatch reports.
+              Active model: <strong className="text-indigo-300">{getModelDisplayLabel(routingUpdate?.activeModel || selectedModel)}</strong> — transcribing, resolving patient addenda, and dispatching reports.
             </p>
+            <FlexProgressBanner
+              flexProgress={mainFlexProgress}
+              onSwitchToInstant={() => mainSwitchCtrlRef.current?.abort()}
+              className="text-left"
+            />
           </div>
         )}
 
@@ -1818,12 +1972,12 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
                   <div className="flex flex-col sm:flex-row items-center gap-3">
                     <button
                       type="button"
-                      disabled={isProcessingFeedback}
+                      disabled={isProcessingFeedback || billingStatus.isUpiMicBlocked}
                       onClick={handleStartFeedbackRecording}
-                      className="w-full sm:w-auto flex-1 py-3 px-4 rounded-xl bg-gradient-to-r from-indigo-600 to-indigo-700 hover:from-indigo-500 hover:to-indigo-600 text-white font-bold text-xs sm:text-sm shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                      className="w-full sm:w-auto flex-1 py-3 px-4 rounded-xl bg-gradient-to-r from-indigo-600 to-indigo-700 hover:from-indigo-500 hover:to-indigo-600 text-white font-bold text-xs sm:text-sm shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       <MicPencilIcon className="w-4 h-4" />
-                      <span>Start Dictating Changes</span>
+                      <span>{billingStatus.isUpiMicBlocked ? 'Mic Blocked — Type Written Feedback Below' : 'Start Dictating Changes'}</span>
                     </button>
 
                     {(feedbackRecordedBlob || feedbackAudioUrl) && (
@@ -1930,14 +2084,27 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
 
               {/* Processing Progress & Telemetry */}
               {isProcessingFeedback && (
-                <div className="p-3 rounded-xl bg-indigo-950/40 border border-indigo-800/60 flex items-center gap-2.5">
+                <div className="p-3 rounded-xl bg-indigo-950/40 border border-indigo-800/60 flex flex-wrap items-center gap-2.5">
                   <svg className="animate-spin h-4 w-4 text-indigo-400 flex-shrink-0" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
                     <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
                     <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
                   </svg>
                   <span className="text-xs text-indigo-200 font-medium">
-                    {feedbackStep || 'Applying modifications to autonomous reports...'}
+                    {feedbackRoutingUpdate?.fromModel && feedbackRoutingUpdate.fromModel !== feedbackRoutingUpdate.activeModel
+                      ? `Switched to ${getModelDisplayLabel(feedbackRoutingUpdate.activeModel)} — applying modifications...`
+                      : feedbackStep || `Applying modifications (${getModelDisplayLabel(feedbackRoutingUpdate?.activeModel || selectedModel)})...`}
                   </span>
+                  {feedbackRoutingUpdate?.fromModel && feedbackRoutingUpdate.fromModel !== feedbackRoutingUpdate.activeModel && (
+                    <span className="px-2 py-0.5 rounded-full bg-amber-950/80 border border-amber-700/70 text-[10px] font-semibold text-amber-200">
+                      {getModelDisplayLabel(feedbackRoutingUpdate.fromModel)} → {getModelDisplayLabel(feedbackRoutingUpdate.activeModel)}
+                    </span>
+                  )}
+                  <FlexProgressBanner
+                    flexProgress={feedbackFlexProgress}
+                    onSwitchToInstant={() => feedbackSwitchCtrlRef.current?.abort()}
+                    compact={true}
+                    className="w-full"
+                  />
                 </div>
               )}
 

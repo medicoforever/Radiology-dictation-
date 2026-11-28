@@ -4,12 +4,26 @@ import WaveformIcon from './icons/WaveformIcon';
 import YinYangMicIcon from './icons/YinYangMicIcon';
 import WarningIcon from './icons/WarningIcon';
 import DownloadIcon from './icons/DownloadIcon';
-import ResultsDisplay, { TieredModelOptgroups } from './ResultsDisplay';
+import ResultsDisplay, { TieredModelOptgroups, BillingMicGuardBanner, useBillingAndGatewayStatus } from './ResultsDisplay';
 import CustomPromptInput, { DocxTemplateData } from './ui/CustomPromptInput';
+import type { HelpGuideTab } from './HelpGuideModal';
 import { DEFAULT_LIVE_MODEL, LIVE_DICTATION_MODELS, ModelFallbackPolicy, getLiveModelFallbackChain, getModelDisplayLabel } from '../constants';
-import { API_KEYS_UPDATED_EVENT, API_KEY_SETTINGS_UPDATED_EVENT, getModelFallbackPolicy } from '../services/apiKeyService';
+import {
+    API_KEYS_UPDATED_EVENT,
+    API_KEY_SETTINGS_UPDATED_EVENT,
+    clearModelTemporarilyUnavailable,
+    getModelFallbackPolicy,
+} from '../services/apiKeyService';
+import {
+    isUpiGatewayModelSupported,
+    getUpiGatewayUnsupportedModelReason,
+    getUpiGatewayAudioLimitationReason,
+} from '../services/upiGatewayService';
+import { safeLocalStorage } from '../services/storageService';
 import { getIncompleteLiveAudioSessions, recoverLiveSessionAudioAsBlob, clearSessionAudioCache } from '../services/audioCacheService';
 import { triggerAudioDownload } from '../services/audioMerger';
+
+export const LIVE_SELECTED_MODEL_KEY = 'raddoc_live_selected_model';
 
 function formatLiveStatusForUser(raw: string): string {
     if (!raw) return raw;
@@ -28,20 +42,57 @@ function formatLiveStatusForUser(raw: string): string {
 }
 
 interface LiveDictationProps {
-    onComplete: (transcript: string, audioBlob: Blob | null) => void;
+    onComplete: (transcript: string, audioBlob: Blob | null, activeModel?: string, requestedModel?: string) => void;
     onBack: () => void;
     onOpenMacrosModal?: () => void;
+    onOpenApiKeyModal?: () => void;
+    onOpenHelpGuide?: (tab?: HelpGuideTab) => void;
+    onAutoSyncGlobalModel?: (winningModel: string, requestedModel: string) => void;
 }
 
-const LiveDictation: React.FC<LiveDictationProps> = ({ onComplete, onBack, onOpenMacrosModal }) => {
+const LiveDictation: React.FC<LiveDictationProps> = ({
+    onComplete,
+    onBack,
+    onOpenMacrosModal,
+    onOpenApiKeyModal,
+    onOpenHelpGuide,
+    onAutoSyncGlobalModel,
+}) => {
+    const billingStatus = useBillingAndGatewayStatus();
+    const [liveGuardError, setLiveGuardError] = useState<string | null>(null);
     const [findings, setFindings] = useState<string[]>([]);
     const [customPrompt, setCustomPrompt] = useState('');
     const [customImages, setCustomImages] = useState<Array<{ data: string; mimeType: string }>>([]);
     const [customDocx, setCustomDocx] = useState<DocxTemplateData | null>(null);
-    const [selectedModel, setSelectedModel] = useState<string>(DEFAULT_LIVE_MODEL || 'gemini-4-hydrogen');
+    const [selectedModel, setSelectedModel] = useState<string>(() => {
+        const saved = safeLocalStorage.getRaw(LIVE_SELECTED_MODEL_KEY, '');
+        if (saved && LIVE_DICTATION_MODELS.some(m => m.value === saved)) {
+            return saved;
+        }
+        return DEFAULT_LIVE_MODEL || 'gemini-4-hydrogen';
+    });
+    const [liveActiveModel, setLiveActiveModel] = useState<string>(selectedModel);
+    const [liveRoutingNotice, setLiveRoutingNotice] = useState<{ fromModel: string; toModel: string; reason?: string } | null>(null);
+    const sessionRequestedModelRef = React.useRef<string>(selectedModel);
+    const selectedModelRef = React.useRef<string>(selectedModel);
+    selectedModelRef.current = selectedModel;
     const [interruptedSession, setInterruptedSession] = useState<{ sessionId: string; createdAt: number; totalChunks: number } | null>(null);
     const [isRecovering, setIsRecovering] = useState(false);
     const [fallbackPolicy, setFallbackPolicy] = useState<ModelFallbackPolicy>(() => getModelFallbackPolicy());
+
+    const handleManualModelSelect = useCallback((chosenModel: string) => {
+        clearModelTemporarilyUnavailable(chosenModel);
+        setSelectedModel(chosenModel);
+        setLiveActiveModel(chosenModel);
+        safeLocalStorage.setRaw(LIVE_SELECTED_MODEL_KEY, chosenModel);
+    }, []);
+
+    const handleProgrammaticModelSync = useCallback((nextModel: string) => {
+        if (!nextModel || !LIVE_DICTATION_MODELS.some(m => m.value === nextModel)) return;
+        // Programmatic failover auto-sync: leave failed model's pause pill visible until cooldown expires or manual override
+        setSelectedModel(nextModel);
+        safeLocalStorage.setRaw(LIVE_SELECTED_MODEL_KEY, nextModel);
+    }, []);
 
     useEffect(() => {
         const syncConfig = () => {
@@ -102,13 +153,65 @@ const LiveDictation: React.FC<LiveDictationProps> = ({ onComplete, onBack, onOpe
     }, [customDocx, syncCustomDocx]);
 
     const handleStart = useCallback(() => {
-        startSession(setFindings, customPrompt, selectedModel, customImages, customDocx);
-    }, [startSession, customPrompt, selectedModel, customImages, customDocx]);
+        setLiveGuardError(null);
+        const chosen = selectedModelRef.current;
+
+        if (billingStatus.isPaidMissingKeys) {
+            setLiveGuardError('Paid Google Mode is active with 0 Paid keys saved. Add your Paid Google API key or switch to Free Mode before starting Live Dictation.');
+            return;
+        }
+        if (billingStatus.tierMode === 'upi_gateway') {
+            if (!billingStatus.upiPreset.supportsBrowserAudio) {
+                setLiveGuardError(getUpiGatewayAudioLimitationReason(billingStatus.upiConfig));
+                return;
+            }
+            if (!isUpiGatewayModelSupported(chosen, billingStatus.upiConfig)) {
+                setLiveGuardError(
+                    getUpiGatewayUnsupportedModelReason(chosen, billingStatus.upiConfig) ||
+                        `${getModelDisplayLabel(chosen)} is unsupported on ${billingStatus.upiPreset.displayName}.`
+                );
+                return;
+            }
+            setLiveGuardError(
+                `Live Stream requires Google AI Studio (Free Mode or Paid Google Key). ${billingStatus.upiPreset.displayName} does not support Gemini Live WebSocket streaming.`
+            );
+            return;
+        }
+
+        sessionRequestedModelRef.current = chosen;
+        setLiveActiveModel(chosen);
+        setLiveRoutingNotice(null);
+        startSession(
+            setFindings,
+            customPrompt,
+            chosen,
+            customImages,
+            customDocx,
+            (activeModel, requestedModel, meta) => {
+                setLiveActiveModel(activeModel);
+                if (meta?.isFailover && activeModel && activeModel !== requestedModel) {
+                    setLiveRoutingNotice({
+                        fromModel: requestedModel,
+                        toModel: activeModel,
+                        reason: meta.reason,
+                    });
+                }
+                if (activeModel && activeModel !== selectedModelRef.current && LIVE_DICTATION_MODELS.some(m => m.value === activeModel)) {
+                    handleProgrammaticModelSync(activeModel);
+                }
+            }
+        );
+    }, [startSession, customPrompt, customImages, customDocx, handleProgrammaticModelSync, billingStatus]);
 
     const handleStop = useCallback(async () => {
-        const { transcript, audioBlob } = await stopSession();
-        onComplete(transcript, audioBlob);
-    }, [stopSession, onComplete]);
+        const { transcript, audioBlob, activeModel } = await stopSession();
+        const finalModel = activeModel || liveActiveModel || selectedModelRef.current;
+        const requested = sessionRequestedModelRef.current;
+        if (finalModel && finalModel !== requested && LIVE_DICTATION_MODELS.some(m => m.value === finalModel)) {
+            handleProgrammaticModelSync(finalModel);
+        }
+        onComplete(transcript, audioBlob, finalModel, requested);
+    }, [stopSession, onComplete, liveActiveModel, handleProgrammaticModelSync]);
 
     const handleDownloadRecovered = async () => {
         if (!interruptedSession) return;
@@ -131,7 +234,7 @@ const LiveDictation: React.FC<LiveDictationProps> = ({ onComplete, onBack, onOpe
             await clearSessionAudioCache(interruptedSession.sessionId);
             setInterruptedSession(null);
             if (blob) {
-                onComplete('', blob);
+                onComplete('', blob, selectedModelRef.current, selectedModelRef.current);
             }
         } finally {
             setIsRecovering(false);
@@ -146,14 +249,22 @@ const LiveDictation: React.FC<LiveDictationProps> = ({ onComplete, onBack, onOpe
 
     const handleSafeBack = useCallback(async () => {
         if (isSessionActive) {
-            const { transcript, audioBlob } = await stopSession();
+            const { transcript, audioBlob, activeModel } = await stopSession();
+            const finalModel = activeModel || liveActiveModel || selectedModelRef.current;
+            const requested = sessionRequestedModelRef.current;
+            if (finalModel && finalModel !== requested && LIVE_DICTATION_MODELS.some(m => m.value === finalModel)) {
+                handleProgrammaticModelSync(finalModel);
+                if (!audioBlob && !transcript) {
+                    onAutoSyncGlobalModel?.(finalModel, requested);
+                }
+            }
             if (audioBlob || transcript) {
-                onComplete(transcript, audioBlob);
+                onComplete(transcript, audioBlob, finalModel, requested);
                 return;
             }
         }
         onBack();
-    }, [isSessionActive, stopSession, onComplete, onBack]);
+    }, [isSessionActive, stopSession, onComplete, onBack, liveActiveModel, handleProgrammaticModelSync, onAutoSyncGlobalModel]);
 
     const handleUpdateFinding = useCallback((index: number, newText: string) => {
         setFindings(prevFindings => {
@@ -170,6 +281,13 @@ const LiveDictation: React.FC<LiveDictationProps> = ({ onComplete, onBack, onOpe
         setFindings(newFindings);
         syncFindings(newFindings);
     }, [syncFindings]);
+
+    const isLiveBlockedByBilling =
+        billingStatus.isPaidMissingKeys ||
+        billingStatus.tierMode === 'upi_gateway';
+    const isUpiModelUnsupported =
+        billingStatus.tierMode === 'upi_gateway' &&
+        !isUpiGatewayModelSupported(selectedModel, billingStatus.upiConfig);
 
     if (!isSessionActive) {
         return (
@@ -216,9 +334,18 @@ const LiveDictation: React.FC<LiveDictationProps> = ({ onComplete, onBack, onOpe
                 <div className="relative mb-6 flex flex-col items-center">
                     <button
                         onClick={handleStart}
-                        className="relative w-28 h-28 rounded-full transition-all duration-300 transform hover:scale-105 active:scale-95 hover:shadow-2xl hover:shadow-emerald-500/25 cursor-pointer focus:outline-none focus:ring-4 focus:ring-emerald-400/40 group"
+                        disabled={isLiveBlockedByBilling}
+                        className={`relative w-28 h-28 rounded-full transition-all duration-300 focus:outline-none focus:ring-4 focus:ring-emerald-400/40 group ${
+                            isLiveBlockedByBilling
+                                ? 'opacity-50 cursor-not-allowed grayscale'
+                                : 'transform hover:scale-105 active:scale-95 hover:shadow-2xl hover:shadow-emerald-500/25 cursor-pointer'
+                        }`}
                         aria-label="Start Live Dictation"
-                        title="Click logo to start live dictation"
+                        title={
+                            isLiveBlockedByBilling
+                                ? 'Live Dictation unavailable under current billing/gateway selection'
+                                : 'Click logo to start live dictation'
+                        }
                     >
                         <div className="w-full h-full rounded-full overflow-hidden flex items-center justify-center bg-[#0A0B0E] p-1 border-2 border-slate-700/50 dark:border-slate-600 shadow-inner">
                             <YinYangMicIcon className="w-full h-full transform transition-transform duration-300 group-hover:rotate-6" />
@@ -228,9 +355,24 @@ const LiveDictation: React.FC<LiveDictationProps> = ({ onComplete, onBack, onOpe
                 <h2 className="text-2xl font-semibold text-slate-700 dark:text-slate-200 mb-2 text-center">
                     Live Dictation Mode
                 </h2>
-                <p className="text-slate-500 dark:text-slate-400 mb-6 text-center max-w-lg text-sm sm:text-base">
+                <p className="text-slate-500 dark:text-slate-400 mb-4 text-center max-w-lg text-sm sm:text-base">
                     Real-time speech recognition and continuous medical transcription powered by <strong className="text-emerald-700 dark:text-emerald-400">{getModelDisplayLabel(selectedModel)}</strong>. Features smart acoustic voice detection, custom instruction &amp; template enforcement, and {liveFallbackChain.length > 1 ? `automatic ${liveFallbackChain.length}-model backup protection when a model is busy` : 'strict selected-model-only routing'}.
                 </p>
+
+                <div className="w-full max-w-md mb-4 space-y-2">
+                    <BillingMicGuardBanner
+                        selectedModel={selectedModel}
+                        onSelectModel={handleManualModelSelect}
+                        onOpenApiKeyModal={onOpenApiKeyModal}
+                        onOpenHelpGuide={onOpenHelpGuide}
+                        isLiveMode={true}
+                    />
+                    {isUpiModelUnsupported && (
+                        <div className="p-2.5 rounded-xl border border-rose-300 dark:border-rose-700/80 bg-rose-50 dark:bg-rose-950/35 text-xs text-rose-800 dark:text-rose-200 font-semibold">
+                            {getUpiGatewayUnsupportedModelReason(selectedModel, billingStatus.upiConfig)}
+                        </div>
+                    )}
+                </div>
 
                 {/* Model Selector Card */}
                 <div className="w-full max-w-md bg-emerald-50 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-800/40 p-3.5 rounded-xl mb-4 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
@@ -241,7 +383,7 @@ const LiveDictation: React.FC<LiveDictationProps> = ({ onComplete, onBack, onOpe
                         <div className="flex items-center gap-2 mt-1">
                             <select
                                 value={selectedModel}
-                                onChange={(e) => setSelectedModel(e.target.value)}
+                                onChange={(e) => handleManualModelSelect(e.target.value)}
                                 className="bg-white dark:bg-slate-800 border border-emerald-300 dark:border-emerald-700 text-slate-800 dark:text-slate-100 text-sm font-semibold rounded-lg px-2.5 py-1 focus:outline-none focus:ring-2 focus:ring-emerald-500"
                             >
                                 <TieredModelOptgroups models={LIVE_DICTATION_MODELS} />
@@ -279,11 +421,12 @@ const LiveDictation: React.FC<LiveDictationProps> = ({ onComplete, onBack, onOpe
                 <div className="flex items-center justify-center w-full max-w-md mb-6">
                     <button
                         onClick={handleStart}
-                        className="w-full sm:w-auto px-8 flex items-center justify-center gap-2.5 bg-emerald-600 text-white font-bold py-3.5 rounded-xl hover:bg-emerald-700 focus:outline-none focus:ring-4 focus:ring-emerald-300 transition-all shadow-md min-h-[48px] touch-manipulation cursor-pointer text-base"
+                        disabled={isLiveBlockedByBilling}
+                        className="w-full sm:w-auto px-8 flex items-center justify-center gap-2.5 bg-emerald-600 text-white font-bold py-3.5 rounded-xl hover:bg-emerald-700 disabled:bg-slate-400 dark:disabled:bg-slate-700 disabled:cursor-not-allowed focus:outline-none focus:ring-4 focus:ring-emerald-300 transition-all shadow-md min-h-[48px] touch-manipulation cursor-pointer text-base"
                         aria-label="Start Live Session"
                     >
                         <WaveformIcon className="w-6 h-6" />
-                        <span>Start Live Dictation</span>
+                        <span>{isLiveBlockedByBilling ? 'Switch to Free or Paid Google to Start' : 'Start Live Dictation'}</span>
                     </button>
                 </div>
 
@@ -305,7 +448,11 @@ const LiveDictation: React.FC<LiveDictationProps> = ({ onComplete, onBack, onOpe
                 </div>
 
                 <div className="mt-2 text-center text-sm min-h-[20px]">
-                    {error ? <span className="text-red-500 font-medium">{formatLiveStatusForUser(error)}</span> : <span className="text-slate-500 dark:text-slate-400">{formatLiveStatusForUser(status)}</span>}
+                    {(liveGuardError || error) ? (
+                        <span className="text-red-500 font-medium">{liveGuardError || formatLiveStatusForUser(error || '')}</span>
+                    ) : (
+                        <span className="text-slate-500 dark:text-slate-400">{formatLiveStatusForUser(status)}</span>
+                    )}
                 </div>
             </div>
         );
@@ -317,6 +464,7 @@ const LiveDictation: React.FC<LiveDictationProps> = ({ onComplete, onBack, onOpe
             onStopLive={handleStop}
             liveStatus={formatLiveStatusForUser(status)}
             liveError={error ? formatLiveStatusForUser(error) : null}
+            liveRoutingNotice={liveRoutingNotice}
             audioLevel={audioLevel}
             isPausedLive={isPaused}
             findings={findings}
@@ -332,13 +480,15 @@ const LiveDictation: React.FC<LiveDictationProps> = ({ onComplete, onBack, onOpe
             onCustomDocxChange={setCustomDocx}
             onReset={handleSafeBack}
             onOpenMacrosModal={onOpenMacrosModal}
+            onOpenApiKeyModal={onOpenApiKeyModal}
+            onOpenHelpGuide={onOpenHelpGuide}
             audioBlob={null}
             chatHistory={[]}
             isChatting={false}
             onSendMessage={() => {}}
             onSwitchToBatch={() => {}}
-            selectedModel={selectedModel}
-            onModelChange={setSelectedModel}
+            selectedModel={liveActiveModel || selectedModel}
+            onModelChange={handleManualModelSelect}
             onReprocess={() => {}}
             onContinueDictation={async () => {}}
             identifiedErrors={[]}

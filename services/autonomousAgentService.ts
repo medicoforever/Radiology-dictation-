@@ -12,21 +12,31 @@
  * 4. Acoustic Telemetry: Plays success and error audio chimes via Web Audio API.
  */
 
-import { DEFAULT_SELECTED_MODEL, ROBOTICS_QUALITY_DIRECTIVES, getModelQualityTier } from "../constants";
-import { executeWithApiKeyFailover } from "./apiKeyService";
+import { DEFAULT_SELECTED_MODEL, getOptimalTemperature } from "../constants";
+import { executeWithApiKeyFailover, hasUserApiKeys, isPaidDirectActive } from "./apiKeyService";
 import { ALL_RADNITO_TEMPLATES, BuiltInTemplateItem, getTemplateDocxBase64 } from "./builtInTemplates";
 import {
+  FlexProgressUpdate,
   blobToBase64,
   callGenerateContentWithOptimalThinking,
   cleanupUploadedGeminiFiles,
-  executeWithFreeTierModelFallback,
+  executeWithFreeTierModelFallbackMeta,
   getFailoverKeyOptionsForModel,
+  getRoboticsSystemInstructionForModel,
   mergeDictatedFindingsWithTemplate,
   prepareBlobPartDescriptors,
   resolveApiTargetModel,
   resolveBlobDescriptorPartsForAttempt,
+  RoutingProgressUpdate,
   UploadedGeminiFileRef,
 } from "./geminiService";
+import {
+  UpiGatewayError,
+  canUpiGatewayHandleInputs,
+  executeUpiGatewayChatCompletion,
+  getUpiGatewayAudioLimitationReason,
+  isUpiGatewayActive,
+} from "./upiGatewayService";
 import { autoSaveSingleDictation, autoSaveBatchDictations, isDriveConnected, SaveResult } from "./googleDriveService";
 import { generateSingleDictationHTML, generateBatchDictationHTML } from "./htmlGenerator";
 import { downloadFile } from "./docxService";
@@ -88,12 +98,16 @@ export interface AutonomousExecutionPlan {
   vocabularyToCreate?: AutonomousVocabularyCreation[];
   patients: AutonomousPatientItem[];
   rawTranscript?: string;
+  winningModel?: string;
+  requestedModel?: string;
 }
 
 export interface AutonomousExecutionResult {
   success: boolean;
   summary: string;
   totalPatients: number;
+  winningModel?: string;
+  requestedModel?: string;
   singlePatient?: {
     name: string;
     findings: string[];
@@ -347,9 +361,24 @@ export async function parseAutonomousAudioDictation(
   options?: {
     preFilterAudio?: boolean;
     onAudioPrefiltered?: (info: AutonomousAudioPrefilterEvent) => void;
+    onRoutingUpdate?: (update: RoutingProgressUpdate) => void;
+    onModelResolved?: (info: { requestedModel: string; winningModel: string }) => void;
+    onFlexProgress?: (update: FlexProgressUpdate) => void;
+    switchToInstantSignal?: AbortSignal;
   }
 ): Promise<AutonomousExecutionPlan> {
   const targetModel = resolveApiTargetModel(selectedModel);
+  if (isPaidDirectActive() && !hasUserApiKeys()) {
+    throw new Error(
+      "Paid Mode is active, but no Paid Gemini API key is saved yet. Click 'API Keys' to add your Google AI Studio Paid key, or switch back to Free Mode."
+    );
+  }
+  if (isUpiGatewayActive()) {
+    throw new UpiGatewayError(getUpiGatewayAudioLimitationReason(), {
+      status: 400,
+      isNonRetryable: true,
+    });
+  }
   const { filteredInput, stats, compactedAudioBlob } = await filterAudioInputsForModel(audioBlob, {
     enabled: options?.preFilterAudio === true,
   });
@@ -376,7 +405,7 @@ If the doctor mentions assigning any of these files or notes to a patient, set t
   }
 
   try {
-    return await executeWithFreeTierModelFallback(
+    const { result: plan, winningModel } = await executeWithFreeTierModelFallbackMeta(
       targetModel,
       (activeModel, hasMoreFallbackModels) =>
         executeWithApiKeyFailover(
@@ -387,17 +416,20 @@ If the doctor mentions assigning any of these files or notes to a patient, set t
               apiKey,
               uploadedByKey,
             });
-            const roboticsHint = getModelQualityTier(activeModel) === 'medium' ? `\n\n${ROBOTICS_QUALITY_DIRECTIVES}` : '';
-            const promptInstruction = `${AUTONOMOUS_AGENT_SYSTEM_PROMPT}\n${macroContext}\n${attachedFilesManifest}${roboticsHint}\nExecute autonomous orchestration for this audio dictation. Return the structured JSON execution plan now.`;
+            const promptInstruction = `${AUTONOMOUS_AGENT_SYSTEM_PROMPT}\n${macroContext}\n${attachedFilesManifest}\nExecute autonomous orchestration for this audio dictation. Return the structured JSON execution plan now.`;
 
             const responseText = await callGenerateContentWithOptimalThinking({
               client,
               apiKey,
               model: activeModel,
               parts: [...mediaParts, { text: promptInstruction }],
-              temperature: 0.1,
+              systemInstruction: getRoboticsSystemInstructionForModel(activeModel, true),
+              temperature: getOptimalTemperature(activeModel, 0.1),
               responseMimeType: 'application/json',
               taskType: 'reasoning',
+              onFlexProgress: options?.onFlexProgress,
+              onRoutingUpdate: options?.onRoutingUpdate,
+              switchToInstantSignal: options?.switchToInstantSignal,
             });
 
             if (!responseText.trim()) {
@@ -411,16 +443,21 @@ If the doctor mentions assigning any of these files or notes to a patient, set t
               cleanJson = cleanJson.replace(/^```\s*/, '').replace(/```\s*$/, '');
             }
 
-            const plan: AutonomousExecutionPlan = JSON.parse(cleanJson);
-            if (!plan.patients || !Array.isArray(plan.patients)) {
+            const parsedPlan: AutonomousExecutionPlan = JSON.parse(cleanJson);
+            if (!parsedPlan.patients || !Array.isArray(parsedPlan.patients)) {
               throw new Error("Invalid plan structure: 'patients' array is missing.");
             }
 
-            return plan;
+            return parsedPlan;
           },
           { selectedModel: activeModel, ...getFailoverKeyOptionsForModel(activeModel, hasMoreFallbackModels) }
-        )
+        ),
+      { onRoutingUpdate: options?.onRoutingUpdate }
     );
+    plan.winningModel = winningModel;
+    plan.requestedModel = targetModel;
+    options?.onModelResolved?.({ requestedModel: targetModel, winningModel });
+    return plan;
   } finally {
     cleanupUploadedGeminiFiles(uploadedByKey).catch(() => {});
   }
@@ -493,9 +530,31 @@ export async function parseAutonomousFeedbackDictation(
   options?: {
     preFilterAudio?: boolean;
     onAudioPrefiltered?: (info: AutonomousAudioPrefilterEvent) => void;
+    onRoutingUpdate?: (update: RoutingProgressUpdate) => void;
+    onModelResolved?: (info: { requestedModel: string; winningModel: string }) => void;
+    onFlexProgress?: (update: FlexProgressUpdate) => void;
+    switchToInstantSignal?: AbortSignal;
   }
 ): Promise<AutonomousExecutionPlan> {
   const targetModel = resolveApiTargetModel(selectedModel || DEFAULT_SELECTED_MODEL);
+  if (isPaidDirectActive() && !hasUserApiKeys()) {
+    throw new Error(
+      "Paid Mode is active, but no Paid Gemini API key is saved yet. Click 'API Keys' to add your Google AI Studio Paid key, or switch back to Free Mode."
+    );
+  }
+  const hasFeedbackAudio = Boolean(feedbackAudioBlob && feedbackAudioBlob.size > 0);
+  if (isUpiGatewayActive()) {
+    const upiCheck = canUpiGatewayHandleInputs({
+      hasAudio: hasFeedbackAudio,
+      model: targetModel,
+    });
+    if (!upiCheck.supported) {
+      throw new UpiGatewayError(upiCheck.reason || getUpiGatewayAudioLimitationReason(), {
+        status: 400,
+        isNonRetryable: true,
+      });
+    }
+  }
   const macroContext = getMacroPromptContext();
 
   let descriptors: Awaited<ReturnType<typeof prepareBlobPartDescriptors>> = [];
@@ -543,8 +602,52 @@ ${p.findings.map(f => `  * ${f}`).join('\n')}
 ================================================================================
 `;
 
+  const parseFeedbackPlanJson = (responseText: string): AutonomousExecutionPlan => {
+    if (!responseText.trim()) {
+      throw new Error("Autonomous agent returned an empty response for feedback.");
+    }
+    let cleanJson = responseText.trim();
+    if (cleanJson.startsWith('```json')) {
+      cleanJson = cleanJson.replace(/^```json\s*/, '').replace(/```\s*$/, '');
+    } else if (cleanJson.startsWith('```')) {
+      cleanJson = cleanJson.replace(/^```\s*/, '').replace(/```\s*$/, '');
+    }
+    const parsedPlan: AutonomousExecutionPlan = JSON.parse(cleanJson);
+    if (!parsedPlan.patients || !Array.isArray(parsedPlan.patients)) {
+      throw new Error("Invalid plan structure: 'patients' array is missing in feedback response.");
+    }
+    parsedPlan.patients = parsedPlan.patients.map((p, idx) => ({
+      ...p,
+      patientId: p.patientId || previousPlan.patients[idx]?.patientId || `pt_${idx + 1}`,
+      targetMode: p.targetMode || previousPlan.patients[idx]?.targetMode || 'single',
+      findings: (p.findings && p.findings.length > 0) ? p.findings : (previousPlan.patients[idx]?.findings || []),
+    }));
+    return parsedPlan;
+  };
+
+  if (isUpiGatewayActive()) {
+    const promptInstruction = `${AUTONOMOUS_FEEDBACK_SYSTEM_PROMPT}
+${previousContextSummary}
+${macroContext}
+${attachedFilesManifest}
+${feedbackText ? `DOCTOR'S WRITTEN FEEDBACK & MODIFICATION INSTRUCTIONS:\n"""\n${feedbackText.trim()}\n"""\n` : ''}
+Execute feedback modifications now. Return the updated structured JSON execution plan.`;
+    const upiRes = await executeUpiGatewayChatCompletion({
+      model: targetModel,
+      prompt: promptInstruction,
+      systemInstruction: getRoboticsSystemInstructionForModel(targetModel, true),
+      temperature: getOptimalTemperature(targetModel, 0.1),
+      responseMimeType: 'application/json',
+    });
+    const plan = parseFeedbackPlanJson(upiRes.text);
+    plan.winningModel = targetModel;
+    plan.requestedModel = targetModel;
+    options?.onModelResolved?.({ requestedModel: targetModel, winningModel: targetModel });
+    return plan;
+  }
+
   try {
-    return await executeWithFreeTierModelFallback(
+    const { result: plan, winningModel } = await executeWithFreeTierModelFallbackMeta(
       targetModel,
       (activeModel, hasMoreFallbackModels) =>
         executeWithApiKeyFailover(
@@ -557,12 +660,11 @@ ${p.findings.map(f => `  * ${f}`).join('\n')}
                   uploadedByKey,
                 })
               : [];
-            const roboticsHint = getModelQualityTier(activeModel) === 'medium' ? `\n\n${ROBOTICS_QUALITY_DIRECTIVES}` : '';
             const promptInstruction = `${AUTONOMOUS_FEEDBACK_SYSTEM_PROMPT}
 ${previousContextSummary}
 ${macroContext}
 ${attachedFilesManifest}
-${feedbackText ? `DOCTOR'S WRITTEN FEEDBACK & MODIFICATION INSTRUCTIONS:\n"""\n${feedbackText.trim()}\n"""\n` : ''}${roboticsHint}
+${feedbackText ? `DOCTOR'S WRITTEN FEEDBACK & MODIFICATION INSTRUCTIONS:\n"""\n${feedbackText.trim()}\n"""\n` : ''}
 Execute feedback modifications now. Return the updated structured JSON execution plan.`;
 
             const responseText = await callGenerateContentWithOptimalThinking({
@@ -570,39 +672,25 @@ Execute feedback modifications now. Return the updated structured JSON execution
               apiKey,
               model: activeModel,
               parts: [...mediaParts, { text: promptInstruction }],
-              temperature: 0.1,
+              systemInstruction: getRoboticsSystemInstructionForModel(activeModel, true),
+              temperature: getOptimalTemperature(activeModel, 0.1),
               responseMimeType: 'application/json',
               taskType: 'reasoning',
+              onFlexProgress: options?.onFlexProgress,
+              onRoutingUpdate: options?.onRoutingUpdate,
+              switchToInstantSignal: options?.switchToInstantSignal,
             });
 
-            if (!responseText.trim()) {
-              throw new Error("Autonomous agent returned an empty response for feedback.");
-            }
-
-            let cleanJson = responseText.trim();
-            if (cleanJson.startsWith('```json')) {
-              cleanJson = cleanJson.replace(/^```json\s*/, '').replace(/```\s*$/, '');
-            } else if (cleanJson.startsWith('```')) {
-              cleanJson = cleanJson.replace(/^```\s*/, '').replace(/```\s*$/, '');
-            }
-
-            const plan: AutonomousExecutionPlan = JSON.parse(cleanJson);
-            if (!plan.patients || !Array.isArray(plan.patients)) {
-              throw new Error("Invalid plan structure: 'patients' array is missing in feedback response.");
-            }
-
-            plan.patients = plan.patients.map((p, idx) => ({
-              ...p,
-              patientId: p.patientId || previousPlan.patients[idx]?.patientId || `pt_${idx + 1}`,
-              targetMode: p.targetMode || previousPlan.patients[idx]?.targetMode || 'single',
-              findings: (p.findings && p.findings.length > 0) ? p.findings : (previousPlan.patients[idx]?.findings || [])
-            }));
-
-            return plan;
+            return parseFeedbackPlanJson(responseText);
           },
           { selectedModel: activeModel, ...getFailoverKeyOptionsForModel(activeModel, hasMoreFallbackModels) }
-        )
+        ),
+      { onRoutingUpdate: options?.onRoutingUpdate }
     );
+    plan.winningModel = winningModel;
+    plan.requestedModel = targetModel;
+    options?.onModelResolved?.({ requestedModel: targetModel, winningModel });
+    return plan;
   } finally {
     cleanupUploadedGeminiFiles(uploadedByKey).catch(() => {});
   }
@@ -648,8 +736,14 @@ export async function executeAutonomousPlan(
       extraFiles?: File[];
     }>) => void;
     onDriveSaved?: (result: SaveResult) => void;
+    onRoutingUpdate?: (update: RoutingProgressUpdate) => void;
+    onModelResolved?: (info: { requestedModel: string; winningModel: string }) => void;
+    onFlexProgress?: (update: FlexProgressUpdate) => void;
+    switchToInstantSignal?: AbortSignal;
   }
 ): Promise<AutonomousExecutionResult> {
+  const requestedModel = resolveApiTargetModel(plan.requestedModel || context.selectedModel);
+  let resolvedWinningModel = resolveApiTargetModel(plan.winningModel || context.selectedModel);
   try {
     // 0. Spoken Macro & Dictionary Creation (if dictated)
     const macrosCreated: string[] = [];
@@ -716,6 +810,7 @@ export async function executeAutonomousPlan(
       patientId: string;
       name: string;
       findings: string[];
+      selectedModel?: string;
       templateUsed?: string;
       templateIds?: string[];
       customPrompt?: string;
@@ -757,6 +852,7 @@ export async function executeAutonomousPlan(
           let templateUsed: string | undefined = undefined;
           let bpDocx: DocxTemplateData | null = null;
           let bpPrompt = bp.customPrompt || '';
+          let bpModel = resolvedWinningModel;
 
           const rawNameParts = bp.targetTemplateName
             ? bp.targetTemplateName
@@ -831,16 +927,26 @@ export async function executeAutonomousPlan(
             }
 
             try {
-              finalFindings = await mergeDictatedFindingsWithTemplate(
+              const merged = await mergeDictatedFindingsWithTemplate(
                 finalFindings,
                 resolvedTemplates.length === 1 ? resolvedTemplates[0] : resolvedTemplates,
-                context.selectedModel,
+                bpModel,
                 undefined,
                 `${bundle.promptText}\n${effectiveBpDirectives}`.trim(),
                 bpDocx,
                 undefined,
-                bundle.images
+                bundle.images,
+                {
+                  onRoutingUpdate: context.onRoutingUpdate,
+                  onFlexProgress: context.onFlexProgress,
+                  switchToInstantSignal: context.switchToInstantSignal,
+                }
               );
+              finalFindings = merged;
+              if (merged.winningModel) {
+                bpModel = merged.winningModel;
+                resolvedWinningModel = merged.winningModel;
+              }
             } catch (mergeErr) {
               console.warn(`Batch template merge for ${bp.patientName} failed:`, mergeErr);
             }
@@ -859,6 +965,7 @@ export async function executeAutonomousPlan(
             patientId: bp.patientId || `pt_${bpIdx + 1}`,
             name: bp.patientName,
             findings: finalFindings,
+            selectedModel: bpModel,
             templateUsed,
             templateIds: resolvedTemplateIds.length > 0 ? resolvedTemplateIds : explicitIdTokens.length > 0 ? explicitIdTokens : undefined,
             customPrompt: bpPrompt || bp.mergeDirectives || '',
@@ -881,7 +988,7 @@ export async function executeAutonomousPlan(
           audioBlobs: context.audioBlob ? [context.audioBlob] : [],
           compactedAudioBlob: context.compactedAudioBlob ?? null,
           prefilterStats: context.prefilterStats ?? null,
-          selectedModel: context.selectedModel,
+          selectedModel: b.selectedModel || resolvedWinningModel,
           customPrompt: b.customPrompt,
           customDocx: b.customDocx,
           customImages: b.customImages,
@@ -930,10 +1037,17 @@ export async function executeAutonomousPlan(
     // Play pleasant acoustic success chime
     playAutonomousSuccessSound();
 
+    context.onModelResolved?.({
+      requestedModel,
+      winningModel: resolvedWinningModel,
+    });
+
     return {
       success: true,
       summary: plan.summary,
       totalPatients: processedBatches.length,
+      winningModel: resolvedWinningModel,
+      requestedModel,
       singlePatient: null,
       batchPatients: processedBatches.map(b => ({
         patientId: b.patientId,

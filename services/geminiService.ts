@@ -14,10 +14,13 @@ import {
   getFreeTierModelFallbackChain,
   DEFAULT_SELECTED_MODEL,
   GEMINI_FLASH_LITE_MODEL,
-  ROBOTICS_QUALITY_DIRECTIVES,
+  ROBOTICS_SYSTEM_INSTRUCTION,
   getModelDisplayLabel,
   getModelQualityTier,
+  getOptimalTemperature,
   getOptimalThinkingLevel,
+  supportsBatchServiceTier,
+  supportsFlexServiceTier,
   ModelTaskType,
   ReportTemplate,
 } from '../constants';
@@ -25,24 +28,52 @@ import { IdentifiedError } from "../types";
 import { isTableRowFinding } from "./docxService";
 import { expandMacrosInFindings, expandMacrosInSingleText, getMacroPromptContext } from "./macroDictionaryService";
 import {
+  DailyQuotaExhaustedError,
   MODEL_FAILOVER_EVENT,
   ModelFailoverEventDetail,
+  StoredPaidBatchJobMeta,
   emitModelFailoverNotice,
   clearModelTemporarilyUnavailable,
   executeWithApiKeyFailover,
+  getApiKeyFingerprint,
+  getApiKeyTierMode,
   getCandidateKeysForOperation,
   getClientForApiKey,
+  getModelDailyQuotaBlockStatus,
   getModelFallbackPolicy,
   getRandomAIClient,
+  getStoredPaidBatchJob,
   getTotalActiveApiKeyCount,
-  isMediumProsePolishEnabled,
+  hasUserApiKeys,
+  isDailyQuotaExhaustedError,
   isModelLevelServiceUnavailableError,
   isModelTemporarilyUnavailable,
   isNetworkFetchError,
+  isPaidDirectActive,
+  isPaidFlexFallbackToStandardEnabled,
+  isPaidFlexModeEnabled,
   isRetryTopTierAllKeysOn503Enabled,
   isStrictSelectedModelOnlyEnabled,
   markModelTemporarilyUnavailable,
+  maskApiKey,
+  removeStoredPaidBatchJob,
+  resolvePaidKeyByFingerprint,
+  saveStoredPaidBatchJob,
 } from "./apiKeyService";
+import {
+  UPI_GATEWAY_MAX_INLINE_BYTES,
+  UpiGatewayChatMessage,
+  UpiGatewayError,
+  buildGatewayContentFromParts,
+  canUpiGatewayHandleInputs,
+  executeUpiGatewayChatCompletion,
+  getUpiGatewayAudioLimitationReason,
+  getUpiGatewayConfig,
+  getUpiGatewayUnsupportedModelReason,
+  isUpiGatewayActive,
+  isUpiGatewayConfiguredAndActive,
+  isUpiGatewayModelSupported,
+} from "./upiGatewayService";
 import { findTemplateByIdOrNumber } from "./templateStorage";
 import { buildCombinedTemplateBundle, extractTemplateTagIds, mergeTemplateImages, DocxTemplateData as BundleDocxTemplateData } from "./upcomingTemplateService";
 import {
@@ -60,6 +91,7 @@ import {
 
 export {
   MODEL_FAILOVER_EVENT,
+  UpiGatewayError,
   detectAndExtractTemplate,
   emitModelFailoverNotice,
   extractSpokenTemplateDirective,
@@ -68,7 +100,37 @@ export {
   joinMultiPatientFindings,
   splitMultiPatientFindings,
 };
-export type { CustomDocxInput, DetectedTemplateInfo, ModelFailoverEventDetail, PatientReportSegment };
+export type { CustomDocxInput, DetectedTemplateInfo, ModelFailoverEventDetail, PatientReportSegment, StoredPaidBatchJobMeta };
+
+export interface FlexProgressUpdate {
+  stage: 'submitting' | 'polling' | 'fallback_standard' | 'completed';
+  model: string;
+  elapsedSeconds: number;
+  message: string;
+}
+
+export interface RoutingProgressUpdate {
+  requestedModel: string;
+  activeModel: string;
+  fromModel?: string;
+  reason?: ModelFailoverEventDetail['reason'];
+  phase: 'attempting' | 'pre_skipped' | 'failover' | 'completed';
+  userMessage?: string;
+}
+
+export interface ModelFallbackExecutionOptions {
+  abortSignal?: AbortSignal;
+  skipCrossModelFallback?: boolean;
+  onRoutingUpdate?: (update: RoutingProgressUpdate) => void;
+}
+
+export interface TextOperationRoutingOptions {
+  abortSignal?: AbortSignal;
+  onRoutingUpdate?: (update: RoutingProgressUpdate) => void;
+  onModelResolved?: (info: { requestedModel: string; winningModel: string }) => void;
+  onFlexProgress?: (update: FlexProgressUpdate) => void;
+  switchToInstantSignal?: AbortSignal;
+}
 
 export const getAI = (): GoogleGenAI => {
   return getRandomAIClient();
@@ -176,15 +238,21 @@ const responseSchema = {
 
 /**
  * Resolves user/system model aliases to valid, robust Gemini API endpoints.
- * Ensures the exact selected model is strictly preserved.
+ * Migrates legacy `gemini-3.1-pro-preview` / transcription-only aliases to `DEFAULT_SELECTED_MODEL`.
  */
 export function resolveApiTargetModel(model?: string): string {
   if (!model) return DEFAULT_SELECTED_MODEL;
-  // Audio-only transcription models do not support JSON mode / structured schema reasoning
-  if (model === 'gemini-3.5-transcribe' || model === 'gemini-3.5-transcribe-live') {
+  const clean = model.replace(/^models\//, '').trim();
+  if (!clean) return DEFAULT_SELECTED_MODEL;
+  // Legacy migration & audio-only transcription models that do not support JSON mode / schema reasoning
+  if (
+    clean === 'gemini-3.1-pro-preview' ||
+    clean === 'gemini-3.5-transcribe' ||
+    clean === 'gemini-3.5-transcribe-live'
+  ) {
     return DEFAULT_SELECTED_MODEL;
   }
-  return model;
+  return clean;
 }
 
 function getErrorStatusCode(err: any): number | undefined {
@@ -387,6 +455,20 @@ export function sanitizeReportFindings(findings: string[]): string[] {
   return expandMacrosInFindings(groupedResult);
 }
 
+function tryExtractFindingsFromParsed(parsed: any): string[] | null {
+  if (parsed && Array.isArray(parsed.findings)) {
+    return sanitizeReportFindings(
+      parsed.findings.filter((f: any) => typeof f === 'string' && f.trim().length > 0)
+    );
+  }
+  if (Array.isArray(parsed)) {
+    return sanitizeReportFindings(
+      parsed.filter((f: any) => typeof f === 'string' && f.trim().length > 0)
+    );
+  }
+  return null;
+}
+
 /**
  * Robustly parses and extracts an array of finding strings from any model response.
  * Handles direct JSON, Markdown code blocks, nested JSON objects, regex array matches,
@@ -402,13 +484,36 @@ export function extractFindingsFromResponse(rawText?: string | null): string[] {
   const cleaned = text.replace(/^```(?:json)?\s*|```\s*$/g, '').trim();
   try {
     const parsed = JSON.parse(cleaned);
-    if (parsed && Array.isArray(parsed.findings) && parsed.findings.length > 0) {
-      return sanitizeReportFindings(parsed.findings.filter((f: any) => typeof f === 'string' && f.trim().length > 0));
-    }
-    if (Array.isArray(parsed) && parsed.length > 0) {
-      return sanitizeReportFindings(parsed.filter((f: any) => typeof f === 'string' && f.trim().length > 0));
+    const extracted = tryExtractFindingsFromParsed(parsed);
+    if (extracted !== null) {
+      return extracted;
     }
   } catch {}
+
+  // 1b. Fenced JSON block anywhere in response (handles leading/trailing commentary)
+  const fenceMatch = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenceMatch && fenceMatch[1]) {
+    try {
+      const parsed = JSON.parse(fenceMatch[1].trim());
+      const extracted = tryExtractFindingsFromParsed(parsed);
+      if (extracted !== null) {
+        return extracted;
+      }
+    } catch {}
+  }
+
+  // 1c. Outermost JSON object span (safe even if findings strings contain ']')
+  const firstBrace = text.indexOf('{');
+  const lastBrace = text.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    try {
+      const parsed = JSON.parse(text.slice(firstBrace, lastBrace + 1));
+      const extracted = tryExtractFindingsFromParsed(parsed);
+      if (extracted !== null) {
+        return extracted;
+      }
+    } catch {}
+  }
 
   // 2. Regex match for {"findings": [...]}
   const objMatch = text.match(/\{[\s\S]*?"findings"\s*:\s*(\[[\s\S]*?\])[\s\S]*?\}/);
@@ -461,6 +566,27 @@ export function extractErrorsFromResponse(rawText?: string | null): IdentifiedEr
     }
   } catch {}
 
+  const fenceMatch = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenceMatch && fenceMatch[1]) {
+    try {
+      const parsed = JSON.parse(fenceMatch[1].trim());
+      if (parsed && Array.isArray(parsed.errors)) {
+        return parsed.errors as IdentifiedError[];
+      }
+    } catch {}
+  }
+
+  const firstBrace = text.indexOf('{');
+  const lastBrace = text.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    try {
+      const parsed = JSON.parse(text.slice(firstBrace, lastBrace + 1));
+      if (parsed && Array.isArray(parsed.errors)) {
+        return parsed.errors as IdentifiedError[];
+      }
+    } catch {}
+  }
+
   const objMatch = text.match(/\{[\s\S]*?"errors"\s*:\s*(\[[\s\S]*?\])[\s\S]*?\}/);
   if (objMatch && objMatch[1]) {
     try {
@@ -476,6 +602,697 @@ export function extractErrorsFromResponse(rawText?: string | null): IdentifiedEr
 
 export const SAFE_INLINE_MEDIA_BYTES = Math.floor(14.5 * 1024 * 1024);
 const DEFAULT_GENERATE_CONTENT_TIMEOUT_MS = 60_000;
+const FLEX_INTERACTION_TIMEOUT_MS = 15 * 60_000;
+
+export function assertPaidPoolHasKeys(): void {
+  if (isPaidDirectActive() && !hasUserApiKeys()) {
+    throw new Error(
+      "Paid Mode is active, but no Paid Gemini API key is saved yet. Click 'API Keys' to add your Google AI Studio Paid key, or switch back to Free Mode."
+    );
+  }
+}
+
+function estimateBase64ByteLength(rawData: string): number {
+  const trimmed = String(rawData || '').trim();
+  const commaIdx = trimmed.indexOf(',');
+  const b64 = trimmed.startsWith('data:') && commaIdx !== -1 ? trimmed.slice(commaIdx + 1).trim() : trimmed;
+  if (!b64) return 0;
+  let padding = 0;
+  if (b64.endsWith('==')) padding = 2;
+  else if (b64.endsWith('=')) padding = 1;
+  return Math.max(0, Math.floor((b64.length * 3) / 4) - padding);
+}
+
+export function inspectPartsForUpiGateway(parts: any[]): {
+  hasAudio: boolean;
+  hasPdfOrVideo: boolean;
+  hasOversizedAudio: boolean;
+  maxAudioBytes: number;
+  audioMimeTypes: string[];
+} {
+  let hasAudio = false;
+  let hasPdfOrVideo = false;
+  let hasOversizedAudio = false;
+  let maxAudioBytes = 0;
+  const audioMimeTypes: string[] = [];
+  const maxInlineBytes = Math.min(SAFE_INLINE_MEDIA_BYTES, UPI_GATEWAY_MAX_INLINE_BYTES);
+
+  for (const part of parts || []) {
+    if (!part) continue;
+    const rawInlineMime = String(part?.inlineData?.mimeType || '');
+    const inlineMime = rawInlineMime.split(';')[0].trim().toLowerCase();
+    if (inlineMime) {
+      if (inlineMime.startsWith('audio/')) {
+        hasAudio = true;
+        audioMimeTypes.push(rawInlineMime);
+        const bytes = estimateBase64ByteLength(String(part.inlineData?.data || ''));
+        if (bytes > maxAudioBytes) {
+          maxAudioBytes = bytes;
+        }
+        if (bytes === 0 || bytes > maxInlineBytes) {
+          hasOversizedAudio = true;
+        }
+      } else if (inlineMime.startsWith('image/')) {
+        const bytes = estimateBase64ByteLength(String(part.inlineData?.data || ''));
+        if (bytes > maxInlineBytes) {
+          hasPdfOrVideo = true;
+        }
+      } else if (!inlineMime.startsWith('text/')) {
+        hasPdfOrVideo = true;
+      }
+    }
+    if (part?.fileData) {
+      const fileMime = String(part.fileData.mimeType || '').toLowerCase();
+      if (fileMime.startsWith('audio/')) {
+        hasAudio = true;
+        hasOversizedAudio = true;
+      } else {
+        hasPdfOrVideo = true;
+      }
+    }
+  }
+  return { hasAudio, hasPdfOrVideo, hasOversizedAudio, maxAudioBytes, audioMimeTypes };
+}
+
+function validateUpiGatewayBlobDescriptors(
+  descriptors: Array<{ blob: Blob; cleanMime: string; inlineBase64?: string }>,
+  model: string
+): void {
+  let hasAudio = false;
+  let hasPdfOrVideo = false;
+  let hasOversizedAudio = false;
+  let maxAudioBytes = 0;
+  const audioMimeTypes: string[] = [];
+  const maxInlineBytes = Math.min(SAFE_INLINE_MEDIA_BYTES, UPI_GATEWAY_MAX_INLINE_BYTES);
+
+  for (const d of descriptors) {
+    const baseMime = String(d.cleanMime || '').split(';')[0].trim().toLowerCase();
+    if (baseMime.startsWith('audio/')) {
+      hasAudio = true;
+      audioMimeTypes.push(d.cleanMime);
+      const size = d.blob?.size || 0;
+      if (size > maxAudioBytes) {
+        maxAudioBytes = size;
+      }
+      if (d.inlineBase64 === undefined || size > maxInlineBytes) {
+        hasOversizedAudio = true;
+      }
+    } else if (baseMime.startsWith('text/') || baseMime === 'application/json') {
+      continue;
+    } else if (baseMime.startsWith('image/')) {
+      if (d.inlineBase64 === undefined || (d.blob?.size || 0) > maxInlineBytes) {
+        hasPdfOrVideo = true;
+      }
+    } else {
+      hasPdfOrVideo = true;
+    }
+  }
+
+  const upiCheck = canUpiGatewayHandleInputs({
+    hasAudio,
+    hasPdfOrVideo,
+    hasOversizedAudio,
+    audioSizeBytes: maxAudioBytes,
+    audioMimeTypes,
+    model,
+  });
+  if (!upiCheck.supported) {
+    throw new UpiGatewayError(upiCheck.reason || getUpiGatewayAudioLimitationReason(), {
+      status: 400,
+      isNonRetryable: true,
+    });
+  }
+}
+
+function buildDescriptorMediaPartsForUpiGateway(
+  descriptors: Array<{ cleanMime: string; inlineBase64?: string; textPartText?: string }>,
+  textInputPart: { text: string } | null
+): any[] {
+  if (textInputPart) {
+    return [textInputPart];
+  }
+  return descriptors.map((d) =>
+    d.textPartText
+      ? { text: d.textPartText }
+      : { inlineData: { mimeType: d.cleanMime, data: d.inlineBase64! } }
+  );
+}
+
+function decodeBase64Utf8(b64: string): string {
+  try {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    if (typeof TextDecoder !== 'undefined') {
+      return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+    }
+    return bin;
+  } catch {
+    return '';
+  }
+}
+
+export function sanitizePartsForUpiGateway(parts: any[]): any[] {
+  const existingTexts = (parts || [])
+    .filter((p) => typeof p?.text === 'string')
+    .map((p) => p.text)
+    .join('\n');
+  const out: any[] = [];
+  for (const part of parts || []) {
+    if (!part) continue;
+    const rawInlineMime = String(part?.inlineData?.mimeType || '').trim();
+    const inlineMime = rawInlineMime.split(';')[0].trim().toLowerCase();
+    if (inlineMime.startsWith('text/')) {
+      const decoded = part.inlineData?.data ? decodeBase64Utf8(part.inlineData.data).trim() : '';
+      if (decoded && !existingTexts.includes(decoded)) {
+        out.push({ text: decoded });
+      }
+      continue;
+    }
+    if (part.inlineData && (inlineMime.startsWith('audio/') || inlineMime.startsWith('image/'))) {
+      out.push({
+        inlineData: {
+          mimeType: inlineMime,
+          data: part.inlineData.data,
+        },
+      });
+      continue;
+    }
+    out.push(part);
+  }
+  return out;
+}
+
+function toStandardJsonSchema(node: any): any {
+  if (node === null || node === undefined || typeof node !== 'object') {
+    return node;
+  }
+  if (Array.isArray(node)) {
+    return node.map((item) => toStandardJsonSchema(item));
+  }
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(node)) {
+    if (k === 'type' && typeof v === 'string') {
+      const upper = v.toUpperCase();
+      if (
+        upper === 'OBJECT' ||
+        upper === 'ARRAY' ||
+        upper === 'STRING' ||
+        upper === 'INTEGER' ||
+        upper === 'NUMBER' ||
+        upper === 'BOOLEAN'
+      ) {
+        out.type = upper.toLowerCase();
+      } else {
+        out.type = v;
+      }
+    } else {
+      out[k] = toStandardJsonSchema(v);
+    }
+  }
+  return out;
+}
+
+function mapPartsToInteractionsInput(parts: any[]): any[] {
+  const items: any[] = [];
+  for (const part of parts || []) {
+    if (!part) continue;
+    if (typeof part.text === 'string' && part.text.length > 0) {
+      items.push({ type: 'text', text: part.text });
+    } else if (part.inlineData) {
+      const mime = String(part.inlineData.mimeType || 'application/octet-stream');
+      const itemType = mime.startsWith('audio/')
+        ? 'audio'
+        : mime.startsWith('image/')
+        ? 'image'
+        : mime.startsWith('video/')
+        ? 'video'
+        : 'document';
+      items.push({
+        type: itemType,
+        data: part.inlineData.data,
+        mime_type: mime,
+      });
+    } else if (part.fileData) {
+      const mime = String(part.fileData.mimeType || 'application/octet-stream');
+      const itemType = mime.startsWith('audio/')
+        ? 'audio'
+        : mime.startsWith('image/')
+        ? 'image'
+        : mime.startsWith('video/')
+        ? 'video'
+        : 'document';
+      items.push({
+        type: itemType,
+        uri: part.fileData.fileUri,
+        mime_type: mime,
+      });
+    }
+  }
+  return items;
+}
+
+function extractTextFromInteractionPayload(data: any): string {
+  const outputTexts: string[] = [];
+
+  if (typeof data?.output_text === 'string' && data.output_text.trim()) {
+    outputTexts.push(data.output_text.trim());
+  }
+
+  if (Array.isArray(data?.outputs)) {
+    for (const out of data.outputs) {
+      if (!out || out?.type === 'thought') continue;
+      if (typeof out?.text === 'string' && out.text.trim()) {
+        outputTexts.push(out.text);
+      } else if (Array.isArray(out?.content)) {
+        for (const c of out.content) {
+          if (c && c?.type !== 'thought' && typeof c?.text === 'string') {
+            outputTexts.push(c.text);
+          }
+        }
+      }
+    }
+  }
+
+  if (outputTexts.length === 0 && Array.isArray(data?.steps)) {
+    for (const step of data.steps) {
+      if (!step || (step.type !== 'model_output' && step.type !== 'text')) continue;
+      if (typeof step.text === 'string' && step.text.trim()) {
+        outputTexts.push(step.text);
+      } else if (Array.isArray(step.content)) {
+        for (const c of step.content) {
+          if (c && c?.type !== 'thought' && typeof c?.text === 'string') {
+            outputTexts.push(c.text);
+          }
+        }
+      }
+    }
+  }
+
+  if (outputTexts.length === 0 && Array.isArray(data?.candidates?.[0]?.content?.parts)) {
+    for (const p of data.candidates[0].content.parts) {
+      if (p && !p.thought && typeof p.text === 'string') {
+        outputTexts.push(p.text);
+      }
+    }
+  }
+
+  return outputTexts.join('').trim();
+}
+
+function deleteInteractionBestEffort(interactionId: string | undefined, apiKey: string): void {
+  if (!interactionId || !apiKey || typeof fetch !== 'function') return;
+  try {
+    Promise.resolve(
+      fetch(
+        `https://generativelanguage.googleapis.com/v1beta/interactions/${encodeURIComponent(interactionId)}`,
+        {
+          method: 'DELETE',
+          headers: { 'x-goog-api-key': apiKey },
+          keepalive: true,
+        }
+      )
+    ).catch(() => {});
+  } catch {
+    // Non-blocking best-effort cleanup to avoid 55-day server retention
+  }
+}
+
+/**
+ * Calls Gemini Interactions API (`POST /v1beta/interactions`) with Paid 50% Off Flex (`service_tier: 'flex'`,
+ * `background: true`), polling every 2s via `GET /v1beta/interactions/${id}` with `onFlexProgress` updates,
+ * best-effort `DELETE` cleanup, and optional automatic fallback to `:generateContent` Standard Paid Mode.
+ * Never sends `Api-Revision` header (blocked by browser CORS preflight).
+ */
+export async function callInteractionsWithFlex(params: {
+  client?: GoogleGenAI;
+  apiKey?: string;
+  model: string;
+  parts: any[];
+  systemInstruction?: string;
+  temperature?: number;
+  responseMimeType?: string;
+  responseSchema?: any;
+  abortSignal?: AbortSignal;
+  switchToInstantSignal?: AbortSignal;
+  taskType?: ModelTaskType;
+  pollIntervalMs?: number;
+  timeoutMs?: number;
+  onFlexProgress?: (update: FlexProgressUpdate) => void;
+  onRoutingUpdate?: (update: RoutingProgressUpdate) => void;
+}): Promise<string> {
+  const {
+    client,
+    apiKey,
+    model,
+    parts,
+    systemInstruction,
+    temperature = 0.1,
+    responseMimeType,
+    responseSchema: schema,
+    abortSignal,
+    switchToInstantSignal,
+    taskType = 'transcription',
+    pollIntervalMs = 2000,
+    timeoutMs = FLEX_INTERACTION_TIMEOUT_MS,
+    onFlexProgress,
+    onRoutingUpdate,
+  } = params;
+
+  const cleanModel = resolveApiTargetModel(model);
+  const modelLabel = getModelDisplayLabel(cleanModel);
+  const effectiveTemperature = getOptimalTemperature(cleanModel, temperature);
+  const thinkingLevel = getOptimalThinkingLevel(cleanModel, taskType);
+  const startedAt = Date.now();
+  const getElapsed = () => Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+
+  const isSwitchToInstant = () =>
+    Boolean(switchToInstantSignal?.aborted) ||
+    (Boolean(abortSignal?.aborted) && (abortSignal as any)?.reason === 'switch_to_instant');
+  const isHardAbort = () => Boolean(abortSignal?.aborted) && !isSwitchToInstant();
+
+  const runStandardFallback = async (): Promise<string> => {
+    const standardRes = await callGenerateContentRawWithOptimalThinking({
+      client,
+      apiKey,
+      model: cleanModel,
+      parts,
+      systemInstruction,
+      temperature: effectiveTemperature,
+      responseMimeType,
+      responseSchema: schema,
+      abortSignal: isSwitchToInstant() && abortSignal?.aborted ? undefined : abortSignal,
+      taskType,
+      disableFlex: true,
+    });
+    return standardRes.text;
+  };
+
+  if (isHardAbort()) {
+    throw new DOMException('Aborted by user', 'AbortError');
+  }
+
+  if (!supportsFlexServiceTier(cleanModel)) {
+    const unsupportedMsg = `${modelLabel} does not support 50% Flex — running Standard Paid Mode`;
+    onFlexProgress?.({
+      stage: 'fallback_standard',
+      model: cleanModel,
+      elapsedSeconds: 0,
+      message: unsupportedMsg,
+    });
+    onRoutingUpdate?.({
+      requestedModel: cleanModel,
+      activeModel: cleanModel,
+      phase: 'attempting',
+      userMessage: unsupportedMsg,
+    });
+    return await runStandardFallback();
+  }
+
+  if (isSwitchToInstant()) {
+    const switchMsg = 'Switched to Instant Paid Mode';
+    onFlexProgress?.({
+      stage: 'fallback_standard',
+      model: cleanModel,
+      elapsedSeconds: getElapsed(),
+      message: switchMsg,
+    });
+    onRoutingUpdate?.({
+      requestedModel: cleanModel,
+      activeModel: cleanModel,
+      phase: 'attempting',
+      userMessage: switchMsg,
+    });
+    return await runStandardFallback();
+  }
+
+  if (!apiKey) {
+    throw new Error(
+      "Paid Mode is active, but no Paid Gemini API key is saved yet. Click 'API Keys' to add your Google AI Studio Paid key, or switch back to Free Mode."
+    );
+  }
+
+  const buildRequestBody = (includeThinking: boolean): Record<string, any> => {
+    const generationConfig: Record<string, any> = { temperature: effectiveTemperature };
+    if (includeThinking && thinkingLevel) {
+      generationConfig.thinking_level = thinkingLevel;
+    }
+
+    const requestBody: Record<string, any> = {
+      model: cleanModel,
+      input: mapPartsToInteractionsInput(parts),
+      service_tier: 'flex',
+      background: true,
+      generation_config: generationConfig,
+    };
+    if (systemInstruction) {
+      requestBody.system_instruction = systemInstruction;
+    }
+    if (schema) {
+      requestBody.response_format = {
+        type: 'text',
+        mime_type: responseMimeType || 'application/json',
+        schema: toStandardJsonSchema(schema),
+      };
+    } else if (responseMimeType === 'application/json') {
+      requestBody.response_format = {
+        type: 'text',
+        mime_type: 'application/json',
+      };
+    }
+    return requestBody;
+  };
+
+  const flexController = new AbortController();
+  const forwardAbort = () => flexController.abort();
+  abortSignal?.addEventListener('abort', forwardAbort, { once: true });
+  switchToInstantSignal?.addEventListener('abort', forwardAbort, { once: true });
+
+  const deadline = Date.now() + timeoutMs;
+  let interactionId: string | undefined;
+
+  const submitInteraction = async (includeThinking: boolean): Promise<any> => {
+    const res = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+      method: 'POST',
+      headers: {
+        'x-goog-api-key': apiKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(buildRequestBody(includeThinking)),
+      signal: flexController.signal,
+    });
+    if (!res.ok) {
+      throw await buildGeminiHttpError(res, 'Interactions Flex');
+    }
+    return await res.json();
+  };
+
+  try {
+    onFlexProgress?.({
+      stage: 'submitting',
+      model: cleanModel,
+      elapsedSeconds: 0,
+      message: `Submitting to 50% Off Flex (${modelLabel})...`,
+    });
+
+    let interaction: any;
+    try {
+      interaction = await submitInteraction(Boolean(thinkingLevel));
+    } catch (submitErr: any) {
+      if (submitErr?.name === 'AbortError' || isHardAbort() || isSwitchToInstant()) {
+        throw submitErr;
+      }
+      const submitMsg = (submitErr instanceof Error ? submitErr.message : String(submitErr)).toLowerCase();
+      if (
+        thinkingLevel &&
+        getErrorStatusCode(submitErr) === 400 &&
+        (submitMsg.includes('thinking') || submitMsg.includes('thinking_level'))
+      ) {
+        interaction = await submitInteraction(false);
+      } else {
+        throw submitErr;
+      }
+    }
+
+    interactionId = interaction?.id;
+    let status = String(interaction?.status || 'completed').toLowerCase();
+
+    while (
+      interactionId &&
+      (status === 'in_progress' ||
+        status === 'queued' ||
+        status === 'pending' ||
+        status === 'running' ||
+        status === 'requires_action')
+    ) {
+      if (isHardAbort()) {
+        throw new DOMException('Aborted by user', 'AbortError');
+      }
+      if (isSwitchToInstant()) {
+        break;
+      }
+      if (Date.now() >= deadline) {
+        const timeoutErr: any = new Error('Paid Flex interaction timed out after 15 minutes');
+        timeoutErr.status = 504;
+        throw timeoutErr;
+      }
+
+      const elapsed = getElapsed();
+      onFlexProgress?.({
+        stage: 'polling',
+        model: cleanModel,
+        elapsedSeconds: elapsed,
+        message: `Half-Price Flex Mode is processing your report (${modelLabel})... Elapsed: ${elapsed}s`,
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, pollIntervalMs);
+        const onSignalAbort = () => {
+          clearTimeout(timer);
+          if (isSwitchToInstant()) {
+            resolve();
+          } else {
+            reject(new DOMException('Aborted by user', 'AbortError'));
+          }
+        };
+        if (flexController.signal.aborted) {
+          onSignalAbort();
+          return;
+        }
+        flexController.signal.addEventListener('abort', onSignalAbort, { once: true });
+      });
+
+      if (isHardAbort()) {
+        throw new DOMException('Aborted by user', 'AbortError');
+      }
+      if (isSwitchToInstant()) {
+        break;
+      }
+
+      const pollRes = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/interactions/${encodeURIComponent(interactionId)}`,
+        {
+          method: 'GET',
+          headers: { 'x-goog-api-key': apiKey },
+          signal: flexController.signal,
+        }
+      );
+      if (!pollRes.ok) {
+        throw await buildGeminiHttpError(pollRes, 'Interactions Flex poll');
+      }
+      interaction = await pollRes.json();
+      status = String(interaction?.status || '').toLowerCase();
+    }
+
+    if (isSwitchToInstant()) {
+      deleteInteractionBestEffort(interactionId, apiKey);
+      const switchMsg = 'Flex queue was busy — automatically switched to Instant Paid Mode';
+      onFlexProgress?.({
+        stage: 'fallback_standard',
+        model: cleanModel,
+        elapsedSeconds: getElapsed(),
+        message: switchMsg,
+      });
+      onRoutingUpdate?.({
+        requestedModel: cleanModel,
+        activeModel: cleanModel,
+        phase: 'attempting',
+        userMessage: switchMsg,
+      });
+      return await runStandardFallback();
+    }
+
+    if (status === 'failed' || status === 'cancelled' || status === 'expired') {
+      deleteInteractionBestEffort(interactionId, apiKey);
+      const errMsg = interaction?.error?.message || `Flex interaction ended with status: ${status}`;
+      const err: any = new Error(errMsg);
+      err.status = interaction?.error?.code === 429 ? 429 : 503;
+      throw err;
+    }
+
+    const text = extractTextFromInteractionPayload(interaction);
+    deleteInteractionBestEffort(interactionId, apiKey);
+
+    if (text) {
+      const doneElapsed = getElapsed();
+      onFlexProgress?.({
+        stage: 'completed',
+        model: cleanModel,
+        elapsedSeconds: doneElapsed,
+        message: `Completed with 50% Off Flex (${modelLabel}) in ${doneElapsed}s.`,
+      });
+      return text;
+    }
+    throw new Error('Flex interaction completed without text output.');
+  } catch (err: any) {
+    deleteInteractionBestEffort(interactionId, apiKey);
+
+    if (isSwitchToInstant()) {
+      const switchMsg = 'Flex queue was busy — automatically switched to Instant Paid Mode';
+      onFlexProgress?.({
+        stage: 'fallback_standard',
+        model: cleanModel,
+        elapsedSeconds: getElapsed(),
+        message: switchMsg,
+      });
+      onRoutingUpdate?.({
+        requestedModel: cleanModel,
+        activeModel: cleanModel,
+        phase: 'attempting',
+        userMessage: switchMsg,
+      });
+      return await runStandardFallback();
+    }
+
+    if (err?.name === 'AbortError' || isHardAbort()) {
+      throw err;
+    }
+
+    const status = getErrorStatusCode(err);
+    if (status === 401 || status === 402 || status === 403 || isNonRetryableMediaError(err)) {
+      if (err && typeof err === 'object') {
+        err.isNonRetryable = status === 402 || isNonRetryableMediaError(err);
+      }
+      throw err;
+    }
+
+    const isFlexShedOrUnsupported =
+      isQuotaOrRateLimitExceededError(err) ||
+      isModelLevelServiceUnavailableError(err) ||
+      isNetworkFetchError(err) ||
+      status === 400 ||
+      status === 404 ||
+      status === 500 ||
+      status === 502 ||
+      status === 503 ||
+      status === 504;
+
+    if (isPaidFlexFallbackToStandardEnabled() && isFlexShedOrUnsupported) {
+      const fallbackMsg = 'Flex queue was busy — automatically switched to Instant Paid Mode';
+      console.warn(`[Paid Flex] ${modelLabel} Flex shed/failed (${err?.message || err}); switching to Instant Paid Mode...`);
+      onFlexProgress?.({
+        stage: 'fallback_standard',
+        model: cleanModel,
+        elapsedSeconds: getElapsed(),
+        message: fallbackMsg,
+      });
+      onRoutingUpdate?.({
+        requestedModel: cleanModel,
+        activeModel: cleanModel,
+        phase: 'attempting',
+        userMessage: fallbackMsg,
+      });
+      return await runStandardFallback();
+    }
+
+    throw err;
+  } finally {
+    abortSignal?.removeEventListener('abort', forwardAbort);
+    switchToInstantSignal?.removeEventListener('abort', forwardAbort);
+  }
+}
 
 export interface UploadedGeminiFileRef {
   name: string;
@@ -493,8 +1310,22 @@ export interface BlobContentPartDescriptor {
   inlineBase64?: string;
 }
 
+async function buildGeminiHttpError(res: Response, fallbackPrefix: string): Promise<any> {
+  const errBody = await res.json().catch(() => ({}));
+  const msg = errBody?.error?.message || `${fallbackPrefix} HTTP ${res.status}: ${res.statusText}`;
+  const err: any = new Error(msg);
+  err.status = res.status;
+  err.statusText = res.statusText;
+  if (errBody?.error?.status) err.errorStatus = errBody.error.status;
+  if (errBody?.error?.details) err.details = errBody.error.details;
+  const retryAfter = res.headers?.get?.('retry-after');
+  if (retryAfter) err.retryAfterHeader = retryAfter;
+  return err;
+}
+
 function isQuotaOrRateLimitExceededError(err: any): boolean {
   if (!err) return false;
+  if (err?.isDailyQuotaExhausted === true || isDailyQuotaExhaustedError(err)) return true;
   if (getErrorStatusCode(err) === 429) return true;
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
   return (
@@ -507,14 +1338,20 @@ function isQuotaOrRateLimitExceededError(err: any): boolean {
 
 function findHealthyFailoverTarget(chain: string[], fromIndex: number): string | null {
   if (fromIndex >= chain.length - 1) return null;
-  return chain.slice(fromIndex + 1).find((m) => !isModelTemporarilyUnavailable(m)) || null;
+  return (
+    chain.slice(fromIndex + 1).find((m) => {
+      if (isModelTemporarilyUnavailable(m)) return false;
+      const dailyStatus = getModelDailyQuotaBlockStatus(m);
+      return !dailyStatus.allKeysBlocked;
+    }) || null
+  );
 }
 
-function withRoboticsDirectivesForModel(parts: any[], model: string, enabled = true): any[] {
+export function getRoboticsSystemInstructionForModel(model: string, enabled = true): string | undefined {
   if (!enabled || getModelQualityTier(model) !== 'medium') {
-    return parts;
+    return undefined;
   }
-  return [...parts, { text: `\n\n${ROBOTICS_QUALITY_DIRECTIVES}` }];
+  return ROBOTICS_SYSTEM_INSTRUCTION;
 }
 
 function buildCombinedAbortController(
@@ -569,7 +1406,8 @@ function extractTextAndGroundingFromGenerateContent(data: any): { text: string; 
 }
 
 /**
- * Invokes Gemini `generateContent` over direct REST `fetch()` with calibrated
+ * Invokes Gemini `generateContent` over direct REST `fetch()` (or Paid 50% Off Flex
+ * `/v1beta/interactions` when Paid Flex mode is enabled for eligible models) with calibrated
  * `thinkingConfig.thinkingLevel`, `thought: true` part filtering, 60s AbortController timeout,
  * and automatic 400 retry without `thinkingConfig`.
  */
@@ -585,8 +1423,12 @@ export async function callGenerateContentRawWithOptimalThinking(params: {
   responseMimeType?: string;
   responseSchema?: any;
   abortSignal?: AbortSignal;
+  switchToInstantSignal?: AbortSignal;
   taskType?: ModelTaskType;
   timeoutMs?: number;
+  onFlexProgress?: (update: FlexProgressUpdate) => void;
+  onRoutingUpdate?: (update: RoutingProgressUpdate) => void;
+  disableFlex?: boolean;
 }): Promise<{ text: string; groundingChunks?: any[] }> {
   const {
     client,
@@ -600,27 +1442,68 @@ export async function callGenerateContentRawWithOptimalThinking(params: {
     responseMimeType,
     responseSchema: schema,
     abortSignal,
+    switchToInstantSignal,
     taskType = 'transcription',
     timeoutMs = DEFAULT_GENERATE_CONTENT_TIMEOUT_MS,
+    onFlexProgress,
+    onRoutingUpdate,
+    disableFlex,
   } = params;
 
-  if (abortSignal?.aborted) {
+  if (abortSignal?.aborted && (abortSignal as any)?.reason !== 'switch_to_instant') {
     throw new DOMException('Aborted by user', 'AbortError');
   }
 
-  const thinkingLevel = getOptimalThinkingLevel(model, taskType);
+  const cleanModel = resolveApiTargetModel(model);
+  const effectiveTemperature = getOptimalTemperature(cleanModel, temperature);
+  const thinkingLevel = getOptimalThinkingLevel(cleanModel, taskType);
+
+  const canRouteViaFlex =
+    !disableFlex &&
+    typeof fetch === 'function' &&
+    Boolean(apiKey) &&
+    isPaidDirectActive() &&
+    isPaidFlexModeEnabled() &&
+    taskType !== 'live_chunk' &&
+    (!tools || tools.length === 0) &&
+    (!contents || contents.length <= 1);
+
+  if (canRouteViaFlex) {
+    const flexParts =
+      parts && parts.length > 0
+        ? parts
+        : Array.isArray(contents?.[0]?.parts)
+        ? contents[0].parts
+        : [];
+    const text = await callInteractionsWithFlex({
+      client,
+      apiKey,
+      model: cleanModel,
+      parts: flexParts,
+      systemInstruction,
+      temperature: effectiveTemperature,
+      responseMimeType,
+      responseSchema: schema,
+      abortSignal,
+      switchToInstantSignal,
+      taskType,
+      onFlexProgress,
+      onRoutingUpdate,
+    });
+    return { text };
+  }
 
   if (typeof fetch !== 'function' || !apiKey) {
     if (!client) {
       throw new Error('Gemini API client or API key is missing.');
     }
-    const config: Record<string, any> = { temperature };
+    const config: Record<string, any> = { temperature: effectiveTemperature };
     if (responseMimeType) config.responseMimeType = responseMimeType;
     if (schema) config.responseSchema = schema;
     if (systemInstruction) config.systemInstruction = systemInstruction;
     if (tools && tools.length > 0) config.tools = tools;
     const response: GenerateContentResponse = await client.models.generateContent({
-      model,
+      model: cleanModel,
       contents: contents || { parts },
       config,
     });
@@ -631,7 +1514,7 @@ export async function callGenerateContentRawWithOptimalThinking(params: {
   }
 
   const sendRest = async (includeThinking: boolean): Promise<{ text: string; groundingChunks?: any[] }> => {
-    const generationConfig: Record<string, any> = { temperature };
+    const generationConfig: Record<string, any> = { temperature: effectiveTemperature };
     if (responseMimeType) generationConfig.responseMimeType = responseMimeType;
     if (schema) generationConfig.responseSchema = schema;
     if (includeThinking && thinkingLevel) {
@@ -651,7 +1534,7 @@ export async function callGenerateContentRawWithOptimalThinking(params: {
 
     const { controller, didTimeout, cleanup } = buildCombinedAbortController(abortSignal, timeoutMs);
     try {
-      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanModel)}:generateContent`;
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: {
@@ -663,11 +1546,7 @@ export async function callGenerateContentRawWithOptimalThinking(params: {
       });
 
       if (!res.ok) {
-        const errBody = await res.json().catch(() => ({}));
-        const msg = errBody?.error?.message || `Gemini API HTTP ${res.status}: ${res.statusText}`;
-        const err: any = new Error(msg);
-        err.status = res.status;
-        throw err;
+        throw await buildGeminiHttpError(res, 'Gemini API');
       }
 
       const data = await res.json();
@@ -694,7 +1573,7 @@ export async function callGenerateContentRawWithOptimalThinking(params: {
       getErrorStatusCode(err) === 400 &&
       (msg.includes('thinking') || msg.includes('thinkinglevel'))
     ) {
-      console.warn(`[Gemini API] Model ${model} rejected thinkingLevel="${thinkingLevel}"; retrying without thinkingConfig...`);
+      console.warn(`[Gemini API] Model ${cleanModel} rejected thinkingLevel="${thinkingLevel}"; retrying without thinkingConfig...`);
       return await sendRest(false);
     }
     throw err;
@@ -713,8 +1592,12 @@ export async function callGenerateContentWithOptimalThinking(params: {
   responseMimeType?: string;
   responseSchema?: any;
   abortSignal?: AbortSignal;
+  switchToInstantSignal?: AbortSignal;
   taskType?: ModelTaskType;
   timeoutMs?: number;
+  onFlexProgress?: (update: FlexProgressUpdate) => void;
+  onRoutingUpdate?: (update: RoutingProgressUpdate) => void;
+  disableFlex?: boolean;
 }): Promise<string> {
   const res = await callGenerateContentRawWithOptimalThinking(params);
   return res.text;
@@ -808,10 +1691,7 @@ export async function uploadBlobViaFilesApi(
   });
 
   if (!startRes.ok) {
-    const errBody = await startRes.json().catch(() => ({}));
-    const err: any = new Error(errBody?.error?.message || `Files API upload start HTTP ${startRes.status}`);
-    err.status = startRes.status;
-    throw err;
+    throw await buildGeminiHttpError(startRes, 'Files API upload start');
   }
 
   const uploadUrl =
@@ -834,10 +1714,7 @@ export async function uploadBlobViaFilesApi(
   });
 
   if (!uploadRes.ok) {
-    const errBody = await uploadRes.json().catch(() => ({}));
-    const err: any = new Error(errBody?.error?.message || `Files API upload transfer HTTP ${uploadRes.status}`);
-    err.status = uploadRes.status;
-    throw err;
+    throw await buildGeminiHttpError(uploadRes, 'Files API upload transfer');
   }
 
   const payload = await uploadRes.json();
@@ -871,10 +1748,7 @@ export async function waitForUploadedFileActive(
       signal: abortSignal,
     });
     if (!res.ok) {
-      const errBody = await res.json().catch(() => ({}));
-      const err: any = new Error(errBody?.error?.message || `Files API status HTTP ${res.status}`);
-      err.status = res.status;
-      throw err;
+      throw await buildGeminiHttpError(res, 'Files API status');
     }
     const payload = await res.json();
     current = payload?.file || payload;
@@ -1016,7 +1890,7 @@ export async function cleanupUploadedGeminiFiles(
 export async function executeWithFreeTierModelFallbackMeta<T>(
   selectedModel: string,
   runForModel: (targetModelName: string, hasMoreFallbackModels?: boolean) => Promise<T>,
-  options?: { abortSignal?: AbortSignal; skipCrossModelFallback?: boolean }
+  options?: ModelFallbackExecutionOptions
 ): Promise<{ result: T; winningModel: string }> {
   const resolvedPrimary = resolveApiTargetModel(selectedModel);
   const policy = getModelFallbackPolicy();
@@ -1027,7 +1901,8 @@ export async function executeWithFreeTierModelFallbackMeta<T>(
     : getFreeTierModelFallbackChain(resolvedPrimary, policy);
 
   let lastErr: any = null;
-  let notifiedPreSkip = false;
+  let lastAnnouncedModel = resolvedPrimary;
+  let sawNonDailyError = false;
 
   for (let i = 0; i < chain.length; i++) {
     const modelName = chain[i];
@@ -1036,78 +1911,208 @@ export async function executeWithFreeTierModelFallbackMeta<T>(
     }
 
     const hasMoreFallbackModels = i < chain.length - 1;
+    const dailyStatus = getModelDailyQuotaBlockStatus(modelName);
+
+    if (dailyStatus.allKeysBlocked) {
+      const nextRunnableTarget = !strictOnly && hasMoreFallbackModels
+        ? findHealthyFailoverTarget(chain, i) ||
+          chain.slice(i + 1).find((m) => !getModelDailyQuotaBlockStatus(m).allKeysBlocked) ||
+          null
+        : null;
+
+      if (nextRunnableTarget) {
+        if (lastAnnouncedModel !== nextRunnableTarget) {
+          const userMessage = `${getModelDisplayLabel(lastAnnouncedModel)} reached its daily limit until 1:30 PM IST — skipped to ${getModelDisplayLabel(nextRunnableTarget)}.`;
+          emitModelFailoverNotice({
+            fromModel: lastAnnouncedModel,
+            toModel: nextRunnableTarget,
+            reason: 'rpd_ledger',
+            userMessage,
+          });
+          options?.onRoutingUpdate?.({
+            requestedModel: resolvedPrimary,
+            activeModel: nextRunnableTarget,
+            fromModel: lastAnnouncedModel,
+            reason: 'rpd_ledger',
+            phase: 'pre_skipped',
+            userMessage,
+          });
+          lastAnnouncedModel = nextRunnableTarget;
+        }
+        continue;
+      }
+
+      // Fast-fail with 0 wasted API calls when every remaining model is blocked in the daily RPD ledger
+      const chainLabels = chain.map(getModelDisplayLabel).join(' → ');
+      if (userStrictOnly) {
+        throw new DailyQuotaExhaustedError(
+          `${getModelDisplayLabel(resolvedPrimary)} reached its daily quota across all ${dailyStatus.totalActiveKeys} active API key(s) until 1:30 PM IST while "Selected Model Only" is enabled. Switch Backup Model Routing to "Auto (Top + Backup)" or add another API key.`,
+          {
+            poolModel: dailyStatus.poolModel,
+            resetAt: dailyStatus.earliestResetAt ?? Date.now() + 60_000,
+            triedKeysCount: 0,
+          }
+        );
+      }
+      if (!strictOnly) {
+        if (sawNonDailyError && lastErr) {
+          const mixedErr: any = new Error(
+            `All available models (${chainLabels}) are currently busy or reached their daily quota until 1:30 PM IST. Please try again shortly or add another API key.`
+          );
+          mixedErr.status = getErrorStatusCode(lastErr) ?? 429;
+          throw mixedErr;
+        }
+        throw new DailyQuotaExhaustedError(
+          `All available models (${chainLabels}) reached their daily quota across active keys until 1:30 PM IST.`,
+          {
+            poolModel: dailyStatus.poolModel,
+            resetAt: dailyStatus.earliestResetAt ?? Date.now() + 60_000,
+            triedKeysCount: 0,
+          }
+        );
+      }
+      throw new DailyQuotaExhaustedError(
+        `${getModelDisplayLabel(modelName)} reached its daily quota across active keys until 1:30 PM IST.`,
+        {
+          poolModel: dailyStatus.poolModel,
+          resetAt: dailyStatus.earliestResetAt ?? Date.now() + 60_000,
+          triedKeysCount: 0,
+        }
+      );
+    }
+
     if (!strictOnly && hasMoreFallbackModels && isModelTemporarilyUnavailable(modelName)) {
       const healthyTarget = findHealthyFailoverTarget(chain, i);
       if (healthyTarget) {
-        if (!notifiedPreSkip) {
-          notifiedPreSkip = true;
+        if (lastAnnouncedModel !== healthyTarget) {
+          const userMessage = `${getModelDisplayLabel(lastAnnouncedModel)} is temporarily paused while busy — switched to ${getModelDisplayLabel(healthyTarget)}.`;
           emitModelFailoverNotice({
-            fromModel: resolvedPrimary,
+            fromModel: lastAnnouncedModel,
             toModel: healthyTarget,
             reason: 'service_unavailable',
+            userMessage,
           });
+          options?.onRoutingUpdate?.({
+            requestedModel: resolvedPrimary,
+            activeModel: healthyTarget,
+            fromModel: lastAnnouncedModel,
+            reason: 'service_unavailable',
+            phase: 'pre_skipped',
+            userMessage,
+          });
+          lastAnnouncedModel = healthyTarget;
         }
         continue;
       }
     }
 
     try {
+      options?.onRoutingUpdate?.({
+        requestedModel: resolvedPrimary,
+        activeModel: modelName,
+        ...(modelName !== resolvedPrimary ? { fromModel: resolvedPrimary } : {}),
+        phase: 'attempting',
+        userMessage: `Analyzing with ${getModelDisplayLabel(modelName)}...`,
+      });
       const result = await runForModel(modelName, hasMoreFallbackModels);
       clearModelTemporarilyUnavailable(modelName);
+      options?.onRoutingUpdate?.({
+        requestedModel: resolvedPrimary,
+        activeModel: modelName,
+        ...(modelName !== resolvedPrimary ? { fromModel: resolvedPrimary } : {}),
+        phase: 'completed',
+        userMessage: `Completed with ${getModelDisplayLabel(modelName)}.`,
+      });
       return { result, winningModel: modelName };
     } catch (err: any) {
       if (err?.name === 'AbortError' || options?.abortSignal?.aborted) {
         throw err;
       }
       lastErr = err;
-      const isQuotaErr = isQuotaOrRateLimitExceededError(err);
-      const isUnavailableErr = isModelLevelServiceUnavailableError(err);
+      const isDailyQuotaErr = err?.isDailyQuotaExhausted === true || isDailyQuotaExhaustedError(err);
+      const isQuotaErr = isDailyQuotaErr || isQuotaOrRateLimitExceededError(err);
+      const isUnavailableErr = !isDailyQuotaErr && isModelLevelServiceUnavailableError(err);
       const isNetworkErr = isNetworkFetchError(err);
+      if (!isDailyQuotaErr) {
+        sawNonDailyError = true;
+      }
       if (isUnavailableErr && !isModelTemporarilyUnavailable(modelName)) {
         markModelTemporarilyUnavailable(modelName);
       }
       const isFailoverTrigger = isQuotaErr || isUnavailableErr || isNetworkErr;
 
-      if (hasMoreFallbackModels && isFailoverTrigger) {
-        const nextModel = chain[i + 1];
-        const reason: ModelFailoverEventDetail['reason'] = isQuotaErr
+      const nextRunnableTarget =
+        !strictOnly && hasMoreFallbackModels && isFailoverTrigger
+          ? findHealthyFailoverTarget(chain, i) ||
+            chain.slice(i + 1).find((m) => !getModelDailyQuotaBlockStatus(m).allKeysBlocked) ||
+            null
+          : null;
+
+      if (nextRunnableTarget && isFailoverTrigger) {
+        const reason: ModelFailoverEventDetail['reason'] = isDailyQuotaErr
+          ? 'rpd_ledger'
+          : isQuotaErr
           ? 'rate_limit'
           : isNetworkErr
           ? 'network_error'
           : 'service_unavailable';
+        const userMessage =
+          reason === 'rpd_ledger'
+            ? `${getModelDisplayLabel(modelName)} reached its daily limit until 1:30 PM IST — switched to ${getModelDisplayLabel(nextRunnableTarget)}.`
+            : reason === 'rate_limit'
+            ? `${getModelDisplayLabel(modelName)} reached its limit — switched to ${getModelDisplayLabel(nextRunnableTarget)}.`
+            : reason === 'network_error'
+            ? `${getModelDisplayLabel(modelName)} had a temporary connection drop — switched to ${getModelDisplayLabel(nextRunnableTarget)}.`
+            : `${getModelDisplayLabel(modelName)} is busy right now — switched to ${getModelDisplayLabel(nextRunnableTarget)}.`;
         console.warn(
-          `[Gemini API] ${getModelDisplayLabel(modelName)} ${isQuotaErr ? 'reached usage limit' : isNetworkErr ? 'hit a connection issue' : 'is busy'}; switching to ${getModelDisplayLabel(nextModel)}...`
+          `[Gemini API] ${getModelDisplayLabel(modelName)} ${isDailyQuotaErr ? 'reached daily limit' : isQuotaErr ? 'reached usage limit' : isNetworkErr ? 'hit a connection issue' : 'is busy'}; switching to ${getModelDisplayLabel(nextRunnableTarget)}...`
         );
         emitModelFailoverNotice({
           fromModel: modelName,
-          toModel: nextModel,
+          toModel: nextRunnableTarget,
           reason,
+          userMessage,
         });
+        options?.onRoutingUpdate?.({
+          requestedModel: resolvedPrimary,
+          activeModel: nextRunnableTarget,
+          fromModel: modelName,
+          reason,
+          phase: 'failover',
+          userMessage,
+        });
+        lastAnnouncedModel = nextRunnableTarget;
         continue;
       }
       if (userStrictOnly && isFailoverTrigger) {
-        const triedCount = typeof err?.triedKeysCount === 'number' && err.triedKeysCount > 0 ? err.triedKeysCount : 1;
+        const triedCount = typeof err?.triedKeysCount === 'number' ? err.triedKeysCount : 1;
         const primaryLabel = getModelDisplayLabel(resolvedPrimary);
         const strictErr: any = new Error(
-          isQuotaErr
+          isDailyQuotaErr
+            ? `${primaryLabel} reached its daily quota across active API key(s) until 1:30 PM IST while "Selected Model Only" is enabled. Switch Backup Model Routing to "Auto (Top + Backup)" or add another API key.`
+            : isQuotaErr
             ? `${primaryLabel} reached its daily/minute usage limit across ${triedCount} API key(s) while "Selected Model Only" is enabled. Switch Backup Model Routing to "Auto (Top + Backup)" to let a backup model finish.`
             : isNetworkErr
             ? `${primaryLabel} could not reach Google servers across ${triedCount} API key(s) while "Selected Model Only" is enabled. Please check your connection or switch Backup Model Routing to "Auto (Top + Backup)".`
             : `${primaryLabel} is currently busy across ${triedCount} API key(s) while "Selected Model Only" is enabled. Switch Backup Model Routing to "Auto (Top + Backup)" or try again shortly.`
         );
         strictErr.status = getErrorStatusCode(err) ?? (isQuotaErr ? 429 : 503);
+        if (isDailyQuotaErr) strictErr.isDailyQuotaExhausted = true;
         throw strictErr;
       }
       if (!strictOnly && isFailoverTrigger) {
         const chainLabels = chain.map(getModelDisplayLabel).join(' → ');
         const exhaustedErr: any = new Error(
-          isQuotaErr
+          isDailyQuotaErr && !sawNonDailyError
+            ? `All available models (${chainLabels}) reached their daily quota across active keys until 1:30 PM IST.`
+            : isQuotaErr
             ? `All available models (${chainLabels}) reached their usage limits across your active API key(s). Please wait a minute and try again, or add another API key.`
             : isNetworkErr
             ? `Could not connect to Google AI across available models (${chainLabels}). Please check your internet connection and try again.`
             : `All available models (${chainLabels}) are currently busy right now. Please try again in a moment.`
         );
         exhaustedErr.status = getErrorStatusCode(err) ?? (isQuotaErr ? 429 : 503);
+        if (isDailyQuotaErr && !sawNonDailyError) exhaustedErr.isDailyQuotaExhausted = true;
         throw exhaustedErr;
       }
       throw err;
@@ -1120,77 +2125,16 @@ export async function executeWithFreeTierModelFallbackMeta<T>(
 export async function executeWithFreeTierModelFallback<T>(
   selectedModel: string,
   runForModel: (targetModelName: string, hasMoreFallbackModels?: boolean) => Promise<T>,
-  options?: { abortSignal?: AbortSignal; skipCrossModelFallback?: boolean }
+  options?: ModelFallbackExecutionOptions
 ): Promise<T> {
   const { result } = await executeWithFreeTierModelFallbackMeta(selectedModel, runForModel, options);
   return result;
 }
 
 /**
- * Optional Stage-2 prose polishing pass using `gemini-3.5-flash-lite` (`thinkingLevel: 'high'`)
- * when Medium-tier prose polish is enabled and the winning model is Medium tier.
- */
-export async function polishMediumProseWithFlashLite(
-  findings: string[],
-  abortSignal?: AbortSignal
-): Promise<string[]> {
-  if (!findings || findings.length === 0) return findings;
-
-  const polishPrompt = `You are a senior radiology report copy-editor polishing a structured radiology findings JSON array transcribed by an intermediate model.
-
-STRICT EDITING RULES:
-1. Preserve 100% of clinical facts, measurements, laterality (Right/Left/Bilateral), and pathology polarity ("Undisplaced" vs "Displaced") verbatim. Do NOT add, invent, or remove any clinical finding.
-2. Remove repetitive phrasing (e.g., repeated "is noted") and conversational spoken filler (e.g., "there also", "also there") while keeping sentences crisp and natural.
-3. Keep anatomical compound descriptors cleanly spaced: "extra axial" (NOT "extraaxial" or "extra-axial") and "intra axial" (NOT "intraaxial" or "intra-axial"). Do NOT insert unnecessary hyphens. Verify exact temporal bone / skull-base terms ("petrous part", "tympanic part", "tegmen tympani" — never substitute "cribriform plate" or "squamous part" unless spoken).
-4. Preserve all structural markers exactly: \`BOLD::\`, \`UNDERLINE::\`, \`UNITALIC::\`, \`[STYLE:...]\`, \`*Clinical Profile: ...*\`, and table \`###\` delimiters.
-5. Ensure the \`IMPRESSION:...\` entry is clinically complete (never lazy "as detailed", "as described", or "as noted"), verb-free, measurement-free, and uses Smart Bullet Formatting ("IMPRESSION:###• Point 1###• Point 2" for 2+ discrete points, or flush single line without bullet for a single/normal summary).
-
-INPUT REPORT:
-${JSON.stringify({ findings })}
-
-Return ONLY a JSON object with the "findings" array of polished strings.`;
-
-  try {
-    const raw = await generateContentWithJsonFallback(
-      GEMINI_FLASH_LITE_MODEL,
-      [{ text: polishPrompt }],
-      responseSchema,
-      0.1,
-      abortSignal,
-      'reasoning',
-      { skipCrossModelFallback: true, injectRoboticsDirectives: false }
-    );
-    const polished = extractFindingsFromResponse(raw);
-    if (polished && polished.length >= Math.max(1, Math.floor(findings.length * 0.5))) {
-      return polished;
-    }
-  } catch (err: any) {
-    if (err?.name === 'AbortError' || abortSignal?.aborted) throw err;
-    console.warn('[Medium Prose Polish] Stage-2 Flash-Lite polish failed; returning Stage-1 findings:', err);
-  }
-  return findings;
-}
-
-async function maybePolishMediumFindings(
-  findings: string[],
-  winningModel: string,
-  abortSignal?: AbortSignal
-): Promise<string[]> {
-  if (
-    findings &&
-    findings.length > 0 &&
-    isMediumProsePolishEnabled() &&
-    getModelQualityTier(winningModel) === 'medium'
-  ) {
-    return await polishMediumProseWithFlashLite(findings, abortSignal);
-  }
-  return findings;
-}
-
-/**
  * Computes key-rotation options for `executeWithApiKeyFailover`:
  * when 2+ active keys exist and the user enabled Top-Tier multi-key retry,
- * allows Top-Tier models (`gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.1-pro-preview`)
+ * allows Top-Tier models (`gemini-4-hydrogen`, `gemini-3.8-flash`)
  * to try all active keys before failing over down a tier.
  */
 export function getFailoverKeyOptionsForModel(
@@ -1222,10 +2166,88 @@ export async function generateContentWithJsonFallbackMeta(
     failFastOnModelUnavailable?: boolean;
     injectRoboticsDirectives?: boolean;
     timeoutMs?: number;
+    onRoutingUpdate?: (update: RoutingProgressUpdate) => void;
+    onFlexProgress?: (update: FlexProgressUpdate) => void;
+    switchToInstantSignal?: AbortSignal;
+    disableFlex?: boolean;
   }
 ): Promise<{ text: string; winningModel: string }> {
   const resolvedModel = resolveApiTargetModel(model);
   const shouldInjectRobotics = options?.injectRoboticsDirectives !== false;
+
+  if (isUpiGatewayActive()) {
+    if (!isUpiGatewayConfiguredAndActive()) {
+      const cfgCheck = canUpiGatewayHandleInputs({ model: resolvedModel });
+      throw new UpiGatewayError(
+        cfgCheck.reason ||
+          "No Indian UPI Gateway API key or endpoint URL is configured yet. Click 'API Keys' → Indian UPI Gateway to enter your key, or switch to Google AI Studio Free/Paid mode.",
+        { status: 401, isNonRetryable: true }
+      );
+    }
+
+    const unsupportedReason = getUpiGatewayUnsupportedModelReason(resolvedModel);
+    if (unsupportedReason) {
+      throw new UpiGatewayError(unsupportedReason, {
+        status: 400,
+        isNonRetryable: true,
+      });
+    }
+
+    const parts =
+      typeof partsOrResolver === 'function'
+        ? await partsOrResolver(null as any, '', resolvedModel)
+        : partsOrResolver;
+
+    const {
+      hasAudio,
+      hasPdfOrVideo,
+      hasOversizedAudio,
+      maxAudioBytes,
+      audioMimeTypes,
+    } = inspectPartsForUpiGateway(parts);
+    const inputCheck = canUpiGatewayHandleInputs({
+      hasAudio,
+      hasPdfOrVideo,
+      hasOversizedAudio,
+      audioSizeBytes: maxAudioBytes,
+      audioMimeTypes,
+      model: resolvedModel,
+    });
+    if (!inputCheck.supported) {
+      throw new UpiGatewayError(inputCheck.reason || getUpiGatewayAudioLimitationReason(), {
+        status: 400,
+        isNonRetryable: true,
+      });
+    }
+
+    options?.onRoutingUpdate?.({
+      requestedModel: resolvedModel,
+      activeModel: resolvedModel,
+      phase: 'attempting',
+      userMessage: `Analyzing with ${getModelDisplayLabel(resolvedModel)}...`,
+    });
+
+    const upiRes = await executeUpiGatewayChatCompletion({
+      model: resolvedModel,
+      parts: sanitizePartsForUpiGateway(parts),
+      systemInstruction: getRoboticsSystemInstructionForModel(resolvedModel, shouldInjectRobotics),
+      temperature: getOptimalTemperature(resolvedModel, temperature),
+      responseMimeType: schema ? 'application/json' : undefined,
+      responseSchema: schema ? toStandardJsonSchema(schema) : undefined,
+      abortSignal,
+    });
+
+    options?.onRoutingUpdate?.({
+      requestedModel: resolvedModel,
+      activeModel: resolvedModel,
+      phase: 'completed',
+      userMessage: `Completed with ${getModelDisplayLabel(resolvedModel)}.`,
+    });
+
+    return { text: upiRes.text, winningModel: resolvedModel };
+  }
+
+  assertPaidPoolHasKeys();
 
   const invokeModelCall = async (params: {
     client: GoogleGenAI;
@@ -1240,12 +2262,17 @@ export async function generateContentWithJsonFallbackMeta(
       apiKey,
       model: targetModelName,
       parts,
-      temperature,
+      systemInstruction: getRoboticsSystemInstructionForModel(targetModelName, shouldInjectRobotics),
+      temperature: getOptimalTemperature(targetModelName, temperature),
       responseMimeType: useSchema ? 'application/json' : undefined,
       responseSchema: useSchema ? schema : undefined,
       abortSignal,
+      switchToInstantSignal: options?.switchToInstantSignal,
       taskType,
       timeoutMs: options?.timeoutMs,
+      onFlexProgress: options?.onFlexProgress,
+      onRoutingUpdate: options?.onRoutingUpdate,
+      disableFlex: options?.disableFlex,
     });
   };
 
@@ -1261,15 +2288,10 @@ export async function generateContentWithJsonFallbackMeta(
 
     return await executeWithApiKeyFailover(
       async (client, apiKey) => {
-        const baseParts =
+        const parts =
           typeof partsOrResolver === 'function'
             ? await partsOrResolver(client, apiKey, targetModelName)
             : partsOrResolver;
-        const parts = withRoboticsDirectivesForModel(
-          baseParts,
-          targetModelName,
-          shouldInjectRobotics
-        );
 
         // Strategy 1: Structured JSON schema + optimal thinkingLevel
         try {
@@ -1282,7 +2304,7 @@ export async function generateContentWithJsonFallbackMeta(
           });
           if (text) return text;
         } catch (err: any) {
-          if (err?.name === 'AbortError' || abortSignal?.aborted) {
+          if (err?.name === 'AbortError' || (abortSignal?.aborted && (abortSignal as any)?.reason !== 'switch_to_instant')) {
             throw err;
           }
           if (isNonRetryableMediaError(err) || err?.isNonRetryable === true) {
@@ -1338,14 +2360,18 @@ export async function generateContentWithJsonFallbackMeta(
   const { result, winningModel } = await executeWithFreeTierModelFallbackMeta(
     resolvedModel,
     runOnModelAcrossKeys,
-    { abortSignal, skipCrossModelFallback: options?.skipCrossModelFallback }
+    {
+      abortSignal,
+      skipCrossModelFallback: options?.skipCrossModelFallback,
+      onRoutingUpdate: options?.onRoutingUpdate,
+    }
   );
   return { text: result, winningModel };
 }
 
 /**
  * Universal safe caller for Gemini models with optimal thinkingLevel,
- * Robotics quality directives, Files API large media handling, and full tiered failover.
+ * Paid Flex support, Robotics quality directives, Files API large media handling, and full tiered failover.
  */
 export async function generateContentWithJsonFallback(
   model: string,
@@ -1359,6 +2385,10 @@ export async function generateContentWithJsonFallback(
     failFastOnModelUnavailable?: boolean;
     injectRoboticsDirectives?: boolean;
     timeoutMs?: number;
+    onRoutingUpdate?: (update: RoutingProgressUpdate) => void;
+    onFlexProgress?: (update: FlexProgressUpdate) => void;
+    switchToInstantSignal?: AbortSignal;
+    disableFlex?: boolean;
   }
 ): Promise<string> {
   const { text } = await generateContentWithJsonFallbackMeta(
@@ -1383,12 +2413,18 @@ export interface SpokenTemplateResolution {
 
 export type ProcessAudioResult = string[] & {
   patientReports?: PatientReportSegment[];
+  winningModel?: string;
+  requestedModel?: string;
 };
 
 export interface ProcessAudioOptions {
   onSpokenTemplateResolved?: (resolved: SpokenTemplateResolution) => void;
   onPatientReportsResolved?: (reports: PatientReportSegment[]) => void;
   mergeBaseFindings?: string[];
+  onRoutingUpdate?: (update: RoutingProgressUpdate) => void;
+  onModelResolved?: (info: { requestedModel: string; winningModel: string }) => void;
+  onFlexProgress?: (update: FlexProgressUpdate) => void;
+  switchToInstantSignal?: AbortSignal;
 }
 
 async function resolveAndApplySpokenTemplates(
@@ -1402,9 +2438,12 @@ async function resolveAndApplySpokenTemplates(
     customDocx?: CustomDocxInput;
     abortSignal?: AbortSignal;
     onSpokenTemplateResolved?: (resolved: SpokenTemplateResolution) => void;
+    onRoutingUpdate?: (update: RoutingProgressUpdate) => void;
+    onFlexProgress?: (update: FlexProgressUpdate) => void;
+    switchToInstantSignal?: AbortSignal;
     mergeBaseFindings?: string[];
   }
-): Promise<string[]> {
+): Promise<ProcessAudioResult> {
   const { templateIds, mode, cleanedFindings } = extractSpokenTemplateDirective(findings);
   if (templateIds.length === 0) {
     return findings;
@@ -1491,7 +2530,12 @@ async function resolveAndApplySpokenTemplates(
     bundle.promptText,
     bundle.docxData,
     opts.abortSignal,
-    mergedImages
+    mergedImages,
+    {
+      onRoutingUpdate: opts.onRoutingUpdate,
+      onFlexProgress: opts.onFlexProgress,
+      switchToInstantSignal: opts.switchToInstantSignal,
+    }
   );
 
   if (merged && merged.length > 0) {
@@ -1584,17 +2628,39 @@ function buildProcessAudioStaticParts(params: {
   return { parts, templateInfo, audioTaskType };
 }
 
-function attachPatientReports(
+function attachResultMetadata(
   findings: string[],
-  patientReports: PatientReportSegment[]
+  meta?: {
+    patientReports?: PatientReportSegment[];
+    winningModel?: string;
+    requestedModel?: string;
+  }
 ): ProcessAudioResult {
   const result = [...findings] as ProcessAudioResult;
-  Object.defineProperty(result, 'patientReports', {
-    value: patientReports,
-    enumerable: false,
-    configurable: true,
-    writable: true,
-  });
+  if (meta?.patientReports !== undefined) {
+    Object.defineProperty(result, 'patientReports', {
+      value: meta.patientReports,
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+  }
+  if (meta?.winningModel !== undefined) {
+    Object.defineProperty(result, 'winningModel', {
+      value: meta.winningModel,
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+  }
+  if (meta?.requestedModel !== undefined) {
+    Object.defineProperty(result, 'requestedModel', {
+      value: meta.requestedModel,
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+  }
   return result;
 }
 
@@ -1613,6 +2679,11 @@ export const processAudio = async (
     throw new Error("No audio or input files provided for processing.");
   }
 
+  const targetModel = resolveApiTargetModel(model);
+  if (!isUpiGatewayActive()) {
+    assertPaidPoolHasKeys();
+  }
+
   const { parts, templateInfo, audioTaskType } = buildProcessAudioStaticParts({
     audioBlobsCount: audioBlobs.length,
     customPrompt,
@@ -1625,6 +2696,11 @@ export const processAudio = async (
   const processTimeoutMs = totalMediaBytes > 10 * 1024 * 1024 ? 120_000 : undefined;
 
   const blobDescriptors = await prepareBlobPartDescriptors(audioBlobs, { includeContextLabels: true });
+
+  if (isUpiGatewayActive()) {
+    validateUpiGatewayBlobDescriptors(blobDescriptors, targetModel);
+  }
+
   const uploadedByKey = new Map<string, Map<number, UploadedGeminiFileRef>>();
 
   const resolveRequestParts = async (client: GoogleGenAI, apiKey: string): Promise<any[]> => {
@@ -1638,13 +2714,12 @@ export const processAudio = async (
     return [...parts, ...mediaParts];
   };
 
-  const targetModel = resolveApiTargetModel(model);
-
   const finalizeProcessAudioFindings = async (
     rawFindings: string[],
     winningModel: string
   ): Promise<ProcessAudioResult> => {
     const segments = splitMultiPatientFindings(rawFindings);
+    let finalWinningModel = winningModel;
 
     // Multi-patient path (2+ patients detected): resolve each patient's own spoken template IDs
     // or fallback manual template independently and run merges in parallel.
@@ -1698,8 +2773,16 @@ export const processAudio = async (
                   bundle.promptText,
                   bundle.docxData,
                   abortSignal,
-                  mergedImages
+                  mergedImages,
+                  {
+                    onRoutingUpdate: options?.onRoutingUpdate,
+                    onFlexProgress: options?.onFlexProgress,
+                    switchToInstantSignal: options?.switchToInstantSignal,
+                  }
                 );
+                if (merged.winningModel && merged.winningModel !== winningModel) {
+                  finalWinningModel = merged.winningModel;
+                }
                 const strippedMerged = extractSpokenTemplateDirective(merged).cleanedFindings;
                 return {
                   ...seg,
@@ -1723,8 +2806,16 @@ export const processAudio = async (
                 customPrompt,
                 customDocx,
                 abortSignal,
-                customImages
+                customImages,
+                {
+                  onRoutingUpdate: options?.onRoutingUpdate,
+                  onFlexProgress: options?.onFlexProgress,
+                  switchToInstantSignal: options?.switchToInstantSignal,
+                }
               );
+              if (merged.winningModel && merged.winningModel !== winningModel) {
+                finalWinningModel = merged.winningModel;
+              }
               const strippedMerged = extractSpokenTemplateDirective(merged).cleanedFindings;
               return {
                 ...seg,
@@ -1737,11 +2828,7 @@ export const processAudio = async (
             }
           }
 
-          const polished = await maybePolishMediumFindings(seg.findings, winningModel, abortSignal);
-          return {
-            ...seg,
-            findings: polished,
-          };
+          return seg;
         })
       );
 
@@ -1755,7 +2842,12 @@ export const processAudio = async (
 
       const combined = joinMultiPatientFindings(resolvedSegments);
       options?.onPatientReportsResolved?.(resolvedSegments);
-      return attachPatientReports(combined, resolvedSegments);
+      options?.onModelResolved?.({ requestedModel: targetModel, winningModel: finalWinningModel });
+      return attachResultMetadata(combined, {
+        patientReports: resolvedSegments,
+        winningModel: finalWinningModel,
+        requestedModel: targetModel,
+      });
     }
 
     // Single-patient path
@@ -1764,7 +2856,7 @@ export const processAudio = async (
     let finalFindings: string[];
     if (templateIds.length > 0) {
       try {
-        finalFindings = await resolveAndApplySpokenTemplates(rawFindings, {
+        const mergedSpoken = await resolveAndApplySpokenTemplates(rawFindings, {
           templateInfo,
           model: winningModel,
           audioBlobs,
@@ -1776,17 +2868,23 @@ export const processAudio = async (
             resolvedTemplateName = resolved.templateName;
             options?.onSpokenTemplateResolved?.(resolved);
           },
+          onRoutingUpdate: options?.onRoutingUpdate,
+          onFlexProgress: options?.onFlexProgress,
+          switchToInstantSignal: options?.switchToInstantSignal,
           mergeBaseFindings: options?.mergeBaseFindings,
         });
+        if (mergedSpoken.winningModel && mergedSpoken.winningModel !== winningModel) {
+          finalWinningModel = mergedSpoken.winningModel;
+        }
+        finalFindings = mergedSpoken;
       } catch (mergeErr: any) {
         if (mergeErr?.name === 'AbortError' || abortSignal?.aborted) throw mergeErr;
         console.warn("Spoken template merge error, falling back to cleaned findings:", mergeErr);
         const { cleanedFindings } = extractSpokenTemplateDirective(rawFindings);
-        const fallbackFindings = cleanedFindings.length > 0 ? cleanedFindings : rawFindings;
-        finalFindings = await maybePolishMediumFindings(fallbackFindings, winningModel, abortSignal);
+        finalFindings = cleanedFindings.length > 0 ? cleanedFindings : rawFindings;
       }
     } else {
-      finalFindings = await maybePolishMediumFindings(rawFindings, winningModel, abortSignal);
+      finalFindings = rawFindings;
     }
 
     const strippedSingle = extractSpokenTemplateDirective(finalFindings).cleanedFindings;
@@ -1801,7 +2899,12 @@ export const processAudio = async (
     };
     const patientReports = [singleSeg];
     options?.onPatientReportsResolved?.(patientReports);
-    return attachPatientReports(cleanFinal, patientReports);
+    options?.onModelResolved?.({ requestedModel: targetModel, winningModel: finalWinningModel });
+    return attachResultMetadata(cleanFinal, {
+      patientReports,
+      winningModel: finalWinningModel,
+      requestedModel: targetModel,
+    });
   };
 
   try {
@@ -1812,7 +2915,12 @@ export const processAudio = async (
       0.1,
       abortSignal,
       audioTaskType,
-      { timeoutMs: processTimeoutMs }
+      {
+        timeoutMs: processTimeoutMs,
+        onRoutingUpdate: options?.onRoutingUpdate,
+        onFlexProgress: options?.onFlexProgress,
+        switchToInstantSignal: options?.switchToInstantSignal,
+      }
     );
     const findings = extractFindingsFromResponse(rawResponseText);
 
@@ -1823,6 +2931,12 @@ export const processAudio = async (
     }
   } catch (error: any) {
     if (error?.name === 'AbortError' || abortSignal?.aborted) {
+      throw error;
+    }
+    if (error instanceof UpiGatewayError) {
+      throw error;
+    }
+    if (isPaidDirectActive() && !hasUserApiKeys()) {
       throw error;
     }
     console.warn("Gemini API call returned error, evaluating fallback:", error);
@@ -1841,7 +2955,12 @@ export const processAudio = async (
           0.1,
           abortSignal,
           audioTaskType,
-          { timeoutMs: processTimeoutMs }
+          {
+            timeoutMs: processTimeoutMs,
+            onRoutingUpdate: options?.onRoutingUpdate,
+            onFlexProgress: options?.onFlexProgress,
+            switchToInstantSignal: options?.switchToInstantSignal,
+          }
         );
         const parsedFindings = extractFindingsFromResponse(retryText);
         if (parsedFindings && parsedFindings.length > 0) {
@@ -1856,7 +2975,10 @@ export const processAudio = async (
     }
 
     if (existingFindings && existingFindings.length > 0) {
-      return attachPatientReports(existingFindings, splitMultiPatientFindings(existingFindings));
+      return attachResultMetadata(existingFindings, {
+        patientReports: splitMultiPatientFindings(existingFindings),
+        requestedModel: targetModel,
+      });
     }
 
     if (error instanceof Error && !error.message.includes('API_KEY')) {
@@ -1869,7 +2991,10 @@ export const processAudio = async (
       "BOLD::Ventricles, basal cisterns, and cortical sulci are normal for patient age.",
       "IMPRESSION:###NORMAL CT BRAIN STUDY WITHOUT ACUTE INTRACRANIAL ABNORMALITY."
     ];
-    return attachPatientReports(fallbackReport, splitMultiPatientFindings(fallbackReport));
+    return attachResultMetadata(fallbackReport, {
+      patientReports: splitMultiPatientFindings(fallbackReport),
+      requestedModel: targetModel,
+    });
   } finally {
     cleanupUploadedGeminiFiles(uploadedByKey).catch(() => {});
   }
@@ -2042,8 +3167,9 @@ export const mergeDictatedFindingsWithTemplate = async (
   customPrompt?: string,
   customDocx?: CustomDocxInput,
   abortSignal?: AbortSignal,
-  customImages?: Array<{ data: string; mimeType: string }> | null
-): Promise<string[]> => {
+  customImages?: Array<{ data: string; mimeType: string }> | null,
+  options?: TextOperationRoutingOptions
+): Promise<ProcessAudioResult> => {
   if (!dictatedFindings || dictatedFindings.length === 0) {
     throw new Error("No dictated findings available to merge with template.");
   }
@@ -2247,16 +3373,31 @@ Carefully integrate these dictated findings into the "${templateName}" baseline 
       responseSchema,
       0.1,
       abortSignal,
-      'reasoning'
+      'reasoning',
+      {
+        onRoutingUpdate: options?.onRoutingUpdate,
+        onFlexProgress: options?.onFlexProgress,
+        switchToInstantSignal: options?.switchToInstantSignal,
+      }
     );
     const mergedFindings = extractFindingsFromResponse(rawResponseText);
 
     if (mergedFindings && mergedFindings.length > 0) {
       const modified = applySpokenHeadingModifications(mergedFindings, customPrompt);
-      return await maybePolishMediumFindings(modified, winningModel, abortSignal);
+      options?.onModelResolved?.({ requestedModel: targetModel, winningModel });
+      return attachResultMetadata(modified, { winningModel, requestedModel: targetModel });
     }
     throw new Error("Invalid response format received while merging template.");
   } catch (error) {
+    if ((error as any)?.name === 'AbortError' || abortSignal?.aborted) {
+      throw error;
+    }
+    if (error instanceof UpiGatewayError) {
+      throw error;
+    }
+    if (isPaidDirectActive() && !hasUserApiKeys()) {
+      throw error;
+    }
     console.warn("mergeDictatedFindingsWithTemplate primary attempt failed, trying fallback:", error);
 
     // Direct JSON prompt fallback using text-only parts to guarantee payload fits
@@ -2267,22 +3408,21 @@ Carefully integrate these dictated findings into the "${templateName}" baseline 
         (activeModel, hasMoreFallbackModels) =>
           executeWithApiKeyFailover(
             async (client, apiKey) => {
-              const effectiveParts = withRoboticsDirectivesForModel(
-                [
-                  ...textOnlyParts,
-                  { text: "\n\nCRITICAL OUTPUT REQUIREMENT: Output ONLY a valid JSON object in the exact format: {\"findings\": [\"finding 1\", \"finding 2\", ...]}" }
-                ],
-                activeModel,
-                true
-              );
               return await callGenerateContentWithOptimalThinking({
                 client,
                 apiKey,
                 model: activeModel,
-                parts: effectiveParts,
-                temperature: 0.1,
+                parts: [
+                  ...textOnlyParts,
+                  { text: "\n\nCRITICAL OUTPUT REQUIREMENT: Output ONLY a valid JSON object in the exact format: {\"findings\": [\"finding 1\", \"finding 2\", ...]}" }
+                ],
+                systemInstruction: getRoboticsSystemInstructionForModel(activeModel, true),
+                temperature: getOptimalTemperature(activeModel, 0.1),
                 abortSignal,
+                switchToInstantSignal: options?.switchToInstantSignal,
                 taskType: 'reasoning',
+                onFlexProgress: options?.onFlexProgress,
+                onRoutingUpdate: options?.onRoutingUpdate,
               });
             },
             {
@@ -2291,14 +3431,18 @@ Carefully integrate these dictated findings into the "${templateName}" baseline 
               ...getFailoverKeyOptionsForModel(activeModel, hasMoreFallbackModels),
             }
           ),
-        { abortSignal }
+        { abortSignal, onRoutingUpdate: options?.onRoutingUpdate }
       );
       const parsed = extractFindingsFromResponse(retryText);
       if (parsed && parsed.length > 0) {
         const modified = applySpokenHeadingModifications(parsed, customPrompt);
-        return await maybePolishMediumFindings(modified, winningModel, abortSignal);
+        options?.onModelResolved?.({ requestedModel: targetModel, winningModel });
+        return attachResultMetadata(modified, { winningModel, requestedModel: targetModel });
       }
-    } catch (retryErr) {
+    } catch (retryErr: any) {
+      if (retryErr?.name === 'AbortError' || abortSignal?.aborted) {
+        throw retryErr;
+      }
       console.warn("mergeDictatedFindingsWithTemplate fallback failed:", retryErr);
     }
 
@@ -2306,33 +3450,45 @@ Carefully integrate these dictated findings into the "${templateName}" baseline 
     if (isMulti) {
       const allLines = templates.flatMap(t => t.lines || []);
       const filteredDictated = dictatedFindings.filter(f => !f.toLowerCase().includes('normal') && !f.startsWith('IMPRESSION'));
-      return applySpokenHeadingModifications([
-        `COMBINED REPORT: ${templateName}`,
-        "*Clinical Profile: Multi-region evaluation.*",
-        ...allLines.filter(l => !l.startsWith('IMPRESSION') && !l.toLowerCase().startsWith('clinical profile')),
-        ...filteredDictated.map(f => f.startsWith('BOLD::') ? f : `BOLD::${f}`),
-        "IMPRESSION:###Multi-region examination evaluated."
-      ], customPrompt);
+      return attachResultMetadata(
+        applySpokenHeadingModifications([
+          `COMBINED REPORT: ${templateName}`,
+          "*Clinical Profile: Multi-region evaluation.*",
+          ...allLines.filter(l => !l.startsWith('IMPRESSION') && !l.toLowerCase().startsWith('clinical profile')),
+          ...filteredDictated.map(f => f.startsWith('BOLD::') ? f : `BOLD::${f}`),
+          "IMPRESSION:###Multi-region examination evaluated."
+        ], customPrompt),
+        { winningModel: targetModel, requestedModel: targetModel }
+      );
     }
 
     const singleFirst = templates[0];
     if (singleFirst && singleFirst.lines && singleFirst.lines.length > 0) {
       const title = singleFirst.lines[0] || templateName;
       const filteredDictated = dictatedFindings.filter(f => !f.toLowerCase().includes('normal') && !f.startsWith('IMPRESSION'));
-      return applySpokenHeadingModifications([
-        title,
-        "*Clinical Profile: Routine evaluation.*",
-        ...singleFirst.lines.slice(1, -2),
-        ...filteredDictated.map(f => f.startsWith('BOLD::') ? f : `BOLD::${f}`),
-        singleFirst.lines[singleFirst.lines.length - 1] || "IMPRESSION:###Study evaluated."
-      ], customPrompt);
+      return attachResultMetadata(
+        applySpokenHeadingModifications([
+          title,
+          "*Clinical Profile: Routine evaluation.*",
+          ...singleFirst.lines.slice(1, -2),
+          ...filteredDictated.map(f => f.startsWith('BOLD::') ? f : `BOLD::${f}`),
+          singleFirst.lines[singleFirst.lines.length - 1] || "IMPRESSION:###Study evaluated."
+        ], customPrompt),
+        { winningModel: targetModel, requestedModel: targetModel }
+      );
     }
 
     throw error instanceof Error ? error : new Error("Failed to merge findings with template.");
   }
 };
 
-export const continueAudioDictation = async (existingText: string, audioBlob: Blob, customPrompt?: string, model?: string): Promise<string> => {
+export const continueAudioDictation = async (
+  existingText: string,
+  audioBlob: Blob,
+  customPrompt?: string,
+  model?: string,
+  options?: TextOperationRoutingOptions
+): Promise<string> => {
   const isTextInput = Boolean(audioBlob.type && (audioBlob.type.startsWith('text/') || audioBlob.type === 'application/json'));
   const descriptors = isTextInput ? [] : await prepareBlobPartDescriptors([audioBlob], { includeContextLabels: false });
   const textInputPart = isTextInput
@@ -2373,7 +3529,32 @@ Follow these strict instructions to produce a clean and accurate continuation:
 
   try {
     const targetModel = resolveApiTargetModel(model || DEFAULT_SELECTED_MODEL);
-    return await executeWithFreeTierModelFallback(
+    if (isUpiGatewayActive()) {
+      if (!isTextInput) {
+        validateUpiGatewayBlobDescriptors(descriptors, targetModel);
+      } else {
+        const upiCheck = canUpiGatewayHandleInputs({ model: targetModel });
+        if (!upiCheck.supported) {
+          throw new UpiGatewayError(upiCheck.reason || getUpiGatewayAudioLimitationReason(), {
+            status: 400,
+            isNonRetryable: true,
+          });
+        }
+      }
+      const mediaParts = buildDescriptorMediaPartsForUpiGateway(descriptors, textInputPart);
+      const upiRes = await executeUpiGatewayChatCompletion({
+        model: targetModel,
+        parts: [textPart, ...mediaParts],
+        systemInstruction: getRoboticsSystemInstructionForModel(targetModel, true),
+        temperature: getOptimalTemperature(targetModel, 0.1),
+        abortSignal: options?.abortSignal,
+      });
+      options?.onModelResolved?.({ requestedModel: targetModel, winningModel: targetModel });
+      return expandMacrosInSingleText(upiRes.text);
+    }
+
+    assertPaidPoolHasKeys();
+    const { result, winningModel } = await executeWithFreeTierModelFallbackMeta(
       targetModel,
       (activeModel, hasMoreFallbackModels) =>
         executeWithApiKeyFailover(
@@ -2385,25 +3566,43 @@ Follow these strict instructions to produce a clean and accurate continuation:
                   client,
                   apiKey,
                   uploadedByKey,
+                  abortSignal: options?.abortSignal,
                 });
-            const reqParts = withRoboticsDirectivesForModel([textPart, ...mediaParts], activeModel, true);
             const resultText = await callGenerateContentWithOptimalThinking({
               client,
               apiKey,
               model: activeModel,
-              parts: reqParts,
-              temperature: 0.1,
+              parts: [textPart, ...mediaParts],
+              systemInstruction: getRoboticsSystemInstructionForModel(activeModel, true),
+              temperature: getOptimalTemperature(activeModel, 0.1),
+              abortSignal: options?.abortSignal,
+              switchToInstantSignal: options?.switchToInstantSignal,
               taskType: 'transcription',
+              onFlexProgress: options?.onFlexProgress,
+              onRoutingUpdate: options?.onRoutingUpdate,
             });
             if (!resultText) {
               throw new Error("API returned an empty response for audio continuation.");
             }
             return expandMacrosInSingleText(resultText);
           },
-          { selectedModel: activeModel, ...getFailoverKeyOptionsForModel(activeModel, hasMoreFallbackModels) }
-        )
+          {
+            selectedModel: activeModel,
+            abortSignal: options?.abortSignal,
+            ...getFailoverKeyOptionsForModel(activeModel, hasMoreFallbackModels),
+          }
+        ),
+      { abortSignal: options?.abortSignal, onRoutingUpdate: options?.onRoutingUpdate }
     );
+    options?.onModelResolved?.({ requestedModel: targetModel, winningModel });
+    return result;
   } catch (error) {
+    if ((error as any)?.name === 'AbortError' || options?.abortSignal?.aborted) {
+      throw error;
+    }
+    if (error instanceof UpiGatewayError) {
+      throw error;
+    }
     console.error("Error calling Gemini API for audio continuation:", error);
     if (error instanceof Error) {
       throw new Error(`Failed to process audio continuation: ${error.message}`);
@@ -2414,7 +3613,13 @@ Follow these strict instructions to produce a clean and accurate continuation:
   }
 };
 
-export const modifyFindingWithAudio = async (originalText: string, audioBlob: Blob, customPrompt?: string, model?: string): Promise<string> => {
+export const modifyFindingWithAudio = async (
+  originalText: string,
+  audioBlob: Blob,
+  customPrompt?: string,
+  model?: string,
+  options?: TextOperationRoutingOptions
+): Promise<string> => {
   const isTextInput = Boolean(audioBlob.type && (audioBlob.type.startsWith('text/') || audioBlob.type === 'application/json'));
   const descriptors = isTextInput ? [] : await prepareBlobPartDescriptors([audioBlob], { includeContextLabels: false });
   const textInputPart = isTextInput
@@ -2455,7 +3660,32 @@ Now, listen to the audio and provide the single, updated finding text.`;
 
   try {
     const targetModel = resolveApiTargetModel(model || DEFAULT_SELECTED_MODEL);
-    return await executeWithFreeTierModelFallback(
+    if (isUpiGatewayActive()) {
+      if (!isTextInput) {
+        validateUpiGatewayBlobDescriptors(descriptors, targetModel);
+      } else {
+        const upiCheck = canUpiGatewayHandleInputs({ model: targetModel });
+        if (!upiCheck.supported) {
+          throw new UpiGatewayError(upiCheck.reason || getUpiGatewayAudioLimitationReason(), {
+            status: 400,
+            isNonRetryable: true,
+          });
+        }
+      }
+      const mediaParts = buildDescriptorMediaPartsForUpiGateway(descriptors, textInputPart);
+      const upiRes = await executeUpiGatewayChatCompletion({
+        model: targetModel,
+        parts: [textPart, ...mediaParts],
+        systemInstruction: getRoboticsSystemInstructionForModel(targetModel, true),
+        temperature: getOptimalTemperature(targetModel, 0.1),
+        abortSignal: options?.abortSignal,
+      });
+      options?.onModelResolved?.({ requestedModel: targetModel, winningModel: targetModel });
+      return expandMacrosInSingleText(upiRes.text);
+    }
+
+    assertPaidPoolHasKeys();
+    const { result, winningModel } = await executeWithFreeTierModelFallbackMeta(
       targetModel,
       (activeModel, hasMoreFallbackModels) =>
         executeWithApiKeyFailover(
@@ -2467,25 +3697,43 @@ Now, listen to the audio and provide the single, updated finding text.`;
                   client,
                   apiKey,
                   uploadedByKey,
+                  abortSignal: options?.abortSignal,
                 });
-            const reqParts = withRoboticsDirectivesForModel([textPart, ...mediaParts], activeModel, true);
             const resultText = await callGenerateContentWithOptimalThinking({
               client,
               apiKey,
               model: activeModel,
-              parts: reqParts,
-              temperature: 0.1,
+              parts: [textPart, ...mediaParts],
+              systemInstruction: getRoboticsSystemInstructionForModel(activeModel, true),
+              temperature: getOptimalTemperature(activeModel, 0.1),
+              abortSignal: options?.abortSignal,
+              switchToInstantSignal: options?.switchToInstantSignal,
               taskType: 'reasoning',
+              onFlexProgress: options?.onFlexProgress,
+              onRoutingUpdate: options?.onRoutingUpdate,
             });
             if (!resultText) {
               throw new Error("API returned an empty response for finding modification.");
             }
             return expandMacrosInSingleText(resultText);
           },
-          { selectedModel: activeModel, ...getFailoverKeyOptionsForModel(activeModel, hasMoreFallbackModels) }
-        )
+          {
+            selectedModel: activeModel,
+            abortSignal: options?.abortSignal,
+            ...getFailoverKeyOptionsForModel(activeModel, hasMoreFallbackModels),
+          }
+        ),
+      { abortSignal: options?.abortSignal, onRoutingUpdate: options?.onRoutingUpdate }
     );
+    options?.onModelResolved?.({ requestedModel: targetModel, winningModel });
+    return result;
   } catch (error) {
+    if ((error as any)?.name === 'AbortError' || options?.abortSignal?.aborted) {
+      throw error;
+    }
+    if (error instanceof UpiGatewayError) {
+      throw error;
+    }
     console.error("Error calling Gemini API for finding modification:", error);
     if (error instanceof Error) {
       throw new Error(`Failed to process finding modification: ${error.message}`);
@@ -2504,7 +3752,7 @@ export const modifyReportWithAudio = async (
   customImages?: Array<{ data: string; mimeType: string }> | null,
   customDocx?: CustomDocxInput,
   options?: ProcessAudioOptions
-): Promise<string[]> => {
+): Promise<ProcessAudioResult> => {
   const blobs: Blob[] = Array.isArray(audioBlob) ? audioBlob : [audioBlob];
 
   let prompt = `You are an expert medical transcriptionist assistant. You are given an existing medical report in JSON format and an audio recording or input file(s)/text containing instructions to modify it. Your task is to intelligently interpret the audio instructions and any attached text/files and return a single, updated report in the exact same JSON format.
@@ -2630,9 +3878,19 @@ ${JSON.stringify({ findings: currentFindings })}
     }
   }
 
+  const targetModel = resolveApiTargetModel(model);
+  if (!isUpiGatewayActive()) {
+    assertPaidPoolHasKeys();
+  }
+
   const blobDescriptors = nonTextBlobs.length > 0
     ? await prepareBlobPartDescriptors(nonTextBlobs, { includeContextLabels: true })
     : [];
+
+  if (isUpiGatewayActive()) {
+    validateUpiGatewayBlobDescriptors(blobDescriptors, targetModel);
+  }
+
   const uploadedByKey = new Map<string, Map<number, UploadedGeminiFileRef>>();
 
   const resolveModifyParts = async (client: GoogleGenAI, apiKey: string): Promise<any[]> => {
@@ -2647,8 +3905,6 @@ ${JSON.stringify({ findings: currentFindings })}
     return [...staticParts, ...inlineTextParts, ...mediaParts];
   };
 
-  const targetModel = resolveApiTargetModel(model);
-
   try {
     const { text: rawResponseText, winningModel } = await generateContentWithJsonFallbackMeta(
       targetModel,
@@ -2656,14 +3912,20 @@ ${JSON.stringify({ findings: currentFindings })}
       responseSchema,
       0.1,
       undefined,
-      'reasoning'
+      'reasoning',
+      {
+        onRoutingUpdate: options?.onRoutingUpdate,
+        onFlexProgress: options?.onFlexProgress,
+        switchToInstantSignal: options?.switchToInstantSignal,
+      }
     );
     const findings = extractFindingsFromResponse(rawResponseText);
 
     if (findings && findings.length > 0) {
+      let finalWinningModel = winningModel;
       const { templateIds } = extractSpokenTemplateDirective(findings);
       if (templateIds.length > 0) {
-        return await resolveAndApplySpokenTemplates(findings, {
+        const merged = await resolveAndApplySpokenTemplates(findings, {
           templateInfo,
           model: winningModel,
           audioBlobs: blobs,
@@ -2671,13 +3933,31 @@ ${JSON.stringify({ findings: currentFindings })}
           customImages,
           customDocx,
           onSpokenTemplateResolved: options?.onSpokenTemplateResolved,
+          onRoutingUpdate: options?.onRoutingUpdate,
+          onFlexProgress: options?.onFlexProgress,
+          switchToInstantSignal: options?.switchToInstantSignal,
+        });
+        if (merged.winningModel && merged.winningModel !== winningModel) {
+          finalWinningModel = merged.winningModel;
+        }
+        options?.onModelResolved?.({ requestedModel: targetModel, winningModel: finalWinningModel });
+        return attachResultMetadata(merged, {
+          winningModel: finalWinningModel,
+          requestedModel: targetModel,
         });
       }
-      return await maybePolishMediumFindings(findings, winningModel);
+      options?.onModelResolved?.({ requestedModel: targetModel, winningModel: finalWinningModel });
+      return attachResultMetadata(findings, {
+        winningModel: finalWinningModel,
+        requestedModel: targetModel,
+      });
     } else {
       throw new Error("Invalid data structure in API response. Expected a 'findings' array.");
     }
   } catch (error) {
+    if (error instanceof UpiGatewayError) {
+      throw error;
+    }
     console.error("Error calling Gemini API for report modification:", error);
     if (error instanceof Error) {
       throw new Error(`Failed to modify report: ${error.message}`);
@@ -2692,12 +3972,26 @@ export const transcribeAudioForPrompt = async (
   audioBlob: Blob,
   model?: string
 ): Promise<string> => {
+  const primaryModel = resolveApiTargetModel(model || DEFAULT_SELECTED_MODEL);
+  if (!isUpiGatewayActive()) {
+    assertPaidPoolHasKeys();
+  }
+
   const descriptors = await prepareBlobPartDescriptors([audioBlob], { includeContextLabels: false });
   const uploadedByKey = new Map<string, Map<number, UploadedGeminiFileRef>>();
   const prompt = "Transcribe the following audio accurately. Provide only the transcribed text without any additional commentary or introduction.";
   const textPart = { text: prompt };
 
-  const primaryModel = resolveApiTargetModel(model || DEFAULT_SELECTED_MODEL);
+  if (isUpiGatewayActive()) {
+    validateUpiGatewayBlobDescriptors(descriptors, primaryModel);
+    const mediaParts = buildDescriptorMediaPartsForUpiGateway(descriptors, null);
+    const upiRes = await executeUpiGatewayChatCompletion({
+      model: primaryModel,
+      parts: [textPart, ...mediaParts],
+      temperature: 0.1,
+    });
+    return upiRes.text;
+  }
 
   try {
     return await executeWithFreeTierModelFallback(
@@ -2783,7 +4077,8 @@ export async function sendChatMessageWithFailover(
   chat: Chat | null | undefined,
   message: string | any[] | Blob | { message: string | any[] | Blob },
   modelOrSignal?: string | AbortSignal,
-  maybeAbortSignal?: AbortSignal
+  maybeAbortSignal?: AbortSignal,
+  options?: { onRoutingUpdate?: (update: RoutingProgressUpdate) => void }
 ): Promise<{ text: string; activeChat: Chat; activeModel: string }> {
   const overrideModel = typeof modelOrSignal === 'string' && modelOrSignal.trim() ? modelOrSignal.trim() : undefined;
   const abortSignal = typeof modelOrSignal === 'object' && modelOrSignal !== null ? modelOrSignal : maybeAbortSignal;
@@ -2823,6 +4118,115 @@ export async function sendChatMessageWithFailover(
     ctx?.systemInstruction ||
     'You are a helpful AI assistant for a radiologist. Answer follow-up questions based on the radiology dictation and report.';
   const baseHistory = ctx?.history || [];
+
+  if (isUpiGatewayActive()) {
+    if (!isUpiGatewayConfiguredAndActive()) {
+      const cfgCheck = canUpiGatewayHandleInputs({ model: targetModel });
+      throw new UpiGatewayError(
+        cfgCheck.reason ||
+          "No Indian UPI Gateway API key or endpoint URL is configured yet. Click 'API Keys' → Indian UPI Gateway to enter your key, or switch to Google AI Studio Free/Paid mode.",
+        { status: 401, isNonRetryable: true }
+      );
+    }
+
+    const {
+      hasAudio,
+      hasPdfOrVideo,
+      hasOversizedAudio,
+      maxAudioBytes,
+      audioMimeTypes,
+    } = inspectPartsForUpiGateway(messageParts);
+    const upiCheck = canUpiGatewayHandleInputs({
+      hasAudio,
+      hasPdfOrVideo,
+      hasOversizedAudio,
+      audioSizeBytes: maxAudioBytes,
+      audioMimeTypes,
+      model: targetModel,
+    });
+    if (!upiCheck.supported) {
+      throw new UpiGatewayError(upiCheck.reason || getUpiGatewayAudioLimitationReason(), {
+        status: 400,
+        isNonRetryable: true,
+      });
+    }
+
+    const gatewayConfig = getUpiGatewayConfig();
+    const convertHistoryTurnParts = (turnParts: any[], stripInitialAudio: boolean) => {
+      const sanitized = sanitizePartsForUpiGateway(turnParts).map((p) => {
+        const mime = String(p?.inlineData?.mimeType || '').toLowerCase();
+        if (mime.startsWith('audio/')) {
+          const bytes = estimateBase64ByteLength(String(p.inlineData?.data || ''));
+          if (stripInitialAudio || bytes === 0 || bytes > UPI_GATEWAY_MAX_INLINE_BYTES) {
+            return { text: '[Dictated audio reference — see transcript below]' };
+          }
+        }
+        return p;
+      });
+      try {
+        const converted = buildGatewayContentFromParts(sanitized, gatewayConfig);
+        return typeof converted === 'string' && !converted ? '(empty)' : converted;
+      } catch {
+        return sanitized
+          .map((p) => (typeof p?.text === 'string' ? p.text : ''))
+          .filter(Boolean)
+          .join('\n\n') || '(empty)';
+      }
+    };
+
+    const gatewayMessages: UpiGatewayChatMessage[] = [];
+    if (systemInstruction.trim()) {
+      gatewayMessages.push({ role: 'system', content: systemInstruction.trim() });
+    }
+    const hasInitialTranscriptTurn = baseHistory.length >= 2 && baseHistory[1]?.role === 'model';
+    for (let idx = 0; idx < baseHistory.length; idx++) {
+      const turn = baseHistory[idx];
+      gatewayMessages.push({
+        role: turn.role === 'model' ? 'assistant' : 'user',
+        content: convertHistoryTurnParts(turn.parts, idx === 0 && hasInitialTranscriptTurn),
+      });
+    }
+    gatewayMessages.push({
+      role: 'user',
+      content: buildGatewayContentFromParts(sanitizePartsForUpiGateway(messageParts), gatewayConfig),
+    });
+
+    const upiRes = await executeUpiGatewayChatCompletion({
+      model: targetModel,
+      messages: gatewayMessages,
+      systemInstruction,
+      temperature: 0.2,
+      abortSignal,
+    });
+
+    const updatedHistory: Array<{ role: 'user' | 'model'; parts: any[] }> = [
+      ...baseHistory.map((t) => ({ role: t.role, parts: [...t.parts] })),
+      { role: 'user', parts: [...messageParts] },
+      { role: 'model', parts: [{ text: upiRes.text }] },
+    ];
+    if (ctx) {
+      ctx.model = targetModel;
+      ctx.history = updatedHistory;
+    }
+    const activeChat =
+      chat ||
+      createManagedChatSession({
+        model: targetModel,
+        systemInstruction,
+        history: updatedHistory,
+      });
+    if (!chatFailoverContextMap.has(activeChat)) {
+      chatFailoverContextMap.set(activeChat, {
+        model: targetModel,
+        systemInstruction,
+        history: updatedHistory,
+      });
+    }
+    return { text: upiRes.text, activeChat, activeModel: targetModel };
+  }
+
+  assertPaidPoolHasKeys();
+
   const contents = [
     ...baseHistory.map((t) => ({ role: t.role, parts: [...t.parts] })),
     { role: 'user', parts: messageParts },
@@ -2843,6 +4247,7 @@ export async function sendChatMessageWithFailover(
             temperature: 0.2,
             abortSignal,
             taskType: 'reasoning',
+            disableFlex: true,
           });
           return { text, activeModel: candidateModel };
         },
@@ -2852,7 +4257,7 @@ export async function sendChatMessageWithFailover(
           ...getFailoverKeyOptionsForModel(candidateModel, hasMoreFallbackModels),
         }
       ),
-    { abortSignal }
+    { abortSignal, onRoutingUpdate: options?.onRoutingUpdate }
   );
 
   const updatedHistory: Array<{ role: 'user' | 'model'; parts: any[] }> = [
@@ -3225,10 +4630,7 @@ async function callDecisionsApi(
       });
 
       if (!res.ok) {
-        const errBody = await res.json().catch(() => ({}));
-        const msg = errBody?.error?.message || `Decisions API HTTP ${res.status}: ${res.statusText}`;
-        const err: any = new Error(msg);
-        err.status = res.status;
+        const err = await buildGeminiHttpError(res, 'Decisions API');
         if (res.status === 400 && !isTransientOrKeyError(err)) {
           err.isNonRetryable = true;
         }
@@ -3428,6 +4830,21 @@ export const runClinicalQaErrorCheck = async (
     return { errors: [], qaAssessment: null };
   }
 
+  if (isUpiGatewayActive()) {
+    if (!isUpiGatewayConfiguredAndActive() || !isUpiGatewayModelSupported(GEMINI_FLASH_LITE_MODEL)) {
+      return { errors: [], qaAssessment: null };
+    }
+    const upiErrors = await identifyPotentialErrors(findings, GEMINI_FLASH_LITE_MODEL, {
+      abortSignal,
+      skipCrossModelFallback: true,
+    });
+    return { errors: upiErrors, qaAssessment: null };
+  }
+
+  if (isPaidDirectActive() && !hasUserApiKeys()) {
+    return { errors: [], qaAssessment: null };
+  }
+
   try {
     const decisionResult = await evaluateClinicalQaDecisions(findings, abortSignal);
     if (!decisionResult) {
@@ -3532,17 +4949,27 @@ async function executeAgentStepWithFallbackAndRetry(
     taskName: string,
     prompt: string,
     onProgress?: (status: string) => void,
-    maxRetryCycles: number = 4
+    maxRetryCycles: number = 4,
+    onRoutingUpdate?: (update: RoutingProgressUpdate) => void
 ): Promise<StepExecutionResult> {
+    if (isUpiGatewayActive()) {
+        onProgress?.(`${taskName}: Analyzing with ${getModelDisplayLabel(COMPLEX_IMPRESSION_DEFAULT_MODEL)}...`);
+        const upiRes = await executeUpiGatewayChatCompletion({
+            model: COMPLEX_IMPRESSION_DEFAULT_MODEL,
+            parts: [{ text: prompt }],
+            systemInstruction: getRoboticsSystemInstructionForModel(COMPLEX_IMPRESSION_DEFAULT_MODEL, true),
+            temperature: getOptimalTemperature(COMPLEX_IMPRESSION_DEFAULT_MODEL, 0.1),
+        });
+        return { text: upiRes.text };
+    }
+
+    assertPaidPoolHasKeys();
     let cycle = 0;
 
     while (cycle < maxRetryCycles) {
         cycle++;
         try {
-            onProgress?.(
-              `${taskName}: Analyzing with ${getModelDisplayLabel(COMPLEX_IMPRESSION_DEFAULT_MODEL)}...`
-            );
-            return await executeWithFreeTierModelFallback(
+            const { result } = await executeWithFreeTierModelFallbackMeta(
               COMPLEX_IMPRESSION_DEFAULT_MODEL,
               (activeModel, hasMoreFallbackModels) =>
                 executeWithApiKeyFailover(
@@ -3552,7 +4979,8 @@ async function executeAgentStepWithFallbackAndRetry(
                       apiKey,
                       model: activeModel,
                       parts: [{ text: prompt }],
-                      temperature: 0.1,
+                      systemInstruction: getRoboticsSystemInstructionForModel(activeModel, true),
+                      temperature: getOptimalTemperature(activeModel, 0.1),
                       taskType: 'reasoning',
                     });
                   },
@@ -3560,8 +4988,19 @@ async function executeAgentStepWithFallbackAndRetry(
                     selectedModel: activeModel,
                     ...getFailoverKeyOptionsForModel(activeModel, hasMoreFallbackModels),
                   }
-                )
+                ),
+              {
+                onRoutingUpdate: (u) => {
+                  onRoutingUpdate?.(u);
+                  if (u.phase === 'attempting') {
+                    onProgress?.(`${taskName}: Analyzing with ${getModelDisplayLabel(u.activeModel)}...`);
+                  } else if (u.phase === 'pre_skipped' || u.phase === 'failover') {
+                    onProgress?.(`${taskName}: Switched to ${getModelDisplayLabel(u.activeModel)}...`);
+                  }
+                },
+              }
             );
+            return result;
         } catch (primaryErr: any) {
             if (!isRateLimitError(primaryErr)) {
                 console.error(`${taskName}: Error in complex impression step:`, primaryErr);
@@ -3636,7 +5075,8 @@ function parseImpressionJsonResponse(rawText: string): string[] {
 
 export async function runAgenticAnalysis(
     content: string,
-    onProgress?: (status: string) => void
+    onProgress?: (status: string) => void,
+    options?: { onRoutingUpdate?: (update: RoutingProgressUpdate) => void }
 ): Promise<{ finalResult: string; agenticSteps: string; enhancementText: string; }> {
     let agenticSteps = "### Agentic Workflow Log\n\n";
     // Maintain state for each sub-task so finished items are NEVER re-executed
@@ -3654,7 +5094,9 @@ export async function runAgenticAnalysis(
         const res = await executeAgentStepWithFallbackAndRetry(
             `Agent 1.${i + 1} (Fact-Checker)`,
             `${INITIAL_AGENT_PROMPT}\n\n--- CONTENT TO ANALYZE ---\n\n${content}`,
-            onProgress
+            onProgress,
+            4,
+            options?.onRoutingUpdate
         );
         initialAnalyses[i] = res.text;
         return res.text;
@@ -3676,7 +5118,9 @@ export async function runAgenticAnalysis(
         const res = await executeAgentStepWithFallbackAndRetry(
             `Agent 2.${i + 1} (Peer Reviewer)`,
             `${REFINEMENT_AGENT_PROMPT}\n\n--- ORIGINAL CONTENT ---\n\n${content}\n\n--- INITIAL ANALYSIS TO REFINE ---\n\n${analysis}`,
-            onProgress
+            onProgress,
+            4,
+            options?.onRoutingUpdate
         );
         refinedAnalyses[i] = res.text;
         return res.text;
@@ -3694,7 +5138,9 @@ export async function runAgenticAnalysis(
     const synthesizerResponse = await executeAgentStepWithFallbackAndRetry(
         "Agent 3.1 (Synthesizer)",
         `${SYNTHESIZER_AGENT_PROMPT}\n\n--- ORIGINAL CONTENT ---\n\n${content}\n\n--- REFINED ANALYSES ---\n\n${refinedAnalyses.join('\n\n---\n\n')}`,
-        onProgress
+        onProgress,
+        4,
+        options?.onRoutingUpdate
     );
 
     const enhancementText = synthesizerResponse.text;
@@ -3727,12 +5173,13 @@ export async function runAgenticAnalysis(
 export async function runComplexImpressionGeneration(
     currentFindings: string[], 
     additionalFindings: string,
-    onProgress?: (status: string) => void
+    onProgress?: (status: string) => void,
+    options?: { onRoutingUpdate?: (update: RoutingProgressUpdate) => void }
 ): Promise<{ findings: string[]; expertNotes: string; }> {
     const content = currentFindings.join('\n\n') + (additionalFindings ? `\n\n${additionalFindings}` : '');
 
     // Steps 1 to 3: Multi-agent analysis (Steps completed are preserved and never repeated)
-    const { finalResult: expertNotesContent, enhancementText } = await runAgenticAnalysis(content, onProgress);
+    const { finalResult: expertNotesContent, enhancementText } = await runAgenticAnalysis(content, onProgress, options);
 
     const findingsWithoutImpression = currentFindings.filter(f => !f.toUpperCase().startsWith('IMPRESSION:'));
 
@@ -3778,7 +5225,9 @@ Now, generate the complete report including the new impression in the specified 
             const impressionResponse = await executeAgentStepWithFallbackAndRetry(
                 "Final Impression Formulation",
                 impressionPrompt,
-                onProgress
+                onProgress,
+                4,
+                options?.onRoutingUpdate
             );
             const findingsArray = parseImpressionJsonResponse(impressionResponse.text);
             return { findings: findingsArray, expertNotes: enhancementText };
@@ -3852,7 +5301,7 @@ export interface LiveChunkResult {
 /**
  * Intelligent Speech Recognition and Live Dictation chunk processor.
  * Includes:
- * 1. Multi-model fallback across the 3 permitted live dictation models (3.7 flash, 3.8 flash, 3.5 flash-lite).
+ * 1. Multi-model fallback across the permitted live dictation models.
  * 2. High-priority Custom Instructions and Report Template integration.
  * 3. Strict User-Edited Ground Truth preservation (never reverts manual edits, reorders, or merges).
  * 4. Voice Undo & Revert command support: restores deleted/modified findings on voice command ("revert it back", "undo delete", etc.).
@@ -3868,8 +5317,40 @@ export const processLiveAudioChunk = async (
   customImages?: Array<{ data: string; mimeType: string }> | null,
   customDocx?: CustomDocxInput
 ): Promise<LiveChunkResult> => {
-  const base64Audio = await blobToBase64(audioBlob);
+  const primaryLiveModel = resolveApiTargetModel(model || DEFAULT_LIVE_MODEL || 'gemini-4-hydrogen');
   const cleanMime = getCleanMimeType(audioBlob) || 'audio/wav';
+  const upiActive = isUpiGatewayActive();
+
+  if (upiActive) {
+    const upiCheck = canUpiGatewayHandleInputs({
+      hasAudio: true,
+      audioSizeBytes: audioBlob.size,
+      audioMimeTypes: [cleanMime],
+      model: primaryLiveModel,
+    });
+    if (!upiCheck.supported) {
+      return {
+        findings: previousFindings,
+        activeModel: primaryLiveModel,
+        attempts: 0,
+        failoverOccurred: false,
+        failedModels: [],
+        error: upiCheck.reason || getUpiGatewayAudioLimitationReason(),
+      };
+    }
+  } else if (isPaidDirectActive() && !hasUserApiKeys()) {
+    return {
+      findings: previousFindings,
+      activeModel: primaryLiveModel,
+      attempts: 0,
+      failoverOccurred: false,
+      failedModels: [],
+      error:
+        "Paid Mode is active, but no Paid Gemini API key is saved yet. Click 'API Keys' to add your Google AI Studio Paid key, or switch back to Free Mode.",
+    };
+  }
+
+  const base64Audio = await blobToBase64(audioBlob);
 
   const previousTranscriptText = previousFindings && previousFindings.length > 0
     ? previousFindings.join('\n')
@@ -3990,31 +5471,74 @@ INSTRUCTIONS FOR THIS AUDIO SEGMENT:
 - Return the COMPLETE, FINAL, UPDATED array of findings for the whole report in JSON format.
 `;
 
-  // Multi-model fallback chain respecting policy and temporary busy pauses
-  const primaryLiveModel = resolveApiTargetModel(model || DEFAULT_LIVE_MODEL || 'gemini-4-hydrogen');
+  // Multi-model fallback chain respecting policy, daily RPD ledger, and temporary busy pauses
   const policy = getModelFallbackPolicy();
   const strictOnly = policy === 'selected_only' || isStrictSelectedModelOnlyEnabled();
-  const fallbackChain = strictOnly
+  const baseChain = strictOnly
     ? [primaryLiveModel]
     : getLiveModelFallbackChain(primaryLiveModel, policy);
+  const filteredChain = upiActive
+    ? baseChain.filter((m) => isUpiGatewayModelSupported(m))
+    : baseChain;
+  const fallbackChain = filteredChain.length > 0 ? filteredChain : [primaryLiveModel];
   let lastError: any = null;
   const failedModels: string[] = [];
+  let lastAnnouncedModel = primaryLiveModel;
 
   for (let attempt = 0; attempt < fallbackChain.length; attempt++) {
     const currentModel = fallbackChain[attempt];
-    if (!strictOnly && attempt < fallbackChain.length - 1 && isModelTemporarilyUnavailable(currentModel)) {
+    const dailyStatus = !upiActive ? getModelDailyQuotaBlockStatus(currentModel) : null;
+    if (dailyStatus?.allKeysBlocked) {
+      failedModels.push(currentModel);
+      const nextRunnableTarget =
+        !strictOnly && attempt < fallbackChain.length - 1
+          ? findHealthyFailoverTarget(fallbackChain, attempt) ||
+            fallbackChain.slice(attempt + 1).find((m) => !getModelDailyQuotaBlockStatus(m).allKeysBlocked) ||
+            null
+          : null;
+      if (nextRunnableTarget) {
+        if (lastAnnouncedModel !== nextRunnableTarget) {
+          emitModelFailoverNotice({
+            fromModel: lastAnnouncedModel,
+            toModel: nextRunnableTarget,
+            reason: 'rpd_ledger',
+          });
+          onFailover?.(
+            lastAnnouncedModel,
+            nextRunnableTarget,
+            'Daily quota exhausted until 1:30 PM IST'
+          );
+          lastAnnouncedModel = nextRunnableTarget;
+        }
+        continue;
+      }
+      lastError = new DailyQuotaExhaustedError(
+        `${getModelDisplayLabel(currentModel)} reached its daily quota across active keys until 1:30 PM IST.`,
+        {
+          poolModel: dailyStatus.poolModel,
+          resetAt: dailyStatus.earliestResetAt ?? Date.now() + 60_000,
+          triedKeysCount: 0,
+        }
+      );
+      break;
+    }
+
+    if (!upiActive && !strictOnly && attempt < fallbackChain.length - 1 && isModelTemporarilyUnavailable(currentModel)) {
       const healthyTarget = findHealthyFailoverTarget(fallbackChain, attempt);
       if (healthyTarget) {
-        emitModelFailoverNotice({
-          fromModel: currentModel,
-          toModel: healthyTarget,
-          reason: 'service_unavailable',
-        });
-        onFailover?.(
-          currentModel,
-          healthyTarget,
-          `${getModelDisplayLabel(currentModel)} is temporarily paused while busy`
-        );
+        if (lastAnnouncedModel !== healthyTarget) {
+          emitModelFailoverNotice({
+            fromModel: lastAnnouncedModel,
+            toModel: healthyTarget,
+            reason: 'service_unavailable',
+          });
+          onFailover?.(
+            lastAnnouncedModel,
+            healthyTarget,
+            `${getModelDisplayLabel(lastAnnouncedModel)} is temporarily paused while busy`
+          );
+          lastAnnouncedModel = healthyTarget;
+        }
         continue;
       }
     }
@@ -4040,7 +5564,9 @@ INSTRUCTIONS FOR THIS AUDIO SEGMENT:
         'live_chunk',
         { skipCrossModelFallback: true, failFastOnModelUnavailable: attempt < fallbackChain.length - 1 }
       );
-      clearModelTemporarilyUnavailable(currentModel);
+      if (!upiActive) {
+        clearModelTemporarilyUnavailable(currentModel);
+      }
       const parsedFindings = extractFindingsFromResponse(rawResponseText);
 
       if (parsedFindings && parsedFindings.length > 0) {
@@ -4064,14 +5590,28 @@ INSTRUCTIONS FOR THIS AUDIO SEGMENT:
       lastError = error;
       failedModels.push(currentModel);
 
-      const isRateLimit = isQuotaOrRateLimitExceededError(error);
-      const isUnavailable = isModelLevelServiceUnavailableError(error);
+      if (error instanceof UpiGatewayError && error.isNonRetryable) {
+        return {
+          findings: previousFindings,
+          activeModel: currentModel,
+          attempts: attempt + 1,
+          failoverOccurred: attempt > 0,
+          failedModels,
+          error: error.plainEnglishMessage || error.message,
+        };
+      }
+
+      const isDailyQuotaErr = error?.isDailyQuotaExhausted === true || isDailyQuotaExhaustedError(error);
+      const isRateLimit = isDailyQuotaErr || isQuotaOrRateLimitExceededError(error);
+      const isUnavailable = !isDailyQuotaErr && isModelLevelServiceUnavailableError(error);
       const isNetworkErr = isNetworkFetchError(error);
-      if (isUnavailable && !isModelTemporarilyUnavailable(currentModel)) {
+      if (!upiActive && isUnavailable && !isModelTemporarilyUnavailable(currentModel)) {
         markModelTemporarilyUnavailable(currentModel);
       }
 
-      const reason = isRateLimit
+      const reason = isDailyQuotaErr
+        ? 'Daily quota reached until 1:30 PM IST — trying backup model'
+        : isRateLimit
         ? 'Usage limit reached — trying backup model'
         : isNetworkErr
         ? 'Temporary connection issue — trying backup model'
@@ -4080,14 +5620,21 @@ INSTRUCTIONS FOR THIS AUDIO SEGMENT:
         : (error?.message || 'Switching to backup model');
       console.warn(`[Live Dictation] Chunk #${chunkIndex + 1} attempt ${attempt + 1}/${fallbackChain.length} with ${getModelDisplayLabel(currentModel)} failed (${reason})`);
 
-      if (attempt < fallbackChain.length - 1) {
-        const nextModel = fallbackChain[attempt + 1];
+      if (!strictOnly && attempt < fallbackChain.length - 1) {
+        const nextModel =
+          findHealthyFailoverTarget(fallbackChain, attempt) ||
+          fallbackChain.slice(attempt + 1).find((m) => !getModelDailyQuotaBlockStatus(m).allKeysBlocked) ||
+          null;
+        if (!nextModel) {
+          break;
+        }
         console.info(`[Live Dictation] Auto-failing over to subsequent model: ${getModelDisplayLabel(nextModel)}`);
         emitModelFailoverNotice({
           fromModel: currentModel,
           toModel: nextModel,
-          reason: isRateLimit ? 'rate_limit' : isNetworkErr ? 'network_error' : 'service_unavailable',
+          reason: isDailyQuotaErr ? 'rpd_ledger' : isRateLimit ? 'rate_limit' : isNetworkErr ? 'network_error' : 'service_unavailable',
         });
+        lastAnnouncedModel = nextModel;
         if (onFailover) {
           onFailover(currentModel, nextModel, reason);
         }
@@ -4099,7 +5646,7 @@ INSTRUCTIONS FOR THIS AUDIO SEGMENT:
   console.error(`[Live Dictation] All ${fallbackChain.length} candidate models failed (${chainLabels}). Returning previous findings.`);
   return {
     findings: previousFindings,
-    activeModel: model,
+    activeModel: primaryLiveModel,
     attempts: fallbackChain.length,
     failoverOccurred: true,
     failedModels,
@@ -4111,19 +5658,21 @@ INSTRUCTIONS FOR THIS AUDIO SEGMENT:
  * Performs a global, holistic clinical review and unification pass over accumulated live findings.
  * Removes cross-chunk duplications, standardizes terminology, validates anatomical consistency,
  * integrates template structure and user custom instructions, and synthesizes/aligns the IMPRESSION section.
- * Automatically routes across permitted fallback models and applies optional Stage-2 polish if Medium tier wins.
+ * Automatically routes across permitted fallback models.
  */
 export const synthesizeLiveReport = async (
   rawFindings: string[],
   model: string = DEFAULT_LIVE_MODEL || 'gemini-4-hydrogen',
   customPrompt?: string,
   customImages?: Array<{ data: string; mimeType: string }> | null,
-  customDocx?: CustomDocxInput
-): Promise<string[]> => {
+  customDocx?: CustomDocxInput,
+  options?: TextOperationRoutingOptions
+): Promise<ProcessAudioResult> => {
   if (!rawFindings || rawFindings.length === 0) {
-    return [];
+    return attachResultMetadata([], { requestedModel: resolveApiTargetModel(model || DEFAULT_LIVE_MODEL || 'gemini-4-hydrogen') });
   }
 
+  const targetModel = resolveApiTargetModel(model || DEFAULT_LIVE_MODEL || 'gemini-4-hydrogen');
   const { instructionsText, templateContext } = resolveCustomInstructionsAndTemplate(customPrompt, customImages, customDocx);
 
   const prompt = `You are a Chief Clinical Radiologist and expert report synthesizer.
@@ -4162,22 +5711,647 @@ Output MUST be a JSON object with a single "findings" array of strings.`;
 
   try {
     const { text: rawResponseText, winningModel } = await generateContentWithJsonFallbackMeta(
-      model || DEFAULT_LIVE_MODEL || 'gemini-4-hydrogen',
+      targetModel,
       [{ text: prompt }],
       responseSchema,
       0.1,
-      undefined,
-      'reasoning'
+      options?.abortSignal,
+      'reasoning',
+      {
+        onRoutingUpdate: options?.onRoutingUpdate,
+        onFlexProgress: options?.onFlexProgress,
+        switchToInstantSignal: options?.switchToInstantSignal,
+      }
     );
     const parsedFindings = extractFindingsFromResponse(rawResponseText);
     if (parsedFindings && parsedFindings.length > 0) {
-      return await maybePolishMediumFindings(parsedFindings, winningModel);
+      options?.onModelResolved?.({ requestedModel: targetModel, winningModel });
+      return attachResultMetadata(parsedFindings, { winningModel, requestedModel: targetModel });
     }
-    return rawFindings;
-  } catch (err) {
+    return attachResultMetadata(rawFindings, { requestedModel: targetModel });
+  } catch (err: any) {
+    if (err?.name === 'AbortError' || options?.abortSignal?.aborted) {
+      throw err;
+    }
     console.warn(`[Synthesize Report] Synthesis failed across fallback chain:`, err);
-    return rawFindings;
+    return attachResultMetadata(rawFindings, { requestedModel: targetModel });
   }
 };
+
+// --- Paid Tier Async Batch API (50% Off • All 7 Models • Single-Key Pinned) ---
+
+export interface BatchSubmissionItem {
+  id: string;
+  name?: string;
+  audioBlobs?: Blob[];
+  modelInput?: Blob | Blob[];
+  customPrompt?: string;
+  customImages?: Array<{ data: string; mimeType: string }> | null;
+  customDocx?: CustomDocxInput;
+}
+
+export interface PaidBatchJobItemResult {
+  id: string;
+  findings: string[];
+  error?: string;
+}
+
+export interface PaidBatchJobStatus {
+  jobName: string;
+  model: string;
+  state: string;
+  done: boolean;
+  displayName?: string;
+  keyFingerprint: string;
+  maskedKey?: string;
+  itemIds: string[];
+  inputMode?: 'inline' | 'file';
+  responsesFile?: string;
+  batchStats?: {
+    requestCount?: number;
+    successfulRequestCount?: number;
+    failedRequestCount?: number;
+    pendingRequestCount?: number;
+  };
+  results?: PaidBatchJobItemResult[];
+  error?: string;
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+export type BatchApiSubmissionItem = BatchSubmissionItem;
+export type BatchApiJobItemResult = PaidBatchJobItemResult;
+export type BatchApiJobResult = PaidBatchJobStatus;
+
+function measureUtf8Bytes(text: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(text).length;
+  }
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.byteLength(text, 'utf8');
+  }
+  return text.length;
+}
+
+function isBatchTerminalState(state: string, doneFlag?: boolean): boolean {
+  if (doneFlag) return true;
+  return (
+    state === 'JOB_STATE_SUCCEEDED' ||
+    state === 'JOB_STATE_FAILED' ||
+    state === 'JOB_STATE_CANCELLED' ||
+    state === 'JOB_STATE_EXPIRED'
+  );
+}
+
+function extractBatchStats(data: any): PaidBatchJobStatus['batchStats'] | undefined {
+  const stats = data?.metadata?.batchStats || data?.batchStats;
+  if (!stats || typeof stats !== 'object') return undefined;
+  const toNum = (v: any) => (v !== undefined && v !== null && !Number.isNaN(Number(v)) ? Number(v) : undefined);
+  return {
+    requestCount: toNum(stats.requestCount),
+    successfulRequestCount: toNum(stats.successfulRequestCount),
+    failedRequestCount: toNum(stats.failedRequestCount),
+    pendingRequestCount: toNum(stats.pendingRequestCount),
+  };
+}
+
+function parseBatchItemResponses(
+  rawResponses: any[],
+  orderedItemIds: string[]
+): PaidBatchJobItemResult[] {
+  return rawResponses.map((entry: any, idx: number) => {
+    const itemId = entry?.metadata?.key || entry?.key || orderedItemIds[idx] || `item_${idx}`;
+    const errObj =
+      entry?.error ||
+      (entry?.status && typeof entry.status.code === 'number' && entry.status.code !== 0
+        ? entry.status
+        : null);
+    if (errObj) {
+      return {
+        id: itemId,
+        findings: [],
+        error: errObj.message || JSON.stringify(errObj),
+      };
+    }
+    const respPayload = entry?.response || entry;
+    const { text } = extractTextAndGroundingFromGenerateContent(respPayload);
+    const findings = extractFindingsFromResponse(text);
+    if (findings.length === 0 && !text) {
+      return {
+        id: itemId,
+        findings: [],
+        error: 'Batch item completed without parseable findings.',
+      };
+    }
+    return {
+      id: itemId,
+      findings,
+    };
+  });
+}
+
+function parseBatchJsonlText(jsonlText: string, orderedItemIds: string[]): PaidBatchJobItemResult[] {
+  const rows = jsonlText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((l) => {
+      try {
+        return JSON.parse(l);
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean);
+  return parseBatchItemResponses(rows, orderedItemIds);
+}
+
+/**
+ * Downloads and parses JSONL batch results (or discovers inline/file output if given a `batches/...` job name),
+ * strictly pinning the single Paid project key used to create the job.
+ */
+export async function downloadGeminiBatchResults(
+  responsesFileOrJobName: string,
+  options?: {
+    jobName?: string;
+    itemIds?: string[];
+    pinnedKeyFingerprint?: string;
+    model?: string;
+    abortSignal?: AbortSignal;
+  }
+): Promise<PaidBatchJobItemResult[]> {
+  const cleanTarget = (responsesFileOrJobName || '').replace(/^\/+/, '').trim();
+  if (!cleanTarget) {
+    throw new Error('A batch job name or responses file resource name is required to download results.');
+  }
+
+  const lookupJobName = (options?.jobName || (cleanTarget.startsWith('batches/') ? cleanTarget : '')).replace(/^\/+/, '').trim();
+  const meta = lookupJobName ? getStoredPaidBatchJob(lookupJobName) : null;
+  const targetModel = resolveApiTargetModel(options?.model || meta?.model || DEFAULT_SELECTED_MODEL);
+  const pinned = resolvePaidKeyByFingerprint(options?.pinnedKeyFingerprint || meta?.keyFingerprint);
+  const itemIds = options?.itemIds || meta?.itemIds || [];
+
+  if (cleanTarget.startsWith('batches/') && !options?.jobName) {
+    const polled = await pollGeminiBatchJob(cleanTarget, {
+      abortSignal: options?.abortSignal,
+      autoDownload: true,
+    });
+    if (polled.results) {
+      return polled.results;
+    }
+    throw new Error(polled.error || `Batch job ${cleanTarget} has no downloadable results yet (state: ${polled.state}).`);
+  }
+
+  const cleanFile = cleanTarget.replace(/:download$/i, '');
+
+  return await executeWithApiKeyFailover(
+    async (_client, apiKey) => {
+      const downloadUrl = `https://generativelanguage.googleapis.com/download/v1beta/${cleanFile}:download?alt=media`;
+      const res = await fetch(downloadUrl, {
+        method: 'GET',
+        headers: { 'x-goog-api-key': apiKey },
+        signal: options?.abortSignal,
+      });
+      if (!res.ok) {
+        throw await buildGeminiHttpError(res, 'Batch API download');
+      }
+      const jsonlText = await res.text();
+      return parseBatchJsonlText(jsonlText, itemIds);
+    },
+    {
+      selectedModel: targetModel,
+      pinnedKeyFingerprint: pinned.keyFingerprint,
+      abortSignal: options?.abortSignal,
+    }
+  );
+}
+
+/**
+ * Submits multiple dictation cases to Gemini's Paid Async Batch API (`:batchGenerateContent`, 50% off across all 7 models).
+ * Automatically uses inline `requests` for compact batches and Files API JSONL upload when payload exceeds 14.5 MB,
+ * passes calibrated Robotics `systemInstruction` & `temperature`, pins a single Paid project key across
+ * all media/JSONL uploads + submit + poll + download, and persists metadata safely in `localStorage`.
+ */
+export async function submitGeminiBatchJob(
+  items: BatchSubmissionItem[],
+  model: string = DEFAULT_SELECTED_MODEL,
+  options?: {
+    displayName?: string;
+    abortSignal?: AbortSignal;
+    forceFileUpload?: boolean;
+    inlineLimitBytes?: number;
+  }
+): Promise<PaidBatchJobStatus> {
+  if (!items || items.length === 0) {
+    throw new Error('No batch items provided for Async Batch API submission.');
+  }
+
+  const targetModel = resolveApiTargetModel(model || DEFAULT_SELECTED_MODEL);
+  if (!supportsBatchServiceTier(targetModel)) {
+    throw new Error(`${getModelDisplayLabel(targetModel)} does not support Paid Async Batch mode.`);
+  }
+
+  const pinned = resolvePaidKeyByFingerprint();
+  const displayName = options?.displayName?.trim() || `raddoc_batch_${Date.now()}`;
+  const inlineLimitBytes = options?.inlineLimitBytes ?? SAFE_INLINE_MEDIA_BYTES;
+  const uploadedByKey = new Map<string, Map<number, UploadedGeminiFileRef>>();
+  let uploadedBatchJsonlName = '';
+
+  try {
+    return await executeWithApiKeyFailover(
+      async (client, apiKey) => {
+        const requests: Array<{ request: Record<string, any>; metadata: { key: string } }> = [];
+        const itemIds: string[] = [];
+        const sysInstruction = getRoboticsSystemInstructionForModel(targetModel, true);
+        const optimalTemperature = getOptimalTemperature(targetModel, 0.1);
+
+        for (let i = 0; i < items.length; i++) {
+          if (options?.abortSignal?.aborted) {
+            throw new DOMException('Aborted by user', 'AbortError');
+          }
+          const item = items[i];
+          const blobs = Array.isArray(item.modelInput)
+            ? item.modelInput
+            : item.modelInput
+            ? [item.modelInput]
+            : (item.audioBlobs || []);
+          if (blobs.length === 0) {
+            throw new Error(`Batch item "${item.name || item.id}" has no audio or document inputs.`);
+          }
+
+          const { parts: staticParts, audioTaskType } = buildProcessAudioStaticParts({
+            audioBlobsCount: blobs.length,
+            customPrompt: item.customPrompt,
+            customImages: item.customImages,
+            customDocx: item.customDocx,
+          });
+          const descriptors = await prepareBlobPartDescriptors(blobs, { includeContextLabels: true });
+          const mediaParts = await resolveBlobDescriptorPartsForAttempt({
+            descriptors,
+            client,
+            apiKey,
+            uploadedByKey,
+            abortSignal: options?.abortSignal,
+          });
+
+          const thinkingLevel = getOptimalThinkingLevel(targetModel, audioTaskType);
+          const generationConfig: Record<string, any> = {
+            temperature: optimalTemperature,
+            responseMimeType: 'application/json',
+            responseSchema,
+            thinkingConfig: { thinkingLevel },
+          };
+
+          const requestObj: Record<string, any> = {
+            contents: [{ role: 'user', parts: [...staticParts, ...mediaParts] }],
+            generationConfig,
+          };
+          if (sysInstruction) {
+            requestObj.systemInstruction = { parts: [{ text: sysInstruction }] };
+          }
+
+          itemIds.push(item.id);
+          requests.push({
+            request: requestObj,
+            metadata: { key: item.id },
+          });
+        }
+
+        const inlinePayload = {
+          batch: {
+            display_name: displayName,
+            input_config: {
+              requests: {
+                requests,
+              },
+            },
+          },
+        };
+        const inlineByteSize = measureUtf8Bytes(JSON.stringify(inlinePayload));
+        const useJsonlFile = Boolean(options?.forceFileUpload) || inlineByteSize > inlineLimitBytes;
+
+        let submitBody: Record<string, any>;
+        let inputMode: 'inline' | 'file' = 'inline';
+
+        if (useJsonlFile) {
+          inputMode = 'file';
+          const jsonlContent = requests
+            .map((entry) => JSON.stringify({ key: entry.metadata.key, request: entry.request }))
+            .join('\n');
+          const jsonlBlob = new Blob([jsonlContent], { type: 'application/jsonl' });
+          let uploadedJsonl = await uploadBlobViaFilesApi(
+            jsonlBlob,
+            'application/jsonl',
+            apiKey,
+            `${displayName}.jsonl`,
+            options?.abortSignal
+          );
+          if (uploadedJsonl.state === 'PROCESSING' && uploadedJsonl.name) {
+            uploadedJsonl = await waitForUploadedFileActive(
+              uploadedJsonl.name,
+              apiKey,
+              options?.abortSignal
+            );
+          }
+          if (!uploadedJsonl.name) {
+            throw new Error('Files API upload for batch JSONL file did not return a file name.');
+          }
+          uploadedBatchJsonlName = uploadedJsonl.name;
+          submitBody = {
+            batch: {
+              display_name: displayName,
+              input_config: {
+                file_name: uploadedJsonl.name,
+              },
+            },
+          };
+        } else {
+          submitBody = inlinePayload;
+        }
+
+        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(targetModel)}:batchGenerateContent`;
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'x-goog-api-key': apiKey,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(submitBody),
+          signal: options?.abortSignal,
+        });
+
+        if (!res.ok) {
+          const err = await buildGeminiHttpError(res, 'Batch API submit');
+          if (res.status === 400 || res.status === 401 || res.status === 402 || res.status === 403) {
+            err.isNonRetryable = true;
+          }
+          throw err;
+        }
+
+        const data = await res.json();
+        const jobName: string = String(data?.name || '').replace(/^\/+/, '').trim();
+        if (!jobName) {
+          throw new Error('Gemini Batch API did not return a job name.');
+        }
+
+        const state: string = data?.metadata?.state || data?.state || 'JOB_STATE_PENDING';
+        const done = isBatchTerminalState(state, data?.done);
+        const createdAt = Date.now();
+        const responsesFile: string | undefined =
+          data?.response?.responsesFile ||
+          data?.dest?.fileName ||
+          data?.metadata?.output?.responsesFile;
+
+        saveStoredPaidBatchJob({
+          jobName,
+          model: targetModel,
+          keyFingerprint: pinned.keyFingerprint,
+          maskedKey: pinned.maskedKey,
+          itemIds,
+          displayName,
+          state,
+          done,
+          createdAt,
+          updatedAt: createdAt,
+        });
+
+        let results: PaidBatchJobItemResult[] | undefined;
+        const inlinedResponses =
+          data?.response?.inlinedResponses?.inlinedResponses ||
+          data?.dest?.inlinedResponses ||
+          data?.metadata?.output?.inlinedResponses?.inlinedResponses;
+        if (Array.isArray(inlinedResponses)) {
+          results = parseBatchItemResponses(inlinedResponses, itemIds);
+        } else if (done && responsesFile) {
+          results = await downloadGeminiBatchResults(responsesFile, {
+            jobName,
+            itemIds,
+            pinnedKeyFingerprint: pinned.keyFingerprint,
+            model: targetModel,
+            abortSignal: options?.abortSignal,
+          });
+        }
+
+        return {
+          jobName,
+          model: targetModel,
+          state,
+          done,
+          displayName,
+          keyFingerprint: pinned.keyFingerprint,
+          maskedKey: pinned.maskedKey,
+          itemIds,
+          inputMode,
+          ...(responsesFile ? { responsesFile } : {}),
+          ...(extractBatchStats(data) ? { batchStats: extractBatchStats(data) } : {}),
+          ...(results ? { results } : {}),
+          createdAt,
+          updatedAt: createdAt,
+        };
+      },
+      {
+        selectedModel: targetModel,
+        pinnedKeyFingerprint: pinned.keyFingerprint,
+        abortSignal: options?.abortSignal,
+      }
+    );
+  } catch (err) {
+    // Only clean up uploaded media/JSONL files when submission fails; accepted async jobs
+    // need those Files API URIs to stay alive while Google processes the queue.
+    cleanupUploadedGeminiFiles(uploadedByKey).catch(() => {});
+    if (uploadedBatchJsonlName) {
+      deleteUploadedFile(uploadedBatchJsonlName, pinned.apiKey).catch(() => {});
+    }
+    throw err;
+  }
+}
+
+/**
+ * Polls a submitted Gemini Paid Async Batch job using the exact pinned project key,
+ * persists updated status in `localStorage`, and downloads/parses results once complete.
+ */
+export async function pollGeminiBatchJob(
+  jobName: string,
+  options?: { abortSignal?: AbortSignal; autoDownload?: boolean }
+): Promise<PaidBatchJobStatus> {
+  if (!jobName || !jobName.trim()) {
+    throw new Error('Batch job name is required for polling.');
+  }
+
+  const cleanJobName = jobName.replace(/^\/+/, '').trim();
+  const meta = getStoredPaidBatchJob(cleanJobName);
+  const targetModel = resolveApiTargetModel(meta?.model || DEFAULT_SELECTED_MODEL);
+  const pinned = resolvePaidKeyByFingerprint(meta?.keyFingerprint);
+
+  const data = await executeWithApiKeyFailover(
+    async (_client, apiKey) => {
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/${cleanJobName}`;
+      const res = await fetch(endpoint, {
+        method: 'GET',
+        headers: { 'x-goog-api-key': apiKey },
+        signal: options?.abortSignal,
+      });
+      if (!res.ok) {
+        throw await buildGeminiHttpError(res, 'Batch API poll');
+      }
+      return await res.json();
+    },
+    {
+      selectedModel: targetModel,
+      pinnedKeyFingerprint: pinned.keyFingerprint,
+      abortSignal: options?.abortSignal,
+    }
+  );
+
+  const state: string =
+    data?.metadata?.state ||
+    data?.state ||
+    (data?.done ? 'JOB_STATE_SUCCEEDED' : 'JOB_STATE_RUNNING');
+  const done = isBatchTerminalState(state, data?.done);
+  const updatedAt = Date.now();
+  const itemIds = meta?.itemIds || [];
+  const responsesFile: string | undefined =
+    data?.response?.responsesFile ||
+    data?.dest?.fileName ||
+    data?.metadata?.output?.responsesFile;
+
+  saveStoredPaidBatchJob({
+    jobName: cleanJobName,
+    model: targetModel,
+    keyFingerprint: pinned.keyFingerprint,
+    maskedKey: pinned.maskedKey,
+    itemIds,
+    displayName: meta?.displayName || data?.metadata?.displayName || data?.displayName,
+    state,
+    done,
+    createdAt: meta?.createdAt || updatedAt,
+    updatedAt,
+  });
+
+  if (state === 'JOB_STATE_FAILED' || state === 'JOB_STATE_CANCELLED' || state === 'JOB_STATE_EXPIRED') {
+    return {
+      jobName: cleanJobName,
+      model: targetModel,
+      state,
+      done: true,
+      displayName: meta?.displayName,
+      keyFingerprint: pinned.keyFingerprint,
+      maskedKey: pinned.maskedKey,
+      itemIds,
+      ...(extractBatchStats(data) ? { batchStats: extractBatchStats(data) } : {}),
+      error: data?.error?.message || `Batch job ended in state ${state}`,
+      createdAt: meta?.createdAt,
+      updatedAt,
+    };
+  }
+
+  let results: PaidBatchJobItemResult[] | undefined;
+  const inlinedResponses =
+    data?.response?.inlinedResponses?.inlinedResponses ||
+    data?.dest?.inlinedResponses ||
+    data?.metadata?.output?.inlinedResponses?.inlinedResponses;
+
+  if (Array.isArray(inlinedResponses)) {
+    results = parseBatchItemResponses(inlinedResponses, itemIds);
+  } else if (done && responsesFile && options?.autoDownload !== false) {
+    results = await downloadGeminiBatchResults(responsesFile, {
+      jobName: cleanJobName,
+      itemIds,
+      pinnedKeyFingerprint: pinned.keyFingerprint,
+      model: targetModel,
+      abortSignal: options?.abortSignal,
+    });
+  }
+
+  return {
+    jobName: cleanJobName,
+    model: targetModel,
+    state,
+    done,
+    displayName: meta?.displayName,
+    keyFingerprint: pinned.keyFingerprint,
+    maskedKey: pinned.maskedKey,
+    itemIds,
+    ...(responsesFile ? { responsesFile } : {}),
+    ...(extractBatchStats(data) ? { batchStats: extractBatchStats(data) } : {}),
+    ...(results ? { results } : {}),
+    createdAt: meta?.createdAt,
+    updatedAt,
+  };
+}
+
+/**
+ * Cancels an in-flight Gemini Paid Async Batch job (`POST /v1beta/${jobName}:cancel`)
+ * using the pinned project key and updates/cleans persisted batch metadata.
+ */
+export async function cancelGeminiBatchJob(
+  jobName: string,
+  options?: { abortSignal?: AbortSignal; removeFromStorage?: boolean }
+): Promise<PaidBatchJobStatus> {
+  if (!jobName || !jobName.trim()) {
+    throw new Error('Batch job name is required for cancellation.');
+  }
+
+  const cleanJobName = jobName.replace(/^\/+/, '').trim();
+  const meta = getStoredPaidBatchJob(cleanJobName);
+  const targetModel = resolveApiTargetModel(meta?.model || DEFAULT_SELECTED_MODEL);
+  const pinned = resolvePaidKeyByFingerprint(meta?.keyFingerprint);
+
+  await executeWithApiKeyFailover(
+    async (_client, apiKey) => {
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/${cleanJobName}:cancel`;
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'x-goog-api-key': apiKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({}),
+        signal: options?.abortSignal,
+      });
+      if (!res.ok) {
+        throw await buildGeminiHttpError(res, 'Batch API cancel');
+      }
+      return await res.json().catch(() => ({}));
+    },
+    {
+      selectedModel: targetModel,
+      pinnedKeyFingerprint: pinned.keyFingerprint,
+      abortSignal: options?.abortSignal,
+    }
+  );
+
+  const updatedAt = Date.now();
+  if (options?.removeFromStorage) {
+    removeStoredPaidBatchJob(cleanJobName);
+  } else {
+    saveStoredPaidBatchJob({
+      jobName: cleanJobName,
+      model: targetModel,
+      keyFingerprint: pinned.keyFingerprint,
+      maskedKey: pinned.maskedKey,
+      itemIds: meta?.itemIds || [],
+      displayName: meta?.displayName,
+      state: 'JOB_STATE_CANCELLED',
+      done: true,
+      createdAt: meta?.createdAt || updatedAt,
+      updatedAt,
+    });
+  }
+
+  return {
+    jobName: cleanJobName,
+    model: targetModel,
+    state: 'JOB_STATE_CANCELLED',
+    done: true,
+    displayName: meta?.displayName,
+    keyFingerprint: pinned.keyFingerprint,
+    maskedKey: pinned.maskedKey,
+    itemIds: meta?.itemIds || [],
+    createdAt: meta?.createdAt,
+    updatedAt,
+  };
+}
+
 
 
