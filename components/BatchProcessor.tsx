@@ -62,11 +62,13 @@ import {
     getStoredPaidBatchJobs,
     removeStoredPaidBatchJob,
     clearCompletedPaidBatchJobs,
+    setPaidFlexModeEnabled,
 } from '../services/apiKeyService';
 
 const BATCH_DRIVE_FOLDER_KEY = 'radiologyDictationBatchDriveFolder';
 const BATCH_SESSION_TIMESTAMP_KEY = 'radiologyDictationBatchSessionTimestamp';
 const BATCH_DRIVE_SYNCED_HASH_KEY = 'radiologyDictationBatchDriveSyncedHash';
+const PAID_BATCH_ASYNC_MODE_KEY = 'raddoc_batch_paid_async_mode';
 
 
 type BatchStatus = 'idle' | 'recording' | 'paused' | 'complete' | 'processing' | 'error';
@@ -108,6 +110,7 @@ interface BatchProcessorProps {
     onClearInitialFiles?: () => void;
     onSaveToDrive?: (result: SaveResult) => void;
     onAutoSyncGlobalModel?: (winningModel: string, requestedModel: string) => void;
+    onSelectModel?: (model: string) => void;
     onOpenApiKeyModal?: () => void;
     onOpenHelpGuide?: (tab?: HelpGuideTab) => void;
 }
@@ -217,10 +220,18 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
     onClearInitialFiles,
     onSaveToDrive,
     onAutoSyncGlobalModel,
+    onSelectModel,
     onOpenApiKeyModal,
     onOpenHelpGuide,
 }) => {
     const billingStatus = useBillingAndGatewayStatus();
+    const [isPaidAsyncMode, setIsPaidAsyncMode] = useState<boolean>(() =>
+        safeLocalStorage.getItem<boolean>(PAID_BATCH_ASYNC_MODE_KEY, false)
+    );
+    const handleTogglePaidAsyncMode = useCallback((nextAsync: boolean) => {
+        setIsPaidAsyncMode(nextAsync);
+        safeLocalStorage.setItem(PAID_BATCH_ASYNC_MODE_KEY, nextAsync);
+    }, []);
     const [batchRoutingProgress, setBatchRoutingProgress] = useState<Record<string, RoutingProgressUpdate>>({});
     const [batchFlexProgress, setBatchFlexProgress] = useState<Record<string, FlexProgressUpdate>>({});
     const batchSwitchCtrlRefs = useRef<Record<string, AbortController>>({});
@@ -1765,7 +1776,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
             return;
         }
         if (!billingStatus.hasPaidKeys) {
-            setPaidBatchJobsError('Paid Google Mode requires your own Paid Google AI Studio API key before submitting Async Batch jobs.');
+            setPaidBatchJobsError('Paid Google Key requires your own Paid Google AI Studio API key before sending Offline Queue batches.');
             onOpenApiKeyModal?.();
             return;
         }
@@ -1792,9 +1803,9 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                 displayName: `Radiology Batch (${items.length} case${items.length === 1 ? '' : 's'})`,
             });
             setStoredPaidBatchJobs(getStoredPaidBatchJobs());
-            showNotification(`Submitted Paid Async Batch (${getModelDisplayLabel(jobStatus.model)}) — safe to close or refresh this tab.`);
+            showNotification(`Sent batch to Offline Queue (${getModelDisplayLabel(jobStatus.model)}) — safe to close or refresh this tab.`);
         } catch (err) {
-            const msg = err instanceof Error ? err.message : 'Failed to submit Paid Async Batch job.';
+            const msg = err instanceof Error ? err.message : 'Failed to send batch to Offline Queue.';
             setPaidBatchJobsError(msg);
         } finally {
             setIsSubmittingPaidAsyncBatch(false);
@@ -1807,7 +1818,9 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
         try {
             const status = await pollGeminiBatchJob(jobName, { autoDownload: false });
             setStoredPaidBatchJobs(getStoredPaidBatchJobs());
-            showNotification(`Batch ${status.displayName || jobName}: ${status.state}`);
+            const s = String(status.state || '');
+            const plainState = s.includes('SUCCEEDED') ? 'Ready to Load' : s.includes('RUNNING') || s.includes('ACTIVE') ? 'Processing...' : s.includes('FAILED') ? 'Failed' : s.includes('CANCEL') ? 'Cancelled' : 'Queued';
+            showNotification(`Batch ${status.displayName || 'Offline Batch'}: ${plainState}`);
         } catch (err) {
             setPaidBatchJobsError(err instanceof Error ? err.message : 'Failed to refresh batch status.');
         } finally {
@@ -1830,7 +1843,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                 });
             }
             if (results.length === 0) {
-                showNotification(`Job is in state ${status.state}. No completed report outputs available yet.`);
+                showNotification('This offline batch is still processing. No completed report outputs are ready yet.');
                 setStoredPaidBatchJobs(getStoredPaidBatchJobs());
                 return;
             }
@@ -1862,7 +1875,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                     if (!firstLoadedId) firstLoadedId = r.id;
                     return {
                         id: r.id,
-                        name: `${job.displayName || 'Async Batch'} #${idx + 1}`,
+                        name: `${job.displayName || 'Offline Batch'} #${idx + 1}`,
                         audioBlobs: [],
                         findings: r.error ? null : r.findings,
                         status: (r.error ? 'error' : 'complete') as BatchStatus,
@@ -1882,7 +1895,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                 setOpenAccordion(firstLoadedId);
             }
             setStoredPaidBatchJobs(getStoredPaidBatchJobs());
-            showNotification(`Loaded ${results.length} transcript(s) from Paid Async Batch!`);
+            showNotification(`Loaded ${results.length} transcript(s) from Offline Queue Batch!`);
         } catch (err) {
             setPaidBatchJobsError(err instanceof Error ? err.message : 'Failed to load batch results.');
         } finally {
@@ -3492,6 +3505,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
 
             <BillingMicGuardBanner
                 selectedModel={selectedModel}
+                onSelectModel={onSelectModel}
                 onOpenApiKeyModal={onOpenApiKeyModal}
                 onOpenHelpGuide={onOpenHelpGuide}
                 isExperimentalAudioFilterEnabled={useExperimentalAudioFilter}
@@ -3564,7 +3578,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                 Interrupted Audio Recording Detected
                             </p>
                             <p className="text-xs sm:text-sm text-amber-700 dark:text-amber-300">
-                                Found un-saved audio recorded at {new Date(unsavedSession.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })} ({ (unsavedSession.totalBytes / 1024).toFixed(1) } KB). You can restore it as a new batch dictation.
+                                Found unsaved audio recorded at {new Date(unsavedSession.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })} ({ (unsavedSession.totalBytes / 1024).toFixed(1) } KB). You can restore it as a new batch dictation.
                             </p>
                         </div>
                     </div>
@@ -3782,7 +3796,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                                                 <DownloadIcon className="w-4 h-4" /> {batch.compactedAudioBlob ? 'Original' : 'Download'}
                                                             </button>
                                                             {batch.compactedAudioBlob && batch.compactedAudioBlob.size > 0 && (
-                                                                <button onClick={() => handleDownloadCompacted(batch)} className="flex items-center gap-1.5 bg-amber-600 text-white p-2 rounded-lg hover:bg-amber-700 transition-colors text-sm px-3" aria-label={`Download compacted audio for ${batch.name}`} title="Download VAD-trimmed Ogg/Opus (32 kbps) compacted audio">
+                                                                <button onClick={() => handleDownloadCompacted(batch)} className="flex items-center gap-1.5 bg-amber-600 text-white p-2 rounded-lg hover:bg-amber-700 transition-colors text-sm px-3" aria-label={`Download compacted audio for ${batch.name}`} title="Download compacted audio (silent pauses removed)">
                                                                     <DownloadIcon className="w-4 h-4" /> Compacted
                                                                 </button>
                                                             )}
@@ -3801,9 +3815,9 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                                         onClick={() => handleDownloadAndStop(batch)} 
                                                         disabled={isBusy}
                                                         className="flex items-center gap-1.5 bg-slate-700 hover:bg-slate-800 text-white p-2 rounded-lg transition-colors text-sm px-3 shadow-xs cursor-pointer font-semibold disabled:cursor-wait"
-                                                        title="Download full dictated audio and finalize this batch recording"
+                                                        title="Stop recording, download audio, and keep in this batch"
                                                     >
-                                                        <DownloadIcon className="w-4 h-4 text-emerald-400" /> Download Audio
+                                                        <DownloadIcon className="w-4 h-4 text-emerald-400" /> Save &amp; Finish Audio
                                                     </button>
                                                     <button onClick={handleStop} className="flex items-center gap-2 bg-red-600 text-white p-2 rounded-lg hover:bg-red-700 transition-colors text-sm px-3 disabled:cursor-wait" disabled={isBusy}>
                                                         <StopIcon className="w-4 h-4"/> Stop
@@ -3829,7 +3843,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                                             </button>
                                                         )}
                                                         {batch.compactedAudioBlob && batch.compactedAudioBlob.size > 0 && (
-                                                            <button onClick={() => handleDownloadCompacted(batch)} className="flex items-center gap-1.5 bg-amber-600 text-white p-2 rounded-lg hover:bg-amber-700 transition-colors text-sm px-3" aria-label={`Download compacted audio for ${batch.name}`} title="Download VAD-trimmed Ogg/Opus (32 kbps) compacted audio">
+                                                            <button onClick={() => handleDownloadCompacted(batch)} className="flex items-center gap-1.5 bg-amber-600 text-white p-2 rounded-lg hover:bg-amber-700 transition-colors text-sm px-3" aria-label={`Download compacted audio for ${batch.name}`} title="Download compacted audio (silent pauses removed)">
                                                                 <DownloadIcon className="w-4 h-4" /> Compacted
                                                             </button>
                                                         )}
@@ -3928,7 +3942,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                                         </button>
                                                     )}
                                                     {batch.compactedAudioBlob && batch.compactedAudioBlob.size > 0 && (
-                                                        <button onClick={() => handleDownloadCompacted(batch)} className="flex items-center gap-1.5 bg-amber-600 text-white p-1.5 rounded-lg hover:bg-amber-700 transition-colors text-xs px-2.5 font-medium shadow-2xs" aria-label={`Download compacted audio for ${batch.name}`} title="Download VAD-trimmed Ogg/Opus (32 kbps) compacted audio">
+                                                        <button onClick={() => handleDownloadCompacted(batch)} className="flex items-center gap-1.5 bg-amber-600 text-white p-1.5 rounded-lg hover:bg-amber-700 transition-colors text-xs px-2.5 font-medium shadow-2xs" aria-label={`Download compacted audio for ${batch.name}`} title="Download compacted audio (silent pauses removed)">
                                                             <DownloadIcon className="w-3.5 h-3.5" /> Compacted Audio
                                                         </button>
                                                     )}
@@ -3969,23 +3983,117 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
             </div>
 
             {billingStatus.tierMode === 'paid' && (
-                <div className="mt-5 p-3.5 rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/70 dark:bg-indigo-950/30 text-xs text-indigo-950 dark:text-indigo-200 flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                        <p className="font-bold text-indigo-900 dark:text-indigo-100">
-                            Paid Async Batch (50% Off, All 7 Models)
-                        </p>
-                        <p className="mt-0.5 leading-relaxed opacity-90">
-                            Half price across all 7 models (including Robotics ER-2); takes minutes to hours — safe to close or refresh this tab and load completed reports later.
-                        </p>
+                <div className="mt-5 p-4 rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/70 dark:bg-indigo-950/30 text-xs text-indigo-950 dark:text-indigo-200 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-bold text-sm text-indigo-950 dark:text-indigo-100">
+                            Batch Speed Mode (Paid Google Key)
+                        </span>
+                        {onOpenHelpGuide && (
+                            <button
+                                type="button"
+                                onClick={() => onOpenHelpGuide('upi_paid_savings')}
+                                className="text-xs font-bold text-indigo-700 dark:text-indigo-300 underline cursor-pointer shrink-0"
+                            >
+                                Cost &amp; Speed Guide ?
+                            </button>
+                        )}
                     </div>
-                    {onOpenHelpGuide && (
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2" role="radiogroup" aria-label="Paid Batch Processing Speed">
                         <button
                             type="button"
-                            onClick={() => onOpenHelpGuide('upi_paid_savings')}
-                            className="text-xs font-bold underline cursor-pointer shrink-0"
+                            role="radio"
+                            aria-checked={!isPaidAsyncMode}
+                            onClick={() => handleTogglePaidAsyncMode(false)}
+                            className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                                !isPaidAsyncMode
+                                    ? 'bg-white dark:bg-slate-900 border-emerald-500 ring-1 ring-emerald-500/40 shadow-xs'
+                                    : 'bg-white/60 dark:bg-slate-900/40 border-indigo-200/80 dark:border-indigo-800/60 hover:border-indigo-400'
+                            }`}
                         >
-                            How Async Batch Works ?
+                            <div className="flex items-center justify-between gap-2">
+                                <span className="font-bold text-slate-900 dark:text-white">
+                                    Immediate Output — Run Live Now
+                                </span>
+                                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                                    !isPaidAsyncMode
+                                        ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                        : 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                                }`}>
+                                    Immediate
+                                </span>
+                            </div>
+                            <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-1 leading-snug">
+                                Runs live right here via Create All Transcripts ({billingStatus.paidFlexEnabled ? '50% Off Flex ~15–45s' : 'Instant Speed ~1–5s'}).
+                            </p>
                         </button>
+
+                        <button
+                            type="button"
+                            role="radio"
+                            aria-checked={isPaidAsyncMode}
+                            onClick={() => handleTogglePaidAsyncMode(true)}
+                            className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                                isPaidAsyncMode
+                                    ? 'bg-white dark:bg-slate-900 border-indigo-500 ring-1 ring-indigo-500/40 shadow-xs'
+                                    : 'bg-white/60 dark:bg-slate-900/40 border-indigo-200/80 dark:border-indigo-800/60 hover:border-indigo-400'
+                            }`}
+                        >
+                            <div className="flex items-center justify-between gap-2">
+                                <span className="font-bold text-slate-900 dark:text-white">
+                                    Offline Queue — Background Batch (50% Off)
+                                </span>
+                                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                                    isPaidAsyncMode
+                                        ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-200'
+                                        : 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                                }`}>
+                                    50% Off • All 7 Models
+                                </span>
+                            </div>
+                            <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-1 leading-snug">
+                                Background queue (minutes to hours, includes Robotics ER-2). Safe to close or refresh this tab.
+                            </p>
+                        </button>
+                    </div>
+
+                    {!isPaidAsyncMode ? (
+                        <div className="p-2.5 rounded-lg bg-white/90 dark:bg-slate-900/70 border border-indigo-200/70 dark:border-indigo-800/50 flex flex-wrap items-center justify-between gap-2">
+                            <div className="text-[11px] text-slate-700 dark:text-slate-300">
+                                <strong>Live Speed:</strong>{' '}
+                                {billingStatus.paidFlexEnabled
+                                    ? '50% Off Flex (~15–45s on 6/7 models; Robotics runs Instant Speed).'
+                                    : 'Instant Speed (~1–5s across all 7 models).'}
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                    type="button"
+                                    onClick={() => setPaidFlexModeEnabled(false)}
+                                    className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
+                                        !billingStatus.paidFlexEnabled
+                                            ? 'bg-blue-600 text-white'
+                                            : 'bg-slate-200 hover:bg-slate-300 text-slate-800 dark:bg-slate-700 dark:hover:bg-slate-600 dark:text-slate-200'
+                                    }`}
+                                >
+                                    Instant Speed (~1–5s)
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setPaidFlexModeEnabled(true)}
+                                    className={`px-2.5 py-1 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
+                                        billingStatus.paidFlexEnabled
+                                            ? 'bg-emerald-600 text-white'
+                                            : 'bg-slate-200 hover:bg-slate-300 text-slate-800 dark:bg-slate-700 dark:hover:bg-slate-600 dark:text-slate-200'
+                                    }`}
+                                >
+                                    50% Off Flex (~15–45s)
+                                </button>
+                            </div>
+                        </div>
+                    ) : (
+                        <div className="p-2.5 rounded-lg bg-white/90 dark:bg-slate-900/70 border border-indigo-200/70 dark:border-indigo-800/50 text-[11px] text-slate-700 dark:text-slate-300 leading-relaxed">
+                            <strong>Note:</strong> Turning Offline Queue OFF gives immediate fast output right here. 50% Off Flex and Offline Queue Batch are separate <strong>50%-off</strong> tiers — enabling both does <strong>not</strong> stack to 75% off (for ~75–85% real savings, keep Silence Trim ON + pick Gemini 3.8 Flash + keep templates consistent).
+                        </div>
                     )}
                 </div>
             )}
@@ -4010,27 +4118,37 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                     <ReorderIcon className={`w-5 h-5 ${isBatchReorderMode ? 'text-blue-700 dark:text-blue-400' : 'text-slate-500 dark:text-slate-400'}`} />
                     {isBatchReorderMode ? 'Done Reordering' : 'Reorder Batches'}
                 </button>
-                <button 
-                    onClick={handleProcessAll}
-                    disabled={!hasProcessableRecordings || !allProcessed || isBusy}
-                    className="bg-green-600 text-white font-bold py-2 px-4 rounded-lg hover:bg-green-700 disabled:bg-green-300 disabled:cursor-not-allowed w-full sm:w-auto flex-grow"
-                >
-                    {allProcessed ? 'Create All Transcripts' : <><Spinner className="w-5 h-5 inline mr-2" /> Processing...</>}
-                </button>
-                {billingStatus.tierMode === 'paid' && (
-                    <button
-                        type="button"
-                        onClick={handleSubmitPaidAsyncBatch}
-                        disabled={isSubmittingPaidAsyncBatch || !batches.some(b => (b.status === 'complete' || b.status === 'paused' || b.status === 'idle') && (b.audioBlobs.length > 0 || (b.extraFiles && b.extraFiles.length > 0)) && !b.findings) || isBusy}
-                        className="bg-indigo-600 hover:bg-indigo-700 disabled:bg-indigo-300 dark:disabled:bg-indigo-900/50 disabled:cursor-not-allowed text-white font-bold py-2 px-4 rounded-lg w-full sm:w-auto flex items-center justify-center gap-2 shadow-xs cursor-pointer"
-                        title="Submit queued cases for 50% off asynchronous Gemini Batch processing across all 7 models"
+                {(billingStatus.tierMode !== 'paid' || !isPaidAsyncMode) ? (
+                    <button 
+                        onClick={handleProcessAll}
+                        disabled={!hasProcessableRecordings || !allProcessed || isBusy}
+                        className="bg-green-600 text-white font-bold py-2 px-4 rounded-lg hover:bg-green-700 disabled:bg-green-300 disabled:cursor-not-allowed w-full sm:w-auto flex-grow cursor-pointer"
                     >
-                        {isSubmittingPaidAsyncBatch ? (
-                            <><Spinner className="w-4 h-4" /> Submitting Async Batch...</>
-                        ) : (
-                            <span>Submit Paid Async Batch (50% Off)</span>
-                        )}
+                        {allProcessed ? 'Create All Transcripts' : <><Spinner className="w-5 h-5 inline mr-2" /> Processing...</>}
                     </button>
+                ) : (
+                    <>
+                        <button
+                            type="button"
+                            onClick={handleSubmitPaidAsyncBatch}
+                            disabled={isSubmittingPaidAsyncBatch || !batches.some(b => (b.status === 'complete' || b.status === 'paused' || b.status === 'idle') && (b.audioBlobs.length > 0 || (b.extraFiles && b.extraFiles.length > 0)) && !b.findings) || isBusy}
+                            className="bg-indigo-600 hover:bg-indigo-700 disabled:bg-indigo-300 dark:disabled:bg-indigo-900/50 disabled:cursor-not-allowed text-white font-bold py-2 px-4 rounded-lg w-full sm:w-auto flex-grow flex items-center justify-center gap-2 shadow-xs cursor-pointer"
+                            title="Send queued cases to Google's 50% off Offline Queue Batch across all 7 models"
+                        >
+                            {isSubmittingPaidAsyncBatch ? (
+                                <><Spinner className="w-4 h-4" /> Sending to Offline Queue...</>
+                            ) : (
+                                <span>Queue Offline Batch (50% Off)</span>
+                            )}
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => handleTogglePaidAsyncMode(false)}
+                            className="bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 dark:bg-emerald-950/40 dark:hover:bg-emerald-900/60 dark:text-emerald-200 dark:border-emerald-700 font-bold py-2 px-3.5 rounded-lg w-full sm:w-auto text-xs sm:text-sm cursor-pointer"
+                        >
+                            Switch Back to Immediate Output
+                        </button>
+                    </>
                 )}
                 <button
                     onClick={handleDownloadHTML}
@@ -4048,7 +4166,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                 </button>
             </div>
 
-            {/* Persistent Paid Async Batch Jobs Tracker */}
+            {/* Persistent Paid Offline Queue Batches Tracker */}
             {(() => {
                 const jobsList: StoredPaidBatchJobMeta[] = (Object.values(storedPaidBatchJobs) as StoredPaidBatchJobMeta[]).sort(
                     (a, b) => (b.createdAt || 0) - (a.createdAt || 0)
@@ -4068,10 +4186,10 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                         <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex items-center gap-2">
                                 <span className="text-sm font-bold text-slate-900 dark:text-white">
-                                    Async Batch Jobs ({jobsList.length})
+                                    Offline Queue Batches ({jobsList.length})
                                 </span>
                                 <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-200">
-                                    50% Off • Persisted Across Refresh
+                                    50% Off • Saved Across Refresh
                                 </span>
                             </div>
                             {jobsList.some((j) => j.done) && (
@@ -4097,6 +4215,17 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                 const stateStr = String(job.state || 'JOB_STATE_PENDING');
                                 const isSucceeded = stateStr.includes('SUCCEEDED');
                                 const isFailedOrCancelled = stateStr.includes('FAILED') || stateStr.includes('CANCELLED') || stateStr.includes('EXPIRED');
+                                const friendlyStateLabel = isSucceeded
+                                    ? 'Ready to Load'
+                                    : stateStr.includes('RUNNING') || stateStr.includes('ACTIVE')
+                                    ? 'Processing...'
+                                    : stateStr.includes('FAILED')
+                                    ? 'Failed'
+                                    : stateStr.includes('CANCEL')
+                                    ? 'Cancelled'
+                                    : stateStr.includes('EXPIRED')
+                                    ? 'Expired'
+                                    : 'Queued';
                                 const isJobBusy = activePaidBatchJobOp === job.jobName;
                                 return (
                                     <div
@@ -4106,7 +4235,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                         <div className="space-y-1 min-w-0">
                                             <div className="flex flex-wrap items-center gap-1.5">
                                                 <span className="font-bold text-slate-800 dark:text-slate-100 truncate">
-                                                    {job.displayName || job.jobName}
+                                                    {job.displayName || 'Offline Radiology Batch'}
                                                 </span>
                                                 <span
                                                     className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
@@ -4117,7 +4246,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                                             : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-200'
                                                     }`}
                                                 >
-                                                    {stateStr}
+                                                    {friendlyStateLabel}
                                                 </span>
                                                 <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-200">
                                                     {getModelDisplayLabel(job.model)}
@@ -4129,8 +4258,10 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                                 )}
                                             </div>
                                             <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                                                {job.itemIds.length} case{job.itemIds.length === 1 ? '' : 's'} • Elapsed: {formatElapsed(job.createdAt)} • Job ID:{' '}
-                                                <code className="font-mono">{job.jobName}</code>
+                                                {job.itemIds.length} case{job.itemIds.length === 1 ? '' : 's'} • Elapsed: {formatElapsed(job.createdAt)} •{' '}
+                                                <span title={`Reference ID: ${job.jobName}`} className="underline decoration-dotted cursor-help">
+                                                    Saved Reference
+                                                </span>
                                             </div>
                                         </div>
                                         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
@@ -4196,7 +4327,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                         return (
                             <div className="mb-4 p-3 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/90 dark:bg-slate-900/50 flex flex-wrap items-center justify-between gap-2 text-xs">
                                 <div className="flex flex-wrap items-center gap-2">
-                                    <span className="font-bold text-slate-700 dark:text-slate-200">Decision-1 Batch QA Triage:</span>
+                                    <span className="font-bold text-slate-700 dark:text-slate-200">Batch Safety Check:</span>
                                     {checkingCount > 0 && (
                                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-100 text-blue-800 dark:bg-blue-900/50 dark:text-blue-200 font-semibold">
                                             <Spinner className="w-3 h-3" /> {checkingCount} checking
@@ -4219,7 +4350,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                     )}
                                     {cleanSkippedCount > 0 && (
                                         <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 font-semibold">
-                                            {cleanSkippedCount} Clean (0 output tokens)
+                                            {cleanSkippedCount} Clean (₹0 extra AI check)
                                         </span>
                                     )}
                                 </div>
@@ -4340,7 +4471,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                                         className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-teal-50 text-teal-800 border border-teal-200 dark:bg-teal-950/50 dark:text-teal-300 dark:border-teal-800/80"
                                                         title={`Pre-filtered audio (${batch.prefilterStats.outputMimeType}, ${(batch.prefilterStats.originalBytes / 1024).toFixed(0)} KB → ${(batch.prefilterStats.outputBytes / 1024).toFixed(0)} KB)`}
                                                       >
-                                                        <span>VAD Pre-Trim</span>
+                                                        <span>Silence Trimmed</span>
                                                         <span>
                                                           {formatPrefilterDuration(batch.prefilterStats.originalDurationSec)} → {formatPrefilterDuration(batch.prefilterStats.keptDurationSec)}
                                                         </span>
@@ -4355,7 +4486,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                                           type="button"
                                                           onClick={() => handleDownloadCompacted(batch)}
                                                           className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 dark:bg-amber-900/50 dark:hover:bg-amber-800/70 dark:text-amber-200 dark:border-amber-700 transition-colors cursor-pointer"
-                                                          title="Download VAD-trimmed Ogg/Opus (32 kbps) compacted audio"
+                                                          title="Download compacted audio (silent pauses removed)"
                                                         >
                                                           <DownloadIcon className="w-3 h-3" /> Compacted ({batch.compactedAudioBlob.size >= 1024 * 1024 ? `${(batch.compactedAudioBlob.size / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(batch.compactedAudioBlob.size / 1024))} KB`})
                                                         </button>
@@ -4628,10 +4759,10 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                                                 <button
                                                                     onClick={() => setBatchRtfViewIds(prev => ({ ...prev, [batch.id]: !isRtfOpen }))}
                                                                     className={`text-sm font-semibold py-1 px-3 rounded-lg transition-colors flex items-center gap-1.5 ${isRtfOpen ? 'bg-blue-600 text-white hover:bg-blue-700' : 'bg-slate-200 text-slate-700 hover:bg-slate-300 dark:bg-slate-700 dark:text-slate-300 dark:hover:bg-slate-600'}`}
-                                                                    title="Toggle Rich Text Format (RTF) & Word editor for this batch"
+                                                                    title="Toggle Formatted Report & Word editor for this batch"
                                                                 >
                                                                     <span>📄</span>
-                                                                    <span>{isRtfOpen ? 'Hide RTF' : 'RTF Editor'}</span>
+                                                                    <span>{isRtfOpen ? 'Hide Editor' : 'Word / RTF Editor'}</span>
                                                                     {isBatchTemplateMode && (
                                                                         <span className="text-[10px] bg-white/20 text-white px-1.5 py-0.2 rounded-full">Template</span>
                                                                     )}
@@ -4734,7 +4865,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                                                     <button
                                                                         onClick={() => handleDownloadCompacted(batch)}
                                                                         className="text-sm font-semibold py-1.5 px-3 rounded-lg bg-amber-600 hover:bg-amber-700 text-white transition-colors flex items-center gap-1.5 shadow-xs"
-                                                                        title="Download VAD-trimmed Ogg/Opus (32 kbps) compacted audio"
+                                                                        title="Download compacted audio (silent pauses removed)"
                                                                     >
                                                                         <DownloadIcon className="w-4 h-4" />
                                                                         <span>Download Compacted Audio</span>
@@ -4748,7 +4879,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                                                         <div className="flex items-center gap-2">
                                                                             <span className="text-base">📄</span>
                                                                             <h4 className="text-xs sm:text-sm font-bold text-slate-800 dark:text-slate-100">
-                                                                                Rich Text Format (RTF) Editor & Template Output: {batch.name}
+                                                                                Formatted Report Editor & Template Output: {batch.name}
                                                                             </h4>
                                                                             {isBatchTemplateMode && (
                                                                                 <span className="text-[10px] bg-blue-600 text-white font-bold px-2 py-0.5 rounded-full">
@@ -5338,7 +5469,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                                                 <button
                                                                     onClick={() => handleDownloadCompacted(batch)}
                                                                     className="bg-amber-600 text-white font-bold py-2.5 px-5 rounded-xl hover:bg-amber-700 focus:outline-none focus:ring-2 focus:ring-amber-500 focus:ring-opacity-50 transition-all shadow-sm w-full lg:w-auto flex items-center justify-center gap-2 min-h-[44px]"
-                                                                    title="Download VAD-trimmed Ogg/Opus (32 kbps) compacted audio"
+                                                                    title="Download compacted audio (silent pauses removed)"
                                                                 >
                                                                     <DownloadIcon className="w-4 h-4" />
                                                                     Download Compacted Audio

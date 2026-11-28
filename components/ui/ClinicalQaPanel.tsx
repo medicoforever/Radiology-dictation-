@@ -61,7 +61,7 @@ const ClinicalQaPanel: React.FC<ClinicalQaPanelProps> = ({
       >
         <Spinner className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
         <span className="font-medium">
-          Running Gemini Decision-1 Clinical QA (laterality, contradictions, impression numbers, critical urgency &amp; completeness)...
+          Running Auto Error Check (laterality, contradictions, impression numbers, critical urgency &amp; completeness)...
         </span>
       </div>
     );
@@ -108,7 +108,7 @@ const ClinicalQaPanel: React.FC<ClinicalQaPanelProps> = ({
                   {urgencyMeta.label}
                 </span>
                 <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-white/80 dark:bg-slate-900/60 border border-current/20">
-                  Acuity {criticalUrgency.expectedScore.toFixed(2)}/3 • {Math.round(criticalUrgency.confidence * 100)}% conf
+                  Urgency Score {criticalUrgency.expectedScore.toFixed(1)}/3 • {Math.round(criticalUrgency.confidence * 100)}% confidence
                 </span>
               </div>
               <p className="text-xs opacity-90 mt-0.5">
@@ -147,7 +147,7 @@ const ClinicalQaPanel: React.FC<ClinicalQaPanelProps> = ({
               </span>
             ) : (
               <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                0 flags • Generative call skipped
+                No safety issues found • Fast check passed
               </span>
             )}
             {typeof decisionLatencyMs === 'number' && (
@@ -163,7 +163,7 @@ const ClinicalQaPanel: React.FC<ClinicalQaPanelProps> = ({
           {rules.map((rule) => (
             <span
               key={rule.id}
-              title={`${rule.label}: P(issue)=${(rule.probability * 100).toFixed(0)}% | Confidence=${(rule.confidence * 100).toFixed(0)}% (Threshold ≥ 70%)`}
+              title={`${rule.label}: Flag likelihood ${(rule.probability * 100).toFixed(0)}% • Confidence ${(rule.confidence * 100).toFixed(0)}% (Threshold ≥ 70%)`}
               className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-semibold border ${
                 rule.triggered
                   ? 'bg-amber-100/90 dark:bg-amber-950/60 border-amber-400 dark:border-amber-700 text-amber-900 dark:text-amber-200'

@@ -361,10 +361,10 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
             </span>
           </div>
           <h2 className="text-lg sm:text-xl font-extrabold tracking-tight mt-1">
-            Rich Text Format (RTF) Report Editor
+            Formatted Report Editor (Word / PACS Ready)
           </h2>
           <p className="text-xs text-blue-100/90 mt-0.5">
-            Full WYSIWYG editor with live formatting, abnormal findings bolding, and export to Word / RTF / RIS.
+            Edit text &amp; bolding live, mark abnormal findings, and copy for PACS/RIS or download as Word (.docx) or RTF.
           </p>
         </div>
 
@@ -704,7 +704,7 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
       <div className="bg-slate-100 dark:bg-slate-800/70 px-5 py-2.5 border-t border-slate-200 dark:border-slate-700/60 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
         <div className="flex items-center gap-2">
           <span className="inline-block w-2 h-2 rounded-full bg-emerald-500" />
-          <span>Rich Text Format Editor is active as the primary view for template merging.</span>
+          <span>Formatted Report Editor is active for viewing and editing your merged template.</span>
         </div>
         <div>
           <span>The standard structured HTML report & individual findings are available directly below.</span>

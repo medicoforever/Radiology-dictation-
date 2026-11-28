@@ -244,8 +244,8 @@ export const DriveStatusBadge: React.FC<DriveStatusBadgeProps> = ({ lastSaveResu
 
             {/* Telegram Authorization note */}
             <div className="p-2 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200/60 dark:border-slate-700/60 text-[10.5px] text-slate-600 dark:text-slate-400 leading-normal">
-              <span className="font-semibold text-slate-700 dark:text-slate-300">Need access? </span>
-              Message your Google email to{' '}
+              <span className="font-semibold text-slate-700 dark:text-slate-300">First-time setup: </span>
+              Because Drive Sync uses private clinical-test access, message your Gmail address to{' '}
               <a
                 href="https://t.me/raddoc96"
                 target="_blank"
@@ -253,7 +253,8 @@ export const DriveStatusBadge: React.FC<DriveStatusBadgeProps> = ({ lastSaveResu
                 className="font-bold underline text-blue-600 dark:text-blue-400"
               >
                 @raddoc96 on Telegram
-              </a>.
+              </a>{' '}
+              to enable automatic saving to your personal Google Drive.
             </div>
 
             {/* Connected Account actions */}
@@ -289,7 +290,7 @@ export const DriveStatusBadge: React.FC<DriveStatusBadgeProps> = ({ lastSaveResu
             <button onClick={() => setError(null)} className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-sm cursor-pointer">✕</button>
           </div>
           <p className="text-[11.5px] text-slate-700 dark:text-slate-200 leading-relaxed">
-            To connect your Google Drive and securely sync your dictated findings across devices, please send a message with your Google email address on Telegram to{' '}
+            Because Drive Sync currently uses Google&apos;s private clinical-test access, your Gmail needs a one-time allowlist approval before signing in. Please message your Google email address on Telegram to{' '}
             <a
               href="https://t.me/raddoc96"
               target="_blank"
@@ -298,7 +299,7 @@ export const DriveStatusBadge: React.FC<DriveStatusBadgeProps> = ({ lastSaveResu
             >
               https://t.me/raddoc96
             </a>{' '}
-            so your account can be authorized.
+            — once added, all reports auto-save directly into your personal Google Drive.
           </p>
           <div className="flex items-center justify-between pt-1.5 border-t border-slate-100 dark:border-slate-700">
             <a
@@ -355,7 +356,7 @@ export const DriveStatusBadge: React.FC<DriveStatusBadgeProps> = ({ lastSaveResu
                 <span>Connecting Your Google Drive (Account Authorization)</span>
               </div>
               <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed font-medium">
-                To connect your Google Drive to this app so your dictated findings can be saved and accessed from anywhere, your email address needs to be added to the authorized users list. Please reach out on Telegram at{' '}
+                Because Drive Sync uses private clinical-test access, your Gmail address needs a one-time allowlist approval before signing in. Reach out on Telegram at{' '}
                 <a
                   href="https://t.me/raddoc96"
                   target="_blank"
@@ -364,7 +365,7 @@ export const DriveStatusBadge: React.FC<DriveStatusBadgeProps> = ({ lastSaveResu
                 >
                   https://t.me/raddoc96
                 </a>{' '}
-                with your Google email to get your access authorized.
+                with your Gmail — once added, you can auto-save all dictated reports straight into your personal Google Drive.
               </p>
               <div className="pt-1">
                 <a

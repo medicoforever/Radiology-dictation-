@@ -2,9 +2,9 @@
  * AUTONOMOUS AGENT ORCHESTRATOR SERVICE
  * (C) 2024-2026 RADDOC™ - Medical AI Dictation Suite
  * 
- * Implements Riley Brown's "Personal Superapp" architecture:
- * 1. Agent-Readable State: Generates a single-pass, structured JSON Execution Manifest.
- * 2. Shell + Slices: Coordinates functional slices behind the scenes (Single Dictation,
+ * Multi-patient radiology orchestration & file-handoff service:
+ * 1. Structured Plan: Generates a single-pass, structured JSON Execution Plan.
+ * 2. Modular Coordinators: Coordinates downstream workflows behind the scenes (Single Dictation,
  *    Batch Processing, Template Matching, Multi-Region Merge, Google Drive Auto-Save,
  *    and HTML Report Exports).
  * 3. Cross-Turn Entity Resolution: Consolidates fragmented findings for the same patient
@@ -249,13 +249,13 @@ YOUR CORE TASKS:
 5. STORAGE, SYNC & EXPORT DIRECTIVES:
    - Detect if the user says to save to Google Drive (e.g., "save to google drive", "auto-save to drive", "sync this report to drive") -> globalDirectives.saveToDrive = true.
    - Detect if the user says to download HTML (e.g., "download html", "download all htmls", "export html report", "download batch html") -> globalDirectives.downloadHtml = true.
-   - Detect if the user says to sync to workstation (e.g., "sync to workstation", "send to workstation", "workstation sync", "sync report") -> globalDirectives.syncToWorkstation = true.
+   - Automatic spoken workstation sync is disabled in this build -> always set globalDirectives.syncToWorkstation = false (doctors use the manual Workstation Sync button instead).
 
 6. CLINICAL FINDINGS PURITY & MACRO EXPANSION:
    - Transcribe each patient's actual observations into clean, line-by-line radiology findings. Remove conversational meta-instructions (like "put this in batch", "going back to patient 1", "save to drive") from the clinical findings array itself.
    - If the doctor dictates a known macro trigger or says "macro [name]", expand the macro text directly into the patient's findings.
 
-7. ATTACHED FILES HANDOFF (ZERO-READ PRINCIPLE):
+7. ATTACHED FILES HANDOFF (ASSIGN BY REFERENCE ONLY):
    - The user may upload reference files (such as scans, prior reports, images, documents) and optionally assign names/labels to them or refer to them as "first uploaded file", "File 1", "Brain MRI scan", etc.
    - You MUST NOT read or parse the file contents yourself; your job is strictly to assign/hand over the referenced file(s) to the appropriate patient report(s) based on what the doctor dictates in the audio (e.g. "attach the first uploaded file to Patient 1", "use the Brain MRI for Patient 2", "attach all files to batch").
    - Set "attachedFileIndices" in the patient item to an array of 1-based indices (e.g., [1, 2]) of any files to hand over.
@@ -298,7 +298,7 @@ Respond with ONLY valid JSON adhering to this schema:
   "globalDirectives": {
     "saveToDrive": true,
     "downloadHtml": true,
-    "syncToWorkstation": true
+    "syncToWorkstation": false
   },
   "macrosToCreate": [
     {
@@ -370,7 +370,7 @@ export async function parseAutonomousAudioDictation(
   const targetModel = resolveApiTargetModel(selectedModel);
   if (isPaidDirectActive() && !hasUserApiKeys()) {
     throw new Error(
-      "Paid Mode is active, but no Paid Gemini API key is saved yet. Click 'API Keys' to add your Google AI Studio Paid key, or switch back to Free Mode."
+      "Paid Google Key is active, but no paid key is saved yet. Click the Key icon (Billing & API Keys) at the top to add your key, or switch to Free Mode (₹0)."
     );
   }
   if (isUpiGatewayActive()) {
@@ -445,7 +445,7 @@ If the doctor mentions assigning any of these files or notes to a patient, set t
 
             const parsedPlan: AutonomousExecutionPlan = JSON.parse(cleanJson);
             if (!parsedPlan.patients || !Array.isArray(parsedPlan.patients)) {
-              throw new Error("Invalid plan structure: 'patients' array is missing.");
+              throw new Error("Could not organize the patient cases cleanly. Please retry processing.");
             }
 
             return parsedPlan;
@@ -499,7 +499,7 @@ CRITICAL DIRECTIVES FOR APPLYING FEEDBACK:
      "globalDirectives": {
        "saveToDrive": true,
        "downloadHtml": true,
-       "syncToWorkstation": true
+       "syncToWorkstation": false
      },
      "macrosToCreate": [],
      "vocabularyToCreate": [],
@@ -539,7 +539,7 @@ export async function parseAutonomousFeedbackDictation(
   const targetModel = resolveApiTargetModel(selectedModel || DEFAULT_SELECTED_MODEL);
   if (isPaidDirectActive() && !hasUserApiKeys()) {
     throw new Error(
-      "Paid Mode is active, but no Paid Gemini API key is saved yet. Click 'API Keys' to add your Google AI Studio Paid key, or switch back to Free Mode."
+      "Paid Google Key is active, but no paid key is saved yet. Click the Key icon (Billing & API Keys) at the top to add your key, or switch to Free Mode (₹0)."
     );
   }
   const hasFeedbackAudio = Boolean(feedbackAudioBlob && feedbackAudioBlob.size > 0);
@@ -614,7 +614,7 @@ ${p.findings.map(f => `  * ${f}`).join('\n')}
     }
     const parsedPlan: AutonomousExecutionPlan = JSON.parse(cleanJson);
     if (!parsedPlan.patients || !Array.isArray(parsedPlan.patients)) {
-      throw new Error("Invalid plan structure: 'patients' array is missing in feedback response.");
+      throw new Error("Could not organize the updated patient cases cleanly. Please retry processing.");
     }
     parsedPlan.patients = parsedPlan.patients.map((p, idx) => ({
       ...p,

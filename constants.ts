@@ -11,6 +11,36 @@ export type ModelFallbackPolicy = 'top_and_medium' | 'top_only' | 'selected_only
 export type ModelTaskType = 'transcription' | 'reasoning' | 'live_chunk';
 export type ThinkingLevel = 'minimal' | 'low' | 'medium' | 'high';
 
+export const ROUTING_POLICY_FIELD_LABEL = 'Backup Model Switching';
+
+export const ROUTING_POLICY_LABELS: Record<
+  ModelFallbackPolicy,
+  {
+    optionLabel: string;
+    shortBadge: string;
+    plainDescription: string;
+  }
+> = {
+  top_and_medium: {
+    optionLabel: 'Auto Switch (Use Any Backup When Busy)',
+    shortBadge: 'Auto Backup Safe',
+    plainDescription:
+      'Starts on your chosen AI Model. If busy or at daily limit, automatically tries Gemini 4 Hydrogen & 3.8 Flash, then fast backup models (Robotics, 3.6 Flash, 3 Flash Preview).',
+  },
+  top_only: {
+    optionLabel: 'Chosen Model + Best 2 Backups (4 Hydrogen & 3.8 Flash)',
+    shortBadge: 'Best 2 Backups Only',
+    plainDescription:
+      'Tries your chosen AI Model first, then backs up ONLY to Gemini 4 Hydrogen and Gemini 3.8 Flash when busy. Never drops to older backup models.',
+  },
+  selected_only: {
+    optionLabel: 'Never Switch (Stay on Chosen Model Only)',
+    shortBadge: 'Locked to Chosen Model',
+    plainDescription:
+      'Stays strictly on your chosen AI Model. Never switches automatically even if busy or at daily limit.',
+  },
+};
+
 export type GeminiThinkingTask = ModelTaskType;
 export type GeminiThinkingLevel = ThinkingLevel;
 
@@ -296,7 +326,8 @@ const MODEL_USD_PRICING_PER_1M: Record<string, ModelTokenPricingUsdPer1M> = {
   'gemini-3.5-flash-lite': { textIn: 0.30, audioIn: 0.30, out: 2.50, upiGatewayMultiplier: 1.05, supportedOnGateways: true },
 };
 
-const USD_TO_INR_WITH_GST = 93 * 1.18;
+export const USD_TO_INR_BASE = 93;
+export const USD_TO_INR_WITH_GST = USD_TO_INR_BASE * 1.18;
 const BASELINE_2MIN_PROMPT_TOKENS = 1500;
 const BASELINE_2MIN_AUDIO_TOKENS = 3840; // 120s * 32 audio tokens/sec
 const BASELINE_2MIN_OUTPUT_TOKENS = 800;
@@ -312,7 +343,8 @@ function normalizeCostMode(mode: string): PaidCostEstimationMode {
 
 /**
  * Estimates plain-English INR cost per 2-minute radiology dictation (incl. 18% GST)
- * for Free, Paid Instant Standard, Paid 50% Flex, Paid 50% Async Batch, and UPI Gateway modes.
+ * for Free Mode, Paid Google Key (Instant Speed / 50% Off Flex / Offline Queue Batch),
+ * and OpenRouter (UPI).
  */
 export function getEstimatedCostPer2MinInr(
   model: string,
@@ -330,9 +362,9 @@ export function getEstimatedCostPer2MinInr(
       inrPer2Min: 0,
       formattedInr: '₹0',
       usdPer2Min: 0,
-      discountLabel: 'Free daily quota',
+      discountLabel: 'Free daily limit',
       supportsRequestedTier: true,
-      plainEnglishSummary: `${modelLabel} costs ₹0 in Free Mode (daily free quota resets at 1:30 PM IST).`,
+      plainEnglishSummary: `${modelLabel} costs ₹0 in Free Mode (daily free limit resets at 1:30 PM IST).`,
     };
   }
 
@@ -354,10 +386,10 @@ export function getEstimatedCostPer2MinInr(
         inrPer2Min: inr,
         formattedInr,
         usdPer2Min: Math.round(standardUsd * 100000) / 100000,
-        discountLabel: 'Instant Standard (Flex unavailable)',
+        discountLabel: 'Instant Speed (Flex unavailable)',
         supportsRequestedTier: false,
-        fallbackNote: `${modelLabel} does not support 50% Off Flex mode and automatically uses Instant Standard Paid.`,
-        plainEnglishSummary: `~${formattedInr}/report (incl. 18% GST) — ${modelLabel} uses Instant Standard (1–5s) because Flex is unavailable for this model.`,
+        fallbackNote: `${modelLabel} does not support 50% Off Flex and automatically uses Instant Speed (Standard Paid).`,
+        plainEnglishSummary: `~${formattedInr}/report (incl. 18% GST) — ${modelLabel} uses Instant Speed (1–5s) because Flex is unavailable for this model.`,
       };
     }
     const flexUsd = standardUsd * 0.5;
@@ -372,7 +404,7 @@ export function getEstimatedCostPer2MinInr(
       usdPer2Min: Math.round(flexUsd * 100000) / 100000,
       discountLabel: '50% Off Flex',
       supportsRequestedTier: true,
-      plainEnglishSummary: `~${formattedInr}/report (incl. 18% GST, 50% off Standard) — usually finishes in 15–45 sec with zero model training.`,
+      plainEnglishSummary: `~${formattedInr}/report (incl. 18% GST, 50% off Instant) — usually finishes in 15–45 sec with zero model training.`,
     };
   }
 
@@ -388,11 +420,11 @@ export function getEstimatedCostPer2MinInr(
       inrPer2Min: inr,
       formattedInr,
       usdPer2Min: Math.round(batchUsd * 100000) / 100000,
-      discountLabel: supported ? '50% Off Async Batch' : 'Batch unavailable',
+      discountLabel: supported ? '50% Off Offline Batch' : 'Batch unavailable',
       supportsRequestedTier: supported,
       plainEnglishSummary: supported
-        ? `~${formattedInr}/report (incl. 18% GST, 50% off Standard) — bulk queue runs in the background (minutes to hours).`
-        : `${modelLabel} does not support Async Batch mode.`,
+        ? `~${formattedInr}/report (incl. 18% GST, 50% off Instant) — offline queue runs in the background (minutes to hours).`
+        : `${modelLabel} does not support Offline Queue Batch mode.`,
     };
   }
 
@@ -408,12 +440,13 @@ export function getEstimatedCostPer2MinInr(
       inrPer2Min: inr,
       formattedInr,
       usdPer2Min: Math.round(gwUsd * 100000) / 100000,
-      discountLabel: pricing.supportedOnGateways ? 'Text/Notes Only (Gateway Markup)' : 'Unsupported on UPI Gateways',
+      discountLabel: pricing.supportedOnGateways ? 'Voice Audio + Text (Gateway Markup)' : 'Unsupported on OpenRouter (UPI)',
       supportsRequestedTier: pricing.supportedOnGateways,
-      fallbackNote: 'Third-party UPI gateways do not support browser Gemini audio dictation or 50% Flex/Batch.',
+      fallbackNote:
+        'OpenRouter (UPI) supports browser voice dictation up to 14.5 MB (excludes Robotics ER-2 Preview and Google 50% Flex/Batch).',
       plainEnglishSummary: pricing.supportedOnGateways
-        ? `~${formattedInr} equivalent token cost (Text/Notes/Q&A only — audio dictation requires Google AI Studio Free or Paid).`
-        : `${modelLabel} is not available on AICredits or AIRouter. Choose another model or use Google AI Studio.`,
+        ? `~${formattedInr}/report est. via OpenRouter (UPI) (Voice Audio <=14.5 MB, Text, Notes & Q&A; no 50% Flex/Batch).`
+        : `${modelLabel} is not available via OpenRouter (UPI). Choose Gemini 4 Hydrogen, 3.8 Flash, or switch to Free Mode (₹0) / Paid Google Key.`,
     };
   }
 
@@ -426,7 +459,7 @@ export function getEstimatedCostPer2MinInr(
     inrPer2Min: inr,
     formattedInr,
     usdPer2Min: Math.round(standardUsd * 100000) / 100000,
-    discountLabel: 'Instant Standard Paid',
+    discountLabel: 'Instant Speed (~1–5s)',
     supportsRequestedTier: true,
     plainEnglishSummary: `~${formattedInr}/report (incl. 18% GST) — fastest 1–5 sec turnaround with zero model training.`,
   };

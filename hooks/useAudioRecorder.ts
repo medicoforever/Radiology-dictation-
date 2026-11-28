@@ -236,14 +236,14 @@ export const useAudioRecorder = (sessionScope = 'single'): AudioRecorderResult =
         const tracks = streamRef.current.getAudioTracks();
         const hasEndedTrack = tracks.some(t => t.readyState === 'ended');
         if (hasEndedTrack) {
-          handleUnexpectedStop('Microphone disconnected or track ended');
+          handleUnexpectedStop('Microphone was disconnected. Reconnect your mic and resume or save your audio.');
           return;
         }
       }
 
       // Stalled chunk check (if active, not paused, and no audio chunk arrived for > 7s)
       if (!isPausedRef.current && Date.now() - lastChunkTimestampRef.current > 7000) {
-        handleUnexpectedStop('Audio input stalled or ceased producing audio chunks');
+        handleUnexpectedStop('Microphone stopped sending sound — check mute switch or headset cable.');
         return;
       }
     };
@@ -351,7 +351,7 @@ export const useAudioRecorder = (sessionScope = 'single'): AudioRecorderResult =
       stream.getAudioTracks().forEach(track => {
         track.addEventListener('ended', () => {
           if (!isUserInitiatedStopRef.current && isRecordingRef.current) {
-            handleUnexpectedStop('Microphone disconnected or track ended');
+            handleUnexpectedStop('Microphone was disconnected. Reconnect your mic and resume or save your audio.');
           }
         });
         track.addEventListener('mute', () => {

@@ -312,7 +312,7 @@ export async function parseDocx(fileOrBlob: File | Blob): Promise<ParsedDocxResu
     };
   } catch (err) {
     console.error('Failed to parse docx with mammoth:', err);
-    throw new Error(err instanceof Error ? err.message : 'Failed to parse .docx file.');
+    throw new Error(err instanceof Error ? err.message : 'Could not read this Word (.docx) file. Please verify it is a valid .docx document.');
   }
 }
 

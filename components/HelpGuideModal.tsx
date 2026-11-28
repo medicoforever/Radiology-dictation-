@@ -28,6 +28,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { ROUTING_POLICY_FIELD_LABEL, ROUTING_POLICY_LABELS } from '../constants';
 
 export type HelpGuideTab =
   | 'quick_start'
@@ -65,21 +66,21 @@ const GUIDE_TABS: TabMeta[] = [
     id: 'modes_commands',
     label: '4 Modes & Voice Commands',
     shortLabel: '4 Modes & Voice',
-    subtitle: 'Single vs Live Stream vs Batch vs Autonomous + commands',
+    subtitle: 'Single vs Live Dictation vs Batch vs Autonomous + commands',
     icon: Mic,
   },
   {
     id: 'upi_paid_savings',
     label: 'UPI Payment, Paid Modes & Savings',
     shortLabel: 'UPI & Paid Savings',
-    subtitle: 'Free ₹0 tricks, India UPI prepay, 50% Flex/Batch & privacy',
+    subtitle: 'Free ₹0 tricks, India UPI prepay, 50% Flex/Batch & OpenRouter',
     icon: IndianRupee,
   },
   {
     id: 'settings',
     label: 'Settings Explained',
     shortLabel: 'Settings',
-    subtitle: 'All 7 AI models, routing policy, QA check, Silence Trim & themes',
+    subtitle: `All 7 AI models, ${ROUTING_POLICY_FIELD_LABEL}, Auto Error Check, Silence Trim & themes`,
     icon: Sliders,
   },
   {
@@ -397,7 +398,7 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 dark:bg-emerald-950/50 dark:hover:bg-emerald-900/60 dark:text-emerald-300 dark:border-emerald-800 transition-colors cursor-pointer"
                 >
                   <Key className="w-3.5 h-3.5" />
-                  <span>Open API Keys &amp; Cost Settings</span>
+                  <span>Open Billing &amp; API Keys</span>
                 </button>
               )}
             </div>
@@ -418,7 +419,7 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                         <span>1. Single Dictation</span>
                       </div>
                       <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                        Click <strong>Start Recording</strong>, dictate your case (use <strong>Pause / Resume</strong> anytime), then click <strong>Stop Recording</strong>. Need a backup copy on your PC? Click <strong>Download Audio</strong> while recording to save and process immediately.
+                        Click <strong>Start Recording</strong>, dictate your case (use <strong>Pause / Resume</strong> anytime), then click <strong>Stop Recording</strong>. Want to save the audio file AND transcribe immediately? Click <strong>Save &amp; Process Audio</strong> (note: clicking it stops recording and submits right away).
                       </p>
                     </div>
 
@@ -428,7 +429,7 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                         <span>2. Stage Reference Files + Dictate</span>
                       </div>
                       <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                        Drag &amp; drop, click <strong>Upload File(s)</strong> (PDFs, images, prior reports, DOCX, video), or press <kbd className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-700 font-mono text-[11px]">Ctrl+V</kbd> / <strong>Paste Text</strong>. They stage safely so you can click <strong>Record Audio</strong> alongside them and hit <strong>Finish</strong>.
+                        Drag &amp; drop, click <strong>Upload File(s)</strong> (PDFs, images, prior reports, DOCX, video), or press <kbd className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-700 font-mono text-[11px]">Ctrl+V</kbd> / <strong>Paste Text</strong>. They stage safely so you can click <strong>Record Audio</strong> alongside them and hit <strong>Create Report</strong>.
                       </p>
                     </div>
 
@@ -471,7 +472,7 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                       </span>
                       <div>
                         <strong className="text-slate-900 dark:text-white">Do a quick 5-second Mic Test before a heavy list:</strong>{' '}
-                        Record one brief test line (or watch the live audio indicator in Live Stream) to confirm your headset isn&apos;t hardware-muted and browser mic permission is allowed.
+                        Record one brief test line (or watch the live audio indicator in <strong>Live Dictation</strong>) to confirm your headset isn&apos;t hardware-muted and browser mic permission is allowed.
                       </div>
                     </div>
                     <div className="flex items-start gap-2.5 p-2.5 rounded-lg bg-white/80 dark:bg-slate-900/60 border border-emerald-200/70 dark:border-emerald-800/40">
@@ -515,7 +516,7 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                 {/* Side-by-side 4 modes */}
                 <div>
                   <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2.5">
-                    When to Use Single vs Live Stream vs Batch vs Autonomous
+                    When to Use Single vs Live Dictation vs Batch vs Autonomous
                   </h4>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div className="p-3.5 rounded-xl border border-blue-200 dark:border-blue-800/60 bg-blue-50/60 dark:bg-blue-950/30 space-y-1.5">
@@ -535,7 +536,7 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                     <div className="p-3.5 rounded-xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50/60 dark:bg-emerald-950/30 space-y-1.5">
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-bold text-sm text-emerald-900 dark:text-emerald-200 flex items-center gap-1.5">
-                          <Volume2 className="w-4 h-4" /> Live Stream
+                          <Volume2 className="w-4 h-4" /> Live Dictation
                         </span>
                         <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-900/70 text-emerald-800 dark:text-emerald-200">
                           Real-Time Words
@@ -556,7 +557,7 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                         </span>
                       </div>
                       <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
-                        Queue multiple recordings, dropped files, or pasted clinical cases. Set global + per-case Template IDs, reorder items, run 1–6 parallel workers, review <strong>Decision-1 QA Triage</strong> badges, or submit a <strong>50% Off Paid Async Batch</strong> overnight.
+                        Queue multiple recordings, dropped files, or pasted clinical cases. Set global + per-case Template IDs, reorder items, run 1–6 parallel workers, review <strong>Batch Safety Check</strong> badges, or flip <strong>Batch Speed Mode</strong> (<strong>Immediate Output</strong> to run live now, or <strong>Offline Queue</strong> for 50% Off background batches).
                       </p>
                     </div>
 
@@ -576,12 +577,12 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                   </div>
                 </div>
 
-                {/* Live Stream Voice Commands */}
+                {/* Live Dictation Voice Commands */}
                 <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-800/40 space-y-3">
                   <div className="flex items-center justify-between gap-2 flex-wrap">
                     <div className="flex items-center gap-2 font-bold text-sm text-slate-900 dark:text-white">
                       <Mic className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                      <span>Live Stream Voice Command Cheat-Sheet</span>
+                      <span>Live Dictation Voice Command Cheat-Sheet</span>
                     </div>
                     <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-200">
                       Obeys &amp; strips command words
@@ -643,53 +644,57 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                   <Lock className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
                   <div>
                     <strong>100% Direct From Your Browser — Zero Developer Cloud Billing or Backend:</strong>{' '}
-                    Every dictation travels straight from your device to Google AI Studio (or your chosen gateway) using <strong>your own API key and spending cap</strong>. There is no developer proxy server, no central wallet, and no middleman fee.
+                    Every dictation travels straight from your device to Google AI Studio (or OpenRouter) using <strong>your own API key and spending cap</strong>. There is no developer proxy server, no central wallet, and no middleman fee.
                   </div>
                 </div>
 
-                {/* Option A — Free Forever */}
-                <div className="p-4 rounded-xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50/50 dark:bg-emerald-950/20 space-y-2.5">
+                {/* Option A — Step-by-Step Free Mode (₹0) */}
+                <div className="p-4 rounded-xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50/50 dark:bg-emerald-950/20 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h4 className="font-bold text-sm text-emerald-900 dark:text-emerald-200 flex items-center gap-2">
                       <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                      <span>Option A — Free Forever (₹0 / month)</span>
+                      <span>Option A — Step-by-Step Free Mode (₹0 / month)</span>
                     </h4>
                     <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-900/60 text-emerald-800 dark:text-emerald-200">
                       Zero Card Needed
                     </span>
                   </div>
-                  <ul className="space-y-1.5 text-xs text-slate-700 dark:text-slate-300 leading-relaxed list-disc list-inside">
+                  <ol className="list-decimal list-inside space-y-1.5 text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
                     <li>
-                      <strong>Turn Silence Trim ON (Free, 0 API Cost):</strong> Cuts dead-air pauses locally in your browser before sending audio, shrinking audio length by <strong>~40–65%</strong> so free quotas stretch much further and uploads finish faster.
+                      Open{' '}
+                      <code className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-[11px]">
+                        aistudio.google.com/app/apikey
+                      </code>{' '}
+                      and sign in with your Google / Gmail account.
                     </li>
                     <li>
-                      <strong>Custom Free Keys + 9 Built-In Keys:</strong> Add your own free Google AI Studio keys or use the unlocked 9-key pool with automatic rotation.
+                      Click <strong>Create project</strong> (first-time setup), then click <strong>Create API key</strong> and copy your free key (<code className="font-mono text-[11px]">AIzaSy...</code>).
                     </li>
                     <li>
-                      <strong>Daily 1:30 PM IST Reset:</strong> Google free-tier daily quotas refresh automatically every day at <strong>1:30 PM IST</strong> (08:00 UTC).
+                      Click the Key button (<strong>Billing &amp; API Keys</strong>) at the top of this app, keep <strong>Free Mode (₹0)</strong> selected, paste your key, click <strong>Add</strong>, then <strong>Done</strong>. <em>(Tip: Adding 2+ free keys from different projects boosts reliability during peak hours.)</em>
                     </li>
                     <li>
-                      <strong>Beat Busy Hours by Picking Fast Backups:</strong> If <strong>Gemini 4 Hydrogen</strong> is crowded, switch to <strong>Gemini 3.8 Flash</strong> (top quality, fast), <strong>Gemini Robotics ER-2 Preview</strong> (disciplined clinical formatting), or <strong>Gemini 3.6 Flash</strong> (great routine workhorse).
+                      Keep <strong>Silence Trim ON</strong> (₹0 cost — trims 40–65% dead air before upload). Google free daily quotas reset at <strong>1:30 PM IST</strong> (08:00 UTC); if <strong>Gemini 4 Hydrogen</strong> is crowded, switch to <strong>Gemini 3.8 Flash</strong>, <strong>Gemini Robotics ER-2 Preview</strong>, or <strong>Gemini 3.6 Flash</strong>.
                     </li>
-                  </ul>
+                  </ol>
                 </div>
 
-                {/* Option B — Google AI Studio Direct INR Prepay via UPI */}
+                {/* Option B — Step-by-Step Google AI Studio Direct INR Prepay via UPI */}
                 <div className="p-4 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-white dark:bg-slate-800/50 space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h4 className="font-bold text-sm sm:text-base text-slate-900 dark:text-white flex items-center gap-2">
                       <IndianRupee className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                      <span>Option B — Google AI Studio Direct INR Prepay via UPI</span>
+                      <span>Option B — Step-by-Step Google AI Studio Direct INR Prepay via UPI</span>
                     </h4>
                     <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-blue-100 dark:bg-blue-900/60 text-blue-800 dark:text-blue-200">
-                      Recommended Paid (~₹0.38–₹0.77/report)
+                      Cheapest Paid (~₹0.38–₹0.77/report)
                     </span>
                   </div>
 
-                  {/* Step-by-step zero-credit-card guide */}
+                  {/* Numbered Step-by-Step Setup */}
                   <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700/80 space-y-2">
                     <div className="text-xs font-bold text-slate-800 dark:text-slate-100">
-                      Step-by-Step Zero-Credit-Card Setup (India INR Prepay):
+                      Step-by-Step India INR Prepay Setup (Zero Credit Card Needed):
                     </div>
                     <ol className="list-decimal list-inside space-y-1.5 text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
                       <li>
@@ -697,46 +702,66 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                         <code className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-[11px]">
                           aistudio.google.com/api-keys
                         </code>{' '}
-                        → click <strong>Set up billing</strong> on a project → choose country <strong>India (INR)</strong>.
+                        → click <strong>Set up billing</strong> on your project → select country <strong>India (INR)</strong>.
                       </li>
                       <li>
-                        Fund via <strong>Pay with UPI</strong> (scan QR with GPay, PhonePe, or Paytm), <strong>NetBanking</strong>, or an Indian e-commerce-enabled <strong>Debit Card</strong> (in <em>Google Cloud Console → Billing → Payment overview → Make a payment / Pay early</em>). Minimum top-up is <strong>~$5 (~₹500 + 18% GST)</strong>; credits remain valid 12 months.
+                        Choose <strong>Manual Payments / Prepay</strong> and top up <strong>~$5 (~₹500–₹1,000 + 18% GST)</strong> via{' '}
+                        <strong>Pay with UPI</strong> QR (GPay, PhonePe, Paytm), <strong>NetBanking</strong>, or an Indian e-commerce-enabled <strong>Debit Card</strong> (in <em>Google Cloud Console → Billing → Payment overview → Make a payment</em>). Credits last 12 months.
                       </li>
                       <li>
-                        Copy the API key from that billed project, open <strong>API Keys</strong> here, switch to <strong>Paid Google Key</strong> mode, and paste it in. (~₹500 covers ~650–1,300 reports on 3.8 / 3.6 Flash!)
+                        <strong>Turn Auto-Reload OFF &amp; Set Spend Caps:</strong> Keep automatic recharge <strong>OFF</strong> so calls stop cleanly at ₹0, and set an <strong>AI Studio Spend Cap</strong> (<code className="font-mono text-[11px]">aistudio.google.com/spend</code>) + <strong>Cloud Budget Alerts</strong> (50%, 80%, 100%). <em>(Note: Google&apos;s $300 trial credit does not apply to Gemini API.)</em>
+                      </li>
+                      <li>
+                        <strong>UPI AutoPay Backup Rule:</strong> If your bank blocks recurring UPI AutoPay prompts during setup, use one-time <strong>Pay with UPI</strong> QR prepay or Debit Card/NetBanking with Auto-Reload OFF. <strong>Never delete your primary payment method without adding a backup first</strong>, or Google may close the billing account even with balance left.
+                      </li>
+                      <li>
+                        Copy the API key from that billed project, click the Key button (<strong>Billing &amp; API Keys</strong>) at the top → select <strong>Paid Google Key</strong> → paste your key, click <strong>Add</strong>, then <strong>Done</strong>. Google Paid Tier sets <strong>Used to improve our products: No</strong> (zero training on your dictations).
+                      </li>
+                      <li>
+                        Choose speed anytime: <strong>Instant Speed</strong> (~1–5s), <strong>50% Off Flex</strong> (~15–45s, 6/7 models), or inside <strong>Batch Mode → Batch Speed Mode</strong> pick <strong>Offline Queue</strong> (50% off background queue across all 7/7 models) or <strong>Immediate Output</strong> to run live right now!
                       </li>
                     </ol>
                   </div>
 
-                  {/* Critical Financial & Privacy Warnings */}
+                  {/* Non-Stacking Warning + Real ~75-85% Savings Playbook */}
+                  <div className="p-4 rounded-xl border border-amber-300 dark:border-amber-700/80 bg-amber-50/70 dark:bg-amber-950/30 space-y-2.5 text-xs">
+                    <div className="font-bold text-amber-950 dark:text-amber-200 flex items-center gap-1.5">
+                      <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                      <span>Important: 50% Off Flex + Offline Queue Batch Do NOT Stack to 75% Off</span>
+                    </div>
+                    <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
+                      Turning on <strong>both</strong> 50% Off Flex AND Offline Queue Batch does <strong>NOT</strong> multiply into a 75% discount — both are separate <strong>50%-off</strong> tiers (<strong>50% Off Flex</strong> = single fast-ish 15–45s queue; <strong>Offline Queue Batch</strong> = background minutes–hours queue; choosing <strong>Immediate Output</strong> returns right back to live processing).
+                    </p>
+                    <div className="p-3 rounded-lg bg-white/85 dark:bg-slate-900/70 border border-amber-200 dark:border-amber-800/60 space-y-1.5">
+                      <div className="font-bold text-emerald-800 dark:text-emerald-300">
+                        How to Actually Cut Cost MORE Than 50% (~75–85% Total Real Savings):
+                      </div>
+                      <ol className="list-decimal list-inside space-y-1 text-slate-700 dark:text-slate-300 leading-relaxed">
+                        <li>
+                          <strong>Keep Silence Trim ON</strong> (₹0 cost — strips 40–65% silent dead air locally before sending audio).
+                        </li>
+                        <li>
+                          <strong>Use 50% Off Flex</strong> (daily reports) <strong>OR Offline Queue Batch</strong> (bulk end-of-day queues).
+                        </li>
+                        <li>
+                          <strong>Pick Gemini 3.8 Flash</strong> (~₹0.38 per 2-min report vs ~₹0.77 on Gemini 4 Hydrogen).
+                        </li>
+                        <li>
+                          <strong>Keep Templates &amp; Custom Instructions Consistent</strong> (<strong>Repeat-Template Discount</strong>: Gemini 3+ automatically discounts repeated prompt text on top of batch savings!).
+                        </li>
+                      </ol>
+                    </div>
+                  </div>
+
+                  {/* Critical Financial & Privacy Quick Reminders */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                     <div className="p-3 rounded-xl bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 space-y-1">
                       <div className="font-bold text-amber-900 dark:text-amber-200 flex items-center gap-1.5">
-                        <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
-                        <span>$300 Free Trial Does NOT Apply</span>
-                      </div>
-                      <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
-                        Google Cloud&apos;s $300 welcome/trial credit cannot be used for Gemini API / AI Studio. Only your prepaid INR balance pays for API calls.
-                      </p>
-                    </div>
-
-                    <div className="p-3 rounded-xl bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 space-y-1">
-                      <div className="font-bold text-amber-900 dark:text-amber-200 flex items-center gap-1.5">
                         <ShieldAlert className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
-                        <span>Auto-Reload OFF + Spend Caps</span>
+                        <span>Auto-Reload OFF + $300 Trial Rule</span>
                       </div>
                       <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
-                        Keep <strong>Auto-Reload OFF</strong> so calls stop cleanly when balance reaches ₹0. Also set an <strong>AI Studio Spend Cap</strong> (<code className="font-mono text-[11px]">aistudio.google.com/spend</code>) and <strong>Cloud Budget Alerts</strong> (50%, 80%, 100%, e.g. ₹1,000/mo).
-                      </p>
-                    </div>
-
-                    <div className="p-3 rounded-xl bg-rose-50/80 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800/60 space-y-1">
-                      <div className="font-bold text-rose-900 dark:text-rose-200 flex items-center gap-1.5">
-                        <AlertTriangle className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400 shrink-0" />
-                        <span>UPI AutoPay Mandate Warning</span>
-                      </div>
-                      <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
-                        If your bank rejects Google&apos;s recurring UPI AutoPay prompt during setup, use <strong>Manual Payment (Pay with UPI QR)</strong> or verify with an Indian Debit Card while keeping Auto-Reload OFF. <strong>Never delete your primary payment method without adding a backup first</strong>, or Google may mark the billing account <em>Closed</em> even with balance left.
+                        Keep Auto-Reload OFF and configure spend caps. Google Cloud&apos;s $300 welcome trial credit does not pay for Gemini API / AI Studio calls.
                       </p>
                     </div>
 
@@ -746,7 +771,7 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                         <span>Zero Model Training Privacy</span>
                       </div>
                       <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
-                        On Google&apos;s Paid Tier, data is <strong>NOT used to train or improve Google models</strong>. Keep <strong>Web/Search Grounding OFF</strong> and continue omitting patient registration IDs/names for maximum safety.
+                        On Google&apos;s Paid Tier, data is <strong>NOT used to improve Google models</strong>. Still omit patient registration IDs/names for maximum safety.
                       </p>
                     </div>
                   </div>
@@ -759,7 +784,7 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
                       <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-700 space-y-1">
                         <div className="font-bold text-slate-900 dark:text-white">
-                          1. Instant Standard
+                          1. Instant Speed
                         </div>
                         <div className="text-[11px] font-semibold text-blue-600 dark:text-blue-400">
                           100% rate • ~1–5 sec • All 7/7 models
@@ -770,24 +795,24 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                       </div>
                       <div className="p-3 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/60 space-y-1">
                         <div className="font-bold text-emerald-900 dark:text-emerald-200">
-                          2. 50% Off Flex Mode
+                          2. 50% Off Flex (~15–45s)
                         </div>
                         <div className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
                           Half price • ~15–45 sec • 6/7 models
                         </div>
                         <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
-                          Cuts cost to ~₹0.38/report on 3.8/3.6 Flash. Works on 6/7 models (<strong>Robotics ER-2 Preview uses Instant Standard</strong>). Auto-switches to Standard if Flex is busy (when toggle ON).
+                          Cuts cost to ~₹0.38/report on 3.8/3.6 Flash (<strong>Robotics ER-2 Preview uses Instant Speed</strong>). Auto-switches to Instant if busy.
                         </p>
                       </div>
                       <div className="p-3 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800/60 space-y-1">
                         <div className="font-bold text-indigo-900 dark:text-indigo-200">
-                          3. 50% Off Async Batch
+                          3. 50% Off Offline Batch
                         </div>
                         <div className="text-[11px] font-semibold text-indigo-700 dark:text-indigo-300">
                           Half price • Minutes–hours • All 7/7 models
                         </div>
                         <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
-                          Available inside <strong>Batch Mode</strong> for 5–50+ queued scans (up to 24h SLA, often &lt;30m). Safe to close or refresh the tab and check status later.
+                          Pick <strong>Offline Queue</strong> inside <strong>Batch Mode</strong> for end-of-day bulk batches (safe to close tab). Switch back to <strong>Immediate Output</strong> anytime to run live.
                         </p>
                       </div>
                     </div>
@@ -798,9 +823,9 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                         <thead>
                           <tr className="bg-slate-100 dark:bg-slate-800/80 text-slate-700 dark:text-slate-200">
                             <th className="py-2 px-3 font-bold">Model (Exact 7)</th>
-                            <th className="py-2 px-3 font-bold">Instant Standard</th>
+                            <th className="py-2 px-3 font-bold">Instant Speed</th>
                             <th className="py-2 px-3 font-bold">50% Off Flex (15–45s)</th>
-                            <th className="py-2 px-3 font-bold">50% Off Async Batch</th>
+                            <th className="py-2 px-3 font-bold">50% Off Offline Batch</th>
                             <th className="py-2 px-3 font-bold">Est. 2-Min Report (incl. GST)</th>
                           </tr>
                         </thead>
@@ -836,39 +861,51 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                   </div>
                 </div>
 
-                {/* Option C — Third-Party Indian UPI Gateways (Honest Guide) */}
-                <div className="p-4 rounded-xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/50 dark:bg-amber-950/20 space-y-2.5">
+                {/* Option C — Step-by-Step OpenRouter + upi.rozo.ai UPI */}
+                <div className="p-4 rounded-xl border border-teal-200 dark:border-teal-800/60 bg-teal-50/40 dark:bg-teal-950/20 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h4 className="font-bold text-sm text-amber-900 dark:text-amber-200 flex items-center gap-2">
-                      <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400" />
-                      <span>Option C — Third-Party Indian UPI Gateways (Honest Compatibility Guide)</span>
+                    <h4 className="font-bold text-sm text-teal-950 dark:text-teal-200 flex items-center gap-2">
+                      <Mic className="w-4 h-4 text-teal-600 dark:text-teal-400" />
+                      <span>Option C — Step-by-Step OpenRouter + upi.rozo.ai (UPI Bridge)</span>
                     </h4>
-                    <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-200">
-                      Voice Audio (OpenRouter Bridge) &amp; Text-Only Options
+                    <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-900/60 text-emerald-800 dark:text-emerald-200">
+                      Voice Audio + Text (6/7 Models)
                     </span>
                   </div>
-                  <div className="space-y-2 text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
-                    <p>
-                      Because this app runs <strong>100% directly in your browser</strong> with <strong>no developer cloud billing or backend server</strong>, third-party gateways must pass browser security checks (CORS) and explicitly accept direct Gemini audio:
-                    </p>
-                    <ul className="space-y-1.5 list-disc list-inside">
-                      <li>
-                        <strong>OpenRouter via <code className="px-1 py-0.5 rounded bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-[11px]">upi.rozo.ai</code> — Supports Voice Audio Dictation (6/7 Models):</strong>{' '}
-                        If your bank rejects Google Cloud INR UPI AutoPay, OpenRouter works in-browser with <strong>voice dictation</strong> on <em>4 Hydrogen, 3.8 Flash, 3.6 Flash, 3 Flash Preview, 3.5 Flash</em> &amp; <em>3.5 Flash Lite</em> (<strong>no Robotics ER-2 Preview</strong>). Top up by pasting OpenRouter&apos;s Coinbase link into <code className="font-mono text-[11px]">upi.rozo.ai</code> (Razorpay UPI) — adds <strong>~11.3% combined bridge/crypto fee</strong> on non-refundable rails, <strong>+10% on 3.8 Flash</strong>, zero 50% Flex/Batch, and a <strong>14.5 MB inline limit</strong> (no 2 GB Files API — keep <strong>Silence Trim ON</strong>).
-                      </li>
-                      <li>
-                        <strong>AICredits.in (₹50 Razorpay UPI min) &amp; AIRouter.in (~₹90 Razorpay UPI min) — Text / Pasted Notes / Q&amp;A Only:</strong>{' '}
-                        Both connect directly from the browser for <strong>typed/pasted clinical notes, image templates, Error Check, and Q&amp;A</strong>, but <strong>do NOT support browser voice audio dictation</strong> or 50% Flex/Batch (and miss Robotics ER-2 Preview, plus add top-up/forex/markup fees).
-                      </li>
-                      <li>
-                        <strong>velona.in — Blocked in Browser CORS (Excluded):</strong>{' '}
-                        Its servers reject browser CORS preflight checks without a developer proxy server, so a pure client-side browser app cannot connect to it directly.
-                      </li>
-                    </ul>
-                    <p className="text-[11px] font-medium text-amber-900 dark:text-amber-200 pt-0.5">
-                      Bottom line: Choose <strong>Option B (Google AI Studio Direct INR Prepay via UPI)</strong> whenever possible — it stays cheapest (<strong>~₹0.38/report</strong>), unlocks all <strong>7/7 models</strong> (including Robotics ER-2 Preview) + <strong>2 GB Files API</strong>, and includes <strong>50% Off Flex &amp; Async Batch</strong> with Zero Model Training privacy.
-                    </p>
-                  </div>
+                  <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
+                    If your Indian bank blocks Google Cloud UPI AutoPay/billing, <strong>OpenRouter</strong> runs directly in your browser with full <strong>Voice Audio dictation + Text/Templates/Q&amp;A</strong> on 6 of 7 models (<em>Gemini 4 Hydrogen, 3.8 Flash, 3.6 Flash, 3 Flash Preview, 3.5 Flash, 3.5 Flash Lite</em> — excludes <strong>Robotics ER-2 Preview</strong>).
+                  </p>
+                  <ol className="list-decimal list-inside space-y-1.5 text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
+                    <li>
+                      Create or sign in to an OpenRouter account at{' '}
+                      <code className="px-1 py-0.5 rounded bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-[11px]">
+                        openrouter.ai
+                      </code>
+                      .
+                    </li>
+                    <li>
+                      Open <strong>Credits → Add Credits</strong>, enter an amount (e.g., <strong>$5</strong>), select <strong>Crypto / Coinbase</strong>, and copy the generated Coinbase top-up link (do not pay on Coinbase directly).
+                    </li>
+                    <li>
+                      Open{' '}
+                      <code className="px-1 py-0.5 rounded bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-[11px]">
+                        upi.rozo.ai
+                      </code>
+                      , paste that Coinbase link, verify OTP if prompted, and pay via <strong>GPay, PhonePe, Paytm, or BHIM UPI</strong>. <em>(~11.3% combined bridge/crypto fee on non-refundable rails + 10% markup on 3.8 Flash; no 50% Flex/Batch.)</em>
+                    </li>
+                    <li>
+                      Once credits appear on OpenRouter, go to <strong>Settings → Keys → Create API Key</strong> and copy your <code className="font-mono text-[11px]">sk-or-v1-...</code> key.
+                    </li>
+                    <li>
+                      Click the Key button (<strong>Billing &amp; API Keys</strong>) at the top → select <strong>OpenRouter (UPI)</strong> → paste your <code className="font-mono text-[11px]">sk-or-v1-...</code> key → click <strong>Test Connection</strong> → <strong>Save &amp; Activate</strong>.
+                    </li>
+                    <li>
+                      Keep <strong>Silence Trim ON</strong> so audio recordings stay well under the <strong>14.5 MB</strong> upload cap per dictation, and select <strong>Gemini 4 Hydrogen</strong> or <strong>Gemini 3.8 Flash</strong>.
+                    </li>
+                  </ol>
+                  <p className="text-[11px] font-medium text-teal-950 dark:text-teal-200 pt-0.5">
+                    Recommendation: Choose <strong>Option B (Google AI Studio Direct INR Prepay via UPI)</strong> whenever possible — it is cheapest (<strong>~₹0.38/report</strong>), supports all <strong>7/7 models</strong> (including Robotics ER-2 Preview), supports large files/PDFs/videos directly, and unlocks <strong>50% Off Flex &amp; Offline Batch</strong>.
+                  </p>
                 </div>
               </div>
             )}
@@ -878,15 +915,28 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
             {/* ============================================================ */}
             {activeTab === 'settings' && (
               <div className="space-y-5">
-                {/* All 7 Models */}
+                {/* Step-by-Step Model Selection */}
                 <div className="space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                      The 7 AI Models — Plain-English 1-Liner Guide
+                      Step-by-Step: Choosing Among the 7 AI Models
                     </h4>
                     <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
                       Same 7 models across Free &amp; Paid modes
                     </span>
+                  </div>
+                  <div className="p-3.5 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50/50 dark:bg-blue-950/20 text-xs text-slate-700 dark:text-slate-300">
+                    <ol className="list-decimal list-inside space-y-1 leading-relaxed">
+                      <li>
+                        <strong>Step 1 (Daily Default):</strong> Pick <strong>Gemini 4 Hydrogen</strong> for complex MRI/CT &amp; multi-patient cases, or <strong>Gemini 3.8 Flash</strong> for ultra-fast everyday reports at half the paid price.
+                      </li>
+                      <li>
+                        <strong>Step 2 (Strict Clinical Phrasing):</strong> Pick <strong>Gemini Robotics ER-2 Preview</strong> for tight template adherence (note: requires Google Free or Google Paid mode — not available on OpenRouter).
+                      </li>
+                      <li>
+                        <strong>Step 3 (High-Volume Backups):</strong> Keep <strong>{ROUTING_POLICY_FIELD_LABEL}</strong> on <em>{ROUTING_POLICY_LABELS.top_and_medium.optionLabel}</em> so if top models are busy or reach daily quota, the app smoothly routes to <strong>3.6 Flash</strong> or <strong>3 Flash Preview</strong>.
+                      </li>
+                    </ol>
                   </div>
                   <div className="grid grid-cols-1 gap-2">
                     {SEVEN_MODELS_GUIDE.map((model) => (
@@ -914,80 +964,74 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                   </div>
                 </div>
 
-                {/* Every Toggle & Dropdown Explained */}
+                {/* Step-by-Step Settings Bar Setup */}
                 <div className="space-y-2.5">
                   <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                    Settings Bar &amp; App Controls Explained
+                    Step-by-Step: Recommended Settings Bar Setup
                   </h4>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-                    <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/50 space-y-1.5">
+                  <ol className="space-y-2.5 text-xs text-slate-700 dark:text-slate-300">
+                    <li className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/50 space-y-1">
                       <div className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
                         <RefreshCw className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                        <span>Routing Policy (Backup Switching)</span>
+                        <span>1. Set {ROUTING_POLICY_FIELD_LABEL}</span>
                       </div>
-                      <ul className="space-y-1 text-slate-600 dark:text-slate-300 leading-relaxed">
-                        <li>
-                          <strong>Top + Medium Auto:</strong> Starts on your chosen model and smoothly steps through top then medium backups if busy.
-                        </li>
-                        <li>
-                          <strong>Top Quality Only:</strong> Only rotates between <em>4 Hydrogen</em> and <em>3.8 Flash</em>.
-                        </li>
-                        <li>
-                          <strong>Selected Model Only:</strong> Never switches models automatically.
-                        </li>
-                      </ul>
-                    </div>
-
-                    <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/50 space-y-1.5">
-                      <div className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
-                        <ShieldCheck className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                        <span>Automatic Error Finding (Decision-1 QA)</span>
-                      </div>
-                      <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                        Runs a quiet second clinical safety check on finished reports for left/right laterality slips, contradictions, missing impression points, <strong>CRITICAL STAT</strong> / <strong>URGENT</strong> flags, and a <strong>Completeness (X/3)</strong> score.
+                      <p className="leading-relaxed">
+                        <strong>{ROUTING_POLICY_LABELS.top_and_medium.optionLabel} (Recommended):</strong> {ROUTING_POLICY_LABELS.top_and_medium.plainDescription}{' '}
+                        Choose <strong>{ROUTING_POLICY_LABELS.top_only.optionLabel}</strong> to back up strictly to <em>4 Hydrogen / 3.8 Flash</em> (note: if you pick Robotics ER-2 first, it still runs Robotics first before those 2 backups), or{' '}
+                        <strong>{ROUTING_POLICY_LABELS.selected_only.optionLabel}</strong> to lock strictly to your chosen model.
                       </p>
-                    </div>
+                    </li>
 
-                    <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/50 space-y-1.5">
+                    <li className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/50 space-y-1">
                       <div className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
                         <Scissors className="w-4 h-4 text-amber-600 dark:text-amber-400" />
-                        <span>Silence Trim (VAD • 0 Cost)</span>
+                        <span>2. Keep Silence Trim ON (Free — ₹0 Cost)</span>
                       </div>
-                      <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                        Removes silent pauses inside your browser and compacts audio to 32 kbps Ogg/Opus before upload. Costs ₹0, saves 40–65% audio size, and always lets you download both Original and Compacted audio.
+                      <p className="leading-relaxed">
+                        Removes silent pauses inside your browser and shrinks large audio before upload. Costs ₹0, cuts audio length by 40–65%, keeps OpenRouter uploads under 14.5 MB, and always preserves both Original and Compacted downloads.
                       </p>
-                    </div>
+                    </li>
 
-                    <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/50 space-y-1.5">
+                    <li className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/50 space-y-1">
+                      <div className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                        <ShieldCheck className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                        <span>3. Enable Auto Error Check (Safety Check)</span>
+                      </div>
+                      <p className="leading-relaxed">
+                        Runs a quiet second clinical safety check on completed reports for left/right laterality slips, contradictions, missing impressions, <strong>CRITICAL STAT / URGENT</strong> alerts, and a <strong>Completeness (X/3)</strong> score.
+                      </p>
+                    </li>
+
+                    <li className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/50 space-y-1">
                       <div className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
                         <Clock className="w-4 h-4 text-amber-600 dark:text-amber-400" />
-                        <span>Auto-Pause Busy Models</span>
+                        <span>4. Leave Auto-Pause Busy Models ON (5m–60m Skip)</span>
                       </div>
-                      <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                        When ON (<strong>5m–60m Skip</strong>), briefly rests a crowded model so your next report finishes fast on a healthy backup. Turn OFF (<strong>Always Try First</strong>) or manually select the model from the dropdown to retry immediately.
+                      <p className="leading-relaxed">
+                        Briefly rests a crowded model so repeat reports finish quickly on healthy backups. Turn OFF (<strong>Always Try First</strong>) or manually select a model from the dropdown to retry it immediately.
                       </p>
-                    </div>
+                    </li>
 
-                    <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/50 space-y-1.5">
+                    <li className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/50 space-y-1">
                       <div className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
                         <Key className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                        <span>&gt;= 2 Keys Extra-Quota Retry Toggle</span>
+                        <span>5. Optional: Retry All Keys on Top Models (2+ Keys)</span>
                       </div>
-                      <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                        <em>Try All Keys on Top Models When Busy (Uses Extra Quota)</em> appears when 2+ keys are active. Ideal if you do a few scans a day and want every key tried on <em>4 Hydrogen / 3.8 Flash</em> before stepping down.
+                      <p className="leading-relaxed">
+                        Appears whenever 2+ keys are active. Turn ON if you only dictate a few scans daily and want every active key tried on <em>4 Hydrogen / 3.8 Flash</em> before falling back.
                       </p>
-                    </div>
+                    </li>
 
-                    <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/50 space-y-1.5">
+                    <li className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/50 space-y-1">
                       <div className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
                         <Palette className="w-4 h-4 text-purple-600 dark:text-purple-400" />
-                        <span>Power Mode &amp; 16 Visual Themes</span>
+                        <span>6. Adjust Power Mode &amp; 16 Visual Themes</span>
                       </div>
-                      <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                        Turn <strong>Power Mode OFF</strong> for Low Power / Smooth Mode on older PACS workstations (removes heavy animations). Pick from <strong>16 Themes</strong> (White/Light, Dark, Soothing, Ocean Breeze, Aurora, Nordic Frost, Warm Espresso, and more) in the header.
+                      <p className="leading-relaxed">
+                        Turn <strong>Power Mode OFF</strong> on older hospital PACS workstations for Low Power / Smooth Mode (disables heavy animations), and pick from <strong>16 Themes</strong> in the top header.
                       </p>
-                    </div>
-                  </div>
+                    </li>
+                  </ol>
                 </div>
               </div>
             )}
@@ -1000,10 +1044,10 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                   <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 space-y-1.5">
                     <div className="font-bold text-sm text-slate-900 dark:text-white">
-                      Built-In IDs 1–300 &amp; Custom C1+
+                      Pre-installed IDs 1–300 &amp; Custom C1+
                     </div>
                     <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                      Includes <strong>300 built-in radiology templates</strong> numbered <code className="font-mono px-1 rounded bg-white dark:bg-slate-800">1–300</code> plus supplemental presets. Every custom template you save gets a short spoken ID like <code className="font-mono px-1 rounded bg-white dark:bg-slate-800">C1</code>, <code className="font-mono px-1 rounded bg-white dark:bg-slate-800">C2</code>, etc.
+                      Includes <strong>300 pre-installed radiology templates</strong> numbered <code className="font-mono px-1 rounded bg-white dark:bg-slate-800">1–300</code> plus supplemental presets. Every custom template you save gets a short spoken ID like <code className="font-mono px-1 rounded bg-white dark:bg-slate-800">C1</code>, <code className="font-mono px-1 rounded bg-white dark:bg-slate-800">C2</code>, etc.
                     </p>
                   </div>
 
@@ -1012,7 +1056,7 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                       Multi-Template Combine &amp; Sticky Upcoming
                     </div>
                     <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                      Check 2+ templates (e.g., CT Brain + Angio), reorder them, and apply as one combined report. Enable <strong>Set for Upcoming Reports</strong> to keep your chosen template locked automatically across consecutive cases.
+                      Check 2+ templates (e.g., CT Brain + Angio), reorder them, and apply as one combined report. Click <strong>📌 Upcoming</strong> (or check <strong>Use for upcoming reports</strong>) to keep your chosen template locked automatically across consecutive cases.
                     </p>
                   </div>
 
@@ -1021,7 +1065,7 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                       Import .docx, Screenshots &amp; Text
                     </div>
                     <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                      Inside <em>Custom Instructions &amp; Templates → Create</em>, upload a hospital Word <code className="font-mono px-1 rounded bg-white dark:bg-slate-800">.docx</code> file, drop a photo/screenshot of a printed template, or paste text to save your own <code className="font-mono px-1 rounded bg-white dark:bg-slate-800">C1+</code> format.
+                      Inside <em>Custom Instructions &amp; Templates → + New Template</em>, upload a hospital Word <code className="font-mono px-1 rounded bg-white dark:bg-slate-800">.docx</code> file, drop a photo/screenshot of a printed template, or paste text to save your own <code className="font-mono px-1 rounded bg-white dark:bg-slate-800">C1+</code> format.
                     </p>
                   </div>
 
@@ -1086,7 +1130,7 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                       1. Zero-Loss Interrupted Recording Recovery
                     </div>
                     <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
-                      Audio chunks are continuously auto-saved to local browser storage (IndexedDB) while you speak and before AI processing. If the browser closes, refreshes, or loses Wi-Fi unexpectedly, an amber <strong>Interrupted Audio Recording Detected</strong> or <strong>Interrupted Audio Recovered</strong> banner appears automatically so you can click <strong>Restore &amp; Transcribe</strong> / <strong>Process Audio Now</strong> or download the audio file.
+                      Your spoken audio is continuously auto-saved safely on this browser/device while you speak and before AI processing. If the browser closes, refreshes, or loses Wi-Fi unexpectedly, an amber recovery banner appears automatically so you can click <strong>Restore &amp; Transcribe</strong> / <strong>Process Audio Now</strong> (Single), <strong>Restore into New Batch</strong> (Batch), or download the audio file.
                     </p>
                   </div>
                 </div>
@@ -1095,10 +1139,10 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                   <Volume2 className="w-5 h-5 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
                   <div className="space-y-1">
                     <div className="font-bold text-sm text-blue-900 dark:text-blue-200">
-                      2. Live Stream WAV Backup &amp; Restore
+                      2. Live Dictation WAV Backup &amp; Restore
                     </div>
                     <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
-                      Every Live Stream session caches raw PCM audio chunks safely on your device. If Live Dictation is interrupted before finishing, reopening Live Mode shows an <strong>Interrupted Live Dictation Detected</strong> card with one-click <strong>Save WAV Audio</strong> or <strong>Restore &amp; Generate Report</strong>.
+                      Every <strong>Live Dictation</strong> session saves your spoken audio safely on this device. If Live Dictation is interrupted before finishing, reopening <strong>Live Dictation</strong> shows an <strong>Interrupted Live Dictation Detected</strong> card with one-click <strong>Save WAV Audio</strong> or <strong>Restore &amp; Generate Report</strong>.
                     </p>
                   </div>
                 </div>
@@ -1122,7 +1166,7 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                       4. Stored &quot;Dictate Changes&quot; Audio Replay
                     </div>
                     <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
-                      Whenever you use <strong>Dictate Report Changes</strong> on a report, your spoken edit clip is stored safely per report in browser IndexedDB. If an AI call hits a network bump or model limit, click <strong>Retrieve Stored Audio</strong> to listen back, download it, or click <strong>Apply Changes</strong> to replay it instantly without repeating yourself.
+                      Whenever you use <strong>Dictate Report Changes</strong> on a report, your spoken edit clip is stored safely per report on this browser. If an AI call hits a network bump or model limit, click <strong>Retrieve Stored Audio</strong> to listen back, download it, or click <strong>Apply Changes</strong> (or <strong>Apply Changes Now</strong> for newly staged items) to replay it instantly without repeating yourself.
                     </p>
                   </div>
                 </div>
@@ -1154,19 +1198,19 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
 
                 <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 space-y-1">
                   <div className="font-bold text-sm text-slate-900 dark:text-white">
-                    &quot;Flex fell back to Instant Paid Mode&quot;
+                    &quot;Flex fell back to Instant Speed&quot;
                   </div>
                   <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                    50% Off Flex uses Google&apos;s spare-capacity queue and can occasionally be shed at peak times. Because your fallback option is ON, the app automatically finished the report in <strong>Instant Standard Paid Mode</strong> so you weren&apos;t stuck waiting. Turn off the fallback toggle in API Keys if you prefer waiting/retrying strictly at 50% off, or use <strong>Paid Async Batch</strong>.
+                    50% Off Flex uses Google&apos;s spare-capacity queue and can occasionally be crowded at peak times. Because <strong>Auto-Switch to Instant Paid if Flex is Busy</strong> is ON, the app automatically finished the report at <strong>Instant Speed</strong> so you weren&apos;t stuck waiting. Turn off that toggle inside <strong>Billing &amp; API Keys → Paid Google Key</strong> if you prefer waiting strictly at 50% off, or use <strong>Offline Queue Batch</strong>.
                   </p>
                 </div>
 
                 <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 space-y-1">
                   <div className="font-bold text-sm text-slate-900 dark:text-white">
-                    &quot;Batch Queued / Running&quot; (Paid Async Batch)
+                    &quot;Queued / Processing...&quot; (Offline Queue Batch)
                   </div>
                   <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                    Paid Async Batch (50% off across all 7 models) runs in Google&apos;s background queue and typically finishes in minutes to a few hours (up to 24h SLA). Your job ID is saved in local browser storage — feel free to refresh or close the tab, return to <strong>Batch Mode</strong>, and click <strong>Check Status Now</strong> (or <strong>Cancel</strong> if needed urgently).
+                    Offline Queue Batch (50% off across all 7 models) runs in Google&apos;s background queue and typically finishes in minutes to a few hours (up to 24 hours max). Your queued batch stays saved on this device — feel free to refresh or close the tab, return to <strong>Batch Mode</strong>, and click <strong>Refresh Status</strong> (or click <strong>Switch Back to Immediate Output</strong> / <strong>Cancel</strong> if needed urgently).
                   </p>
                 </div>
 
@@ -1184,7 +1228,7 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                     Google Drive HTML Preview Looks Plain or Copy Buttons Don&apos;t Work
                   </div>
                   <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                    Google Drive&apos;s built-in file viewer strips interactive buttons for security. Download the <code className="font-mono px-1 rounded bg-white dark:bg-slate-800">.html</code> file to your device and open it in Google Chrome — or click <strong>Open in Chrome 🌐</strong> inside the Drive menu — to restore one-click PACS/RIS copy and inline editing.
+                    Google Drive&apos;s web file preview strips interactive buttons for security. Download the <code className="font-mono px-1 rounded bg-white dark:bg-slate-800">.html</code> file to your device and open it in Google Chrome — or click <strong>Open in Chrome 🌐</strong> inside the Drive menu — to restore one-click PACS/RIS copy and inline editing.
                   </p>
                 </div>
               </div>
@@ -1208,7 +1252,7 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                 }}
                 className="px-3.5 py-1.5 rounded-xl text-xs font-bold bg-blue-600 hover:bg-blue-700 text-white shadow-xs transition-colors cursor-pointer"
               >
-                Open API Keys &amp; Cost Settings
+                Open Billing &amp; API Keys
               </button>
             )}
             <button

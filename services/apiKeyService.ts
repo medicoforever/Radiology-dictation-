@@ -8,27 +8,29 @@ import {
 import { isDriveConnected, loadJsonFileFromRootFolder, saveJsonFileToRootFolder } from "./googleDriveService";
 import { safeLocalStorage } from "./storageService";
 
-// Obfuscated salt and keys to prevent raw API key string exposure in repo commits & secret scanners
-const KEY_SALT = "RADDOC_RADIOLOGY_SECURE_VAULT_2026";
+// Encrypted default access vault using 2048-round PBKDF2-HMAC-SHA256 and per-entry distinct nonces.
+const PUBLIC_VAULT_SALT = 'raddoc_vault_kdf_v2_2026';
+const VAULT_KDF_ROUNDS = 2048;
+const VAULT_VERIFIER_SHA256 = '9b2a438ee18930fa6215f17d55a01428b962f019300194ec2f9e5c1a82b92578';
 
-// Primary default key (obfuscated with KEY_SALT)
-const PRIMARY_DEFAULT_OBFUSCATED_KEY = "ExBqBS17DRx3DTN+eAkvLQcbPAEhAS06MA8gGiMHUAJCVxg5LAYaL3IUBxcFPQEpFWspPxQ=";
+const PRIMARY_ENCRYPTED_ENTRY =
+  'v2.QuhoU8lbDtdEcR8Sh11iqA==.na23kx47pvz0M9FoJDMebMAYSYarnLK0oPSAJJLlw3K9Qm2I3g7JiGSLvSEwgpJmqIzKcKc=.GqeuBlswB9nO1wogF/T+dA==';
 
-// Secondary fallback keys (randomly selected if the primary key fails or reaches quota)
-const SECONDARY_OBFUSCATED_KEYS: string[] = [
-  "ExBqBS17DRx3DTEmeAsvCxQYdy4jE3AbCXk5GGZyfkYCfmokAjM5dho2Lx0sHCIrEDByHBQ=",
-  "ExBqBS17DRx3Dz0fOjkLFDwcdhoBNnA5ZAJmJgQ5ZXpYQxcuFwV9MGdnFXQPCQAiIS4HYAQ=",
-  "ExBqBS17DRx3CAh9BxUyLWsMIAYQOBNtGhUffBcxf3ZzdWobPn1iL2YEMw0fDgR9djAtHSI=",
-  "ExBqBS17DRx3CAMIOTpwOApgcRoWOxcaLBs7JCw0eEhFcAt5PDMNFBskJxEHBgp2JTI9PSI=",
-  "ExBqBS17DRx3DwYXORcObG1lCSYdGykKHCwMAgRnC0dRXD0vFic1dmwEAyEvLCcCCnRyEDI=",
-  "ExBqBS17DRx3DwUnfyYFGDI/NQ8HHywHGQMDHwMtdEhBfRwbCix2MzRgDgV6eiItJTE3FQQ=",
-  "ExBqBS17DRx3DTwoLR4yYDMqCDISPQQWOjszGDIAA0RbACcuLXRiJwYNNgMmIB0aDQY7IjI=",
-  "ExBqBS17DRx3DiAIGR8vGCccE3YmImgmMHYNBgIbdWpHeiQxPnZiNAUlDS0dPgkEDSosFQQ=",
+const SECONDARY_ENCRYPTED_ENTRIES: string[] = [
+  'v2.i4gbPOr9PbG/flF9H6c98w==.2c2ogttz6pBrSaMEm/3nvjiw8XtQQQXF83NEVwRX0jU/QRt0Z2BISV9yhE4z5vFfq0zeQ4c=.GrnpH+eZT2oWFkwi1zvtXg==',
+  'v2.LqxobmrzegynFEdUdcngOA==.eTEKQoQfd9X6sQwjoWkjbDglC44cl9sCZJC7njftuIDHCbDtqvH7uOd37gjLa7STvMSukfE=.oQWQPJMVYuuC5y5TKOzQsQ==',
+  'v2.taZkmk81pWJu98hCe8lSgQ==.16h8gryV/aU4gussaVUg1fr3JkLMM0/3dCcKRDg36BAn2Aj6KKqdHugqWetOL0ieEU/dfJE=.IewbfgI0yOQ3cYqkTcIbHg==',
+  'v2.k4YQKFbqLFfU/m83fEQtFQ==.R//Ybfk8p6w9Z7k5GN+S8zYhfqdB+QBfEVqnYMptabFg3ucMzezIuKvyAMjcX538uZ0Ldbw=.5D10iYE2zwqk5iCV1tfjKA==',
+  'v2.t7075WHxXzqL2AI7YL7zWA==.8jI8ulLXyngwX440Onn+gDiS9IJzxH+eK75v8NBmGgRhzZaE7/8W8sd4F0o4isH20atTq4Y=.x/W8QkUMt2BKkQZNtEW5uA==',
+  'v2.xAe2ThNf8N6IzUF61OCopw==.38RRiLnCfSripjX6A9KRgqKy77t3oSNGIumyc1N6eUM8iDL36FzI1Eqw765q/GDLABSigaI=.YKsqH6HoR7D14jRJnzPF7w==',
+  'v2.Ft9Wi/XA3QOl9MkEpO05kQ==.ABrRtmgny4pP6PayvnKPowyXjW08BrqLo9WjQnSffW4ISfThGlW7fkxGENWt/NikA5APYN8=.VbvPOCdf+hEdORS5sacG0g==',
+  'v2.m1KW2Abz7OYXokPTLjVvig==.0T749O5mjp6kKzvkIhJ3nANosm7OLoQ1b+Z6BZdmKuAOSFVH16lAMQXlaL6MsU0BuklbMSs=.zo6g/gLGCfI+3YVNPCKZkQ==',
 ];
 
 export const USER_KEYS_STORAGE_KEY = 'raddoc_user_gemini_api_keys';
 export const API_KEYS_UPDATED_EVENT = 'raddoc_api_keys_updated';
 export const SECRET_BUILTIN_KEYS_UNLOCKED_KEY = 'raddoc_builtin_keys_unlocked';
+export const BUILTIN_VAULT_STORAGE_KEY = 'raddoc_builtin_keys_vault';
 export const DRIVE_KEYS_FILE_NAME = 'raddoc_user_api_keys.json';
 export const DRIVE_KEY_SETTINGS_FILE_NAME = 'raddoc_api_key_settings.json';
 export const MODEL_FAILOVER_EVENT = 'raddoc_model_failover';
@@ -123,6 +125,7 @@ export interface ModelFailoverEventDetail {
 
 interface PersistedApiKeySettings {
   builtinUnlocked?: boolean;
+  vaultToken?: string;
   tierMode?: ApiKeyTierMode;
   modelFallbackPolicy?: ModelFallbackPolicy;
   mediumProsePolish?: boolean;
@@ -202,8 +205,11 @@ function writeLocalStorageString(key: string, value: string): void {
 
 function saveSettingsToDrive(): void {
   if (!isDriveConnected()) return;
+  const unlocked = isBuiltinKeysUnlocked();
+  const vaultToken = unlocked ? readLocalStorageString(BUILTIN_VAULT_STORAGE_KEY) || undefined : undefined;
   const payload: PersistedApiKeySettings = {
-    builtinUnlocked: isBuiltinKeysUnlocked(),
+    builtinUnlocked: unlocked,
+    ...(vaultToken ? { vaultToken } : {}),
     tierMode: getApiKeyTierMode(),
     modelFallbackPolicy: getModelFallbackPolicy(),
     retryTopTierAllKeysOn503: isRetryTopTierAllKeysOn503Enabled(),
@@ -316,97 +322,363 @@ export function setAutoPauseOnBusyEnabled(enabled: boolean): void {
   saveSettingsToDrive();
 }
 
-// Salted signature for administrative secret passcode verification (completely hidden from plaintext):
-const SECRET_PASSCODE_HASH = 'cmFkZG9jX3NhbHRfMTE5OF9zZWM=';
+// Pure-TypeScript synchronous SHA-256, HMAC-SHA-256, and PBKDF2 key derivation for the encrypted key vault.
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
 
-function verifySecretPasscode(input: string): boolean {
-  if (!input) return false;
+const SHA256_INIT = new Uint32Array([
+  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+]);
+
+function utf8Encode(str: string): Uint8Array {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(str);
+  }
+  const bytes: number[] = [];
+  for (let i = 0; i < str.length; i++) {
+    let code = str.charCodeAt(i);
+    if (code < 0x80) {
+      bytes.push(code);
+    } else if (code < 0x800) {
+      bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+      const next = str.charCodeAt(++i);
+      const cp = 0x10000 + (((code & 0x3ff) << 10) | (next & 0x3ff));
+      bytes.push(
+        0xf0 | (cp >> 18),
+        0x80 | ((cp >> 12) & 0x3f),
+        0x80 | ((cp >> 6) & 0x3f),
+        0x80 | (cp & 0x3f)
+      );
+    } else {
+      bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    }
+  }
+  return new Uint8Array(bytes);
+}
+
+function utf8Decode(bytes: Uint8Array): string {
+  if (typeof TextDecoder !== 'undefined') {
+    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+  }
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    out += String.fromCharCode(bytes[i]);
+  }
+  return out;
+}
+
+function concatBytes(...chunks: Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.length;
+  }
+  return out;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  if (typeof btoa === 'function') {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) {
+      bin += String.fromCharCode(bytes[i]);
+    }
+    return btoa(bin);
+  }
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(bytes).toString('base64');
+  }
+  return '';
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  if (typeof atob === 'function') {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  }
+  if (typeof Buffer !== 'undefined') {
+    return new Uint8Array(Buffer.from(b64, 'base64'));
+  }
+  return new Uint8Array(0);
+}
+
+function constantTimeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+function constantTimeEqualStrings(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function sha256Bytes(data: Uint8Array): Uint8Array {
+  const len = data.length;
+  // 1 byte for 0x80 delimiter + 8 bytes for 64-bit big-endian bit length
+  const paddedLen = Math.ceil((len + 1 + 8) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(data, 0);
+  padded[len] = 0x80;
+
+  const bitLen = len * 8;
+  const highBits = Math.floor(bitLen / 0x100000000);
+  const lowBits = bitLen >>> 0;
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLen - 8, highBits, false);
+  view.setUint32(paddedLen - 4, lowBits, false);
+
+  const h = new Uint32Array(SHA256_INIT);
+  const w = new Uint32Array(64);
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+      const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let [a, b, c, d, e, f, g, hVal] = h;
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (hVal + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+
+      hVal = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h[0] = (h[0] + a) >>> 0;
+    h[1] = (h[1] + b) >>> 0;
+    h[2] = (h[2] + c) >>> 0;
+    h[3] = (h[3] + d) >>> 0;
+    h[4] = (h[4] + e) >>> 0;
+    h[5] = (h[5] + f) >>> 0;
+    h[6] = (h[6] + g) >>> 0;
+    h[7] = (h[7] + hVal) >>> 0;
+  }
+
+  const digest = new Uint8Array(32);
+  const outView = new DataView(digest.buffer);
+  for (let i = 0; i < 8; i++) {
+    outView.setUint32(i * 4, h[i], false);
+  }
+  return digest;
+}
+
+function sha256Hex(data: Uint8Array): string {
+  return bytesToHex(sha256Bytes(data));
+}
+
+function hmacSha256Bytes(key: Uint8Array, message: Uint8Array): Uint8Array {
+  const blockSize = 64;
+  const k = key.length > blockSize ? sha256Bytes(key) : key;
+  const ipad = new Uint8Array(blockSize);
+  const opad = new Uint8Array(blockSize);
+  for (let i = 0; i < blockSize; i++) {
+    const kb = i < k.length ? k[i] : 0;
+    ipad[i] = kb ^ 0x36;
+    opad[i] = kb ^ 0x5c;
+  }
+  const inner = sha256Bytes(concatBytes(ipad, message));
+  return sha256Bytes(concatBytes(opad, inner));
+}
+
+/**
+ * Derives a 32-byte key from an entered code using 2048-round PBKDF2-HMAC-SHA256.
+ */
+export function deriveKeyBytes(code: string, publicVaultSalt: string, rounds = VAULT_KDF_ROUNDS): Uint8Array {
+  const password = utf8Encode(code);
+  const saltBlock = concatBytes(utf8Encode(publicVaultSalt), new Uint8Array([0, 0, 0, 1]));
+  let u = hmacSha256Bytes(password, saltBlock);
+  const t = new Uint8Array(u);
+  const iter = Math.max(1, Math.floor(rounds));
+  for (let i = 1; i < iter; i++) {
+    u = hmacSha256Bytes(password, u);
+    for (let j = 0; j < 32; j++) {
+      t[j] ^= u[j];
+    }
+  }
+  return t;
+}
+
+const VAULT_MAC_PREFIX = utf8Encode('v2:');
+const VAULT_VERIFY_DOMAIN = utf8Encode(':raddoc:vault:verify:v2');
+const VAULT_CIPHER_DOMAIN = utf8Encode('raddoc:vault:cipher:v2');
+
+function decryptVaultEntry(entry: string, cipherKeyBytes: Uint8Array): string {
   try {
-    const raw = `raddoc_salt_${input.trim()}_sec`;
-    const encoded = typeof btoa === 'function' ? btoa(raw) : Buffer.from(raw).toString('base64');
-    return encoded === SECRET_PASSCODE_HASH;
+    const parts = entry.split('.');
+    if (parts.length !== 4 || parts[0] !== 'v2') return '';
+    const nonce = base64ToBytes(parts[1]);
+    const cipher = base64ToBytes(parts[2]);
+    const mac = base64ToBytes(parts[3]);
+    if (nonce.length !== 16 || cipher.length === 0 || mac.length !== 16) return '';
+
+    const expectedMac = hmacSha256Bytes(
+      cipherKeyBytes,
+      concatBytes(VAULT_MAC_PREFIX, nonce, cipher)
+    ).subarray(0, 16);
+    if (!constantTimeEqualBytes(mac, expectedMac)) {
+      return '';
+    }
+
+    const plain = new Uint8Array(cipher.length);
+    let offset = 0;
+    let blockIdx = 0;
+    while (offset < cipher.length) {
+      const ctr = new Uint8Array([(blockIdx >>> 8) & 0xff, blockIdx & 0xff]);
+      const ks = hmacSha256Bytes(cipherKeyBytes, concatBytes(nonce, ctr));
+      for (let i = 0; i < ks.length && offset < cipher.length; i++, offset++) {
+        plain[offset] = cipher[offset] ^ ks[i];
+      }
+      blockIdx++;
+    }
+    return utf8Decode(plain);
   } catch {
-    return false;
+    return '';
   }
 }
 
-/**
- * Checks whether the administrative secret key has been entered to activate built-in keys.
- */
-export function isBuiltinKeysUnlocked(): boolean {
-  return readLocalStorageString(SECRET_BUILTIN_KEYS_UNLOCKED_KEY) === 'true';
+function parseRuntimeVaultTokenBytes(raw: string | null): Uint8Array | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || parsed.v !== 2 || typeof parsed.token !== 'string') {
+      return null;
+    }
+    const tokenBytes = base64ToBytes(parsed.token);
+    if (tokenBytes.length !== 32) return null;
+    const probe = decryptVaultEntry(PRIMARY_ENCRYPTED_ENTRY, tokenBytes);
+    if (!probe || probe.length <= 20) return null;
+    return tokenBytes;
+  } catch {
+    return null;
+  }
+}
+
+function getRuntimeVaultKeyBytes(): Uint8Array | null {
+  if (readLocalStorageString(SECRET_BUILTIN_KEYS_UNLOCKED_KEY) !== 'true') {
+    return null;
+  }
+  return parseRuntimeVaultTokenBytes(readLocalStorageString(BUILTIN_VAULT_STORAGE_KEY));
 }
 
 /**
- * Verifies the secret passcode and unlocks the 9 built-in keys if correct.
+ * Checks whether default access has been activated via a valid runtime vault token.
+ */
+export function isBuiltinKeysUnlocked(): boolean {
+  return getRuntimeVaultKeyBytes() !== null;
+}
+
+/**
+ * Verifies the entered code against a one-way SHA-256 digest and activates default access.
  */
 export function unlockBuiltinKeys(code: string): { success: boolean; message: string } {
-  if (verifySecretPasscode(code)) {
+  const trimmed = typeof code === 'string' ? code.trim() : '';
+  if (!trimmed) {
+    return { success: false, message: 'Invalid access code.' };
+  }
+  const masterBytes = deriveKeyBytes(trimmed, PUBLIC_VAULT_SALT, VAULT_KDF_ROUNDS);
+  const verifierHex = sha256Hex(concatBytes(masterBytes, VAULT_VERIFY_DOMAIN));
+  if (constantTimeEqualStrings(verifierHex, VAULT_VERIFIER_SHA256)) {
     try {
+      const cipherKeyBytes = hmacSha256Bytes(masterBytes, VAULT_CIPHER_DOMAIN);
+      const vaultPayload = JSON.stringify({ v: 2, token: bytesToBase64(cipherKeyBytes) });
+      writeLocalStorageString(BUILTIN_VAULT_STORAGE_KEY, vaultPayload);
       writeLocalStorageString(SECRET_BUILTIN_KEYS_UNLOCKED_KEY, 'true');
       resetTransientApiKeyHealthState();
       dispatchBrowserEvent(API_KEYS_UPDATED_EVENT);
       saveSettingsToDrive();
       return {
         success: true,
-        message: 'Secret key verified! 9 built-in rotating API keys have been activated and saved.'
+        message: 'Access activated.',
       };
     } catch (e: any) {
       return { success: false, message: e?.message || 'Storage error' };
     }
   }
-  return { success: false, message: 'Invalid secret key. Please enter the correct code.' };
+  return { success: false, message: 'Invalid access code.' };
 }
 
 /**
- * Deactivates/locks the built-in keys.
+ * Deactivates default access and removes the runtime vault token.
  */
 export function lockBuiltinKeys(): void {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.setItem(SECRET_BUILTIN_KEYS_UNLOCKED_KEY, 'false');
+      window.localStorage.removeItem(BUILTIN_VAULT_STORAGE_KEY);
       resetTransientApiKeyHealthState();
       dispatchBrowserEvent(API_KEYS_UPDATED_EVENT);
       saveSettingsToDrive();
     }
   } catch (e) {
-    console.error("Failed to lock built-in keys:", e);
-  }
-}
-
-function xorDeobfuscate(b64: string, salt: string): string {
-  try {
-    const binary = atob(b64);
-    const len = binary.length;
-    const saltLen = salt.length;
-    let res = '';
-    for (let i = 0; i < len; i++) {
-      const charCode = binary.charCodeAt(i) ^ salt.charCodeAt(i % saltLen);
-      res += String.fromCharCode(charCode);
-    }
-    return res;
-  } catch (err) {
-    console.error("Failed to decode API key:", err);
-    return '';
+    console.error("Failed to deactivate default access:", e);
   }
 }
 
 /**
- * Retrieves the primary default API key (only if unlocked with administrative secret code).
+ * Retrieves the primary default API key when access is active.
  */
 export function getPrimaryDefaultApiKey(): string {
-  if (!isBuiltinKeysUnlocked()) return '';
-  return xorDeobfuscate(PRIMARY_DEFAULT_OBFUSCATED_KEY, KEY_SALT);
+  const keyBytes = getRuntimeVaultKeyBytes();
+  if (!keyBytes) return '';
+  return decryptVaultEntry(PRIMARY_ENCRYPTED_ENTRY, keyBytes);
 }
 
 /**
- * Retrieves the secondary backup pool of API keys (only if unlocked with administrative secret code).
+ * Retrieves secondary default API keys when access is active.
  */
 export function getSecondaryDefaultApiKeys(): string[] {
-  if (!isBuiltinKeysUnlocked()) return [];
+  const keyBytes = getRuntimeVaultKeyBytes();
+  if (!keyBytes) return [];
   const envKey = (typeof process !== 'undefined' && (process.env?.GEMINI_API_KEY || process.env?.API_KEY)) || '';
-  const decoded = SECONDARY_OBFUSCATED_KEYS
-    .map(obf => xorDeobfuscate(obf, KEY_SALT))
+  const decoded = SECONDARY_ENCRYPTED_ENTRIES
+    .map(entry => decryptVaultEntry(entry, keyBytes))
     .filter(k => k && k.length > 20);
 
   if (envKey && envKey.trim().length > 20 && !decoded.includes(envKey.trim())) {
@@ -416,8 +688,8 @@ export function getSecondaryDefaultApiKeys(): string[] {
 }
 
 /**
- * Retrieves all default API keys: primary first, followed by secondaries.
- * Returns an EMPTY array by default, unless unlocked with administrative secret code!
+ * Retrieves all default API keys when access is active (primary first, followed by secondaries).
+ * Returns an empty array unless unlocked with a valid runtime vault token.
  */
 export function getDefaultApiKeys(): string[] {
   if (!isBuiltinKeysUnlocked()) {
@@ -524,11 +796,17 @@ export async function syncApiKeysWithGoogleDrive(): Promise<{ success: boolean; 
       await saveJsonFileToRootFolder(DRIVE_KEYS_FILE_NAME, merged);
     }
 
-    // Sync settings (builtinUnlocked, tierMode, modelFallbackPolicy, retryTopTierAllKeysOn503, autoPauseOnBusy, paidFlexMode, paidFlexFallbackToStandard)
+    // Sync settings (builtinUnlocked, vaultToken, tierMode, modelFallbackPolicy, retryTopTierAllKeysOn503, autoPauseOnBusy, paidFlexMode, paidFlexFallbackToStandard)
     if (typeof window !== 'undefined' && window.localStorage) {
       let settingsChanged = false;
-      const localSecretRaw = window.localStorage.getItem(SECRET_BUILTIN_KEYS_UNLOCKED_KEY);
-      if (localSecretRaw === null && driveSettings?.builtinUnlocked === true) {
+      const localUnlockRaw = window.localStorage.getItem(SECRET_BUILTIN_KEYS_UNLOCKED_KEY);
+      if (
+        localUnlockRaw === null &&
+        driveSettings?.builtinUnlocked === true &&
+        typeof driveSettings?.vaultToken === 'string' &&
+        parseRuntimeVaultTokenBytes(driveSettings.vaultToken) !== null
+      ) {
+        window.localStorage.setItem(BUILTIN_VAULT_STORAGE_KEY, driveSettings.vaultToken);
         window.localStorage.setItem(SECRET_BUILTIN_KEYS_UNLOCKED_KEY, 'true');
         resetTransientApiKeyHealthState();
         settingsChanged = true;
@@ -612,8 +890,13 @@ export async function syncApiKeysWithGoogleDrive(): Promise<{ success: boolean; 
         dispatchBrowserEvent(API_KEY_SETTINGS_UPDATED_EVENT);
       }
 
+      const currentLocalUnlocked = isBuiltinKeysUnlocked();
+      const currentVaultToken = currentLocalUnlocked
+        ? readLocalStorageString(BUILTIN_VAULT_STORAGE_KEY) || undefined
+        : undefined;
       const currentLocal: PersistedApiKeySettings = {
-        builtinUnlocked: isBuiltinKeysUnlocked(),
+        builtinUnlocked: currentLocalUnlocked,
+        ...(currentVaultToken ? { vaultToken: currentVaultToken } : {}),
         tierMode: getApiKeyTierMode(),
         modelFallbackPolicy: getModelFallbackPolicy(),
         retryTopTierAllKeysOn503: isRetryTopTierAllKeysOn503Enabled(),
@@ -624,6 +907,7 @@ export async function syncApiKeysWithGoogleDrive(): Promise<{ success: boolean; 
       const needsDriveSettingsSave =
         !driveSettings ||
         driveSettings.builtinUnlocked !== currentLocal.builtinUnlocked ||
+        (currentLocal.builtinUnlocked && driveSettings.vaultToken !== currentLocal.vaultToken) ||
         driveSettings.tierMode !== currentLocal.tierMode ||
         driveSettings.modelFallbackPolicy !== currentLocal.modelFallbackPolicy ||
         driveSettings.retryTopTierAllKeysOn503 !== currentLocal.retryTopTierAllKeysOn503 ||
@@ -1343,10 +1627,10 @@ function recordApiKeyFailure(apiKey: string, poolModel: string, err: any, now = 
 }
 
 /**
- * Returns raw candidate pools respecting Paid Mode isolation:
- * - In `'paid'` mode, NEVER includes the 9 built-in free keys (ONLY user custom keys).
- * - In `'upi_gateway'` mode, returns empty Gemini pools (handled by upiGatewayService).
- * - In `'free'` mode, returns user custom keys + unlocked built-in keys identically to legacy behavior.
+ * Returns raw candidate key arrays respecting Paid Mode isolation:
+ * - In `'paid'` mode, NEVER includes default free keys (ONLY user custom keys).
+ * - In `'upi_gateway'` mode, returns empty Gemini arrays (handled by upiGatewayService).
+ * - In `'free'` mode, returns user custom keys + unlocked default keys.
  */
 export function getRawCandidateKeyPools(_selectedModel?: string): { customKeys: string[]; builtinKeys: string[] } {
   const mode = getApiKeyTierMode();
@@ -1364,7 +1648,7 @@ export function getRawCandidateKeyPools(_selectedModel?: string): { customKeys: 
 
 /**
  * Returns the total number of unique active API keys across user custom keys
- * and unlocked built-in pool keys.
+ * and active default keys.
  */
 export function getTotalActiveApiKeyCount(): number {
   const { customKeys, builtinKeys } = getRawCandidateKeyPools();
@@ -1425,8 +1709,8 @@ function classifyPoolTier(
 /**
  * Returns candidate API keys ordered by:
  * 1. Healthy user custom keys FIRST (fewest 60s requests, then LRU).
- * 2. If secret 1198 is unlocked, healthy built-in keys strictly AFTER custom keys.
- * 3. Recently 429 RPM-cooled valid keys (custom first, then built-in) right behind healthy keys.
+ * 2. When default access is active, healthy default keys strictly AFTER custom keys.
+ * 3. Recently 429 RPM-cooled valid keys (custom first, then default) right behind healthy keys.
  * Excludes any `(key, poolModel)` pairs recorded in the daily RPD ledger until 1:30 PM IST.
  */
 export function getCandidateKeysForOperation(
@@ -1618,7 +1902,7 @@ export function isNetworkFetchError(err: any): boolean {
 }
 
 /**
- * Universal executor with LRU + 60s RPM window ordering, custom-first + 9-key backup chaining,
+ * Universal executor with LRU + 60s RPM window ordering, custom-first + fallback key chaining,
  * and key-count-aware 503 retry caps.
  */
 export async function executeWithApiKeyFailover<T>(
@@ -1656,7 +1940,7 @@ export async function executeWithApiKeyFailover<T>(
   const poolModel = resolveQuotaPoolModel(options?.selectedModel);
   if (pinnedKeyMissing) {
     const err: any = new Error(
-      "The API key used to create this batch/file operation is no longer saved in 'API Keys'. Please re-add that key to continue."
+      "The Paid Google Key used for this batch is no longer saved in Billing & API Keys. Re-add that key to continue."
     );
     err.isNonRetryable = true;
     throw err;
@@ -1664,21 +1948,21 @@ export async function executeWithApiKeyFailover<T>(
   if (totalActiveKeys === 0) {
     if (tierMode === 'paid') {
       throw new Error(
-        "Paid Mode is active, but no Paid Gemini API key is saved yet. Click 'API Keys' to add your Google AI Studio Paid key, or switch back to Free Mode."
+        "Paid Google Key is active, but no paid key is saved yet. Click the Key icon (Billing & API Keys) at the top to add your key, or switch to Free Mode (₹0)."
       );
     }
     if (tierMode === 'upi_gateway') {
       throw new Error(
-        "Indian UPI Gateway Mode is active. Switch to Free or Paid Google Key mode in 'API Keys' for direct Gemini calls."
+        "OpenRouter (UPI) is active, which routes through OpenRouter instead of Google directly. Switch to Free Mode (₹0) or Paid Google Key in Billing & API Keys to use this feature."
       );
     }
-    throw new Error("No Gemini API key found. Please click 'API Keys' at the top to add your free Gemini API key or enter the secret access code.");
+    throw new Error("No Gemini API key is saved yet. Click the Key icon (Billing & API Keys) at the top to add a free or paid key.");
   }
   if (!candidateKeys || candidateKeys.length === 0) {
     if (dailyBlockedCount > 0) {
       const modelLabel = getModelDisplayLabel(options?.selectedModel || poolModel);
       throw new DailyQuotaExhaustedError(
-        `${modelLabel} reached its daily quota across all ${totalActiveKeys} active API key(s) until 1:30 PM IST.`,
+        `${modelLabel} reached its daily limit across all ${totalActiveKeys} active API key(s) until 1:30 PM IST.`,
         {
           poolModel,
           resetAt: earliestDailyResetAt ?? getNextDailyQuotaResetAt(),
@@ -1686,7 +1970,7 @@ export async function executeWithApiKeyFailover<T>(
         }
       );
     }
-    throw new Error("No Gemini API key found. Please click 'API Keys' at the top to add your free Gemini API key or enter the secret access code.");
+    throw new Error("No Gemini API key is saved yet. Click the Key icon (Billing & API Keys) at the top to add a free or paid key.");
   }
 
   const keyCount = candidateKeys.length;
@@ -1717,7 +2001,7 @@ export async function executeWithApiKeyFailover<T>(
 
     try {
       if (attempt === 0) {
-        const keyRole = tierMode === 'paid' ? 'paid key' : isCustom ? 'custom key' : 'pool key';
+        const keyRole = tierMode === 'paid' ? 'paid key' : isCustom ? 'custom key' : 'default key';
         console.info(`[API Execution] Attempt 1/${maxAttempts} using ${keyRole} ${masked} (Model: ${options?.selectedModel || 'selected'})...`);
       } else {
         console.warn(`[API Failover] Attempt ${attempt + 1}/${maxAttempts} retrying with backup key ${masked} (Model: ${options?.selectedModel || 'selected'})...`);
@@ -1801,8 +2085,8 @@ export async function executeWithApiKeyFailover<T>(
 }
 
 /**
- * Returns a GoogleGenAI client instance using the best available key from the current active pool.
- * Respects Paid Mode isolation (never pulls from built-in free keys in Paid or UPI Gateway mode).
+ * Returns a GoogleGenAI client instance using the best available key from the current active keys.
+ * Respects Paid Mode isolation (never pulls from default free keys in Paid or UPI Gateway mode).
  */
 export function getRandomAIClient(): GoogleGenAI {
   const tierMode = getApiKeyTierMode();
@@ -1810,19 +2094,19 @@ export function getRandomAIClient(): GoogleGenAI {
   if (tierMode === 'paid') {
     if (!candidateKeys || candidateKeys.length === 0) {
       throw new Error(
-        "Paid Mode is active, but no Paid Gemini API key is saved yet. Click 'API Keys' to add your Google AI Studio Paid key, or switch back to Free Mode."
+        "Paid Google Key is active, but no paid key is saved yet. Click the Key icon (Billing & API Keys) at the top to add your key, or switch to Free Mode (₹0)."
       );
     }
     return getClientForApiKey(candidateKeys[0]);
   }
   if (tierMode === 'upi_gateway') {
     throw new Error(
-      "Indian UPI Gateway Mode is active. Switch to Free or Paid Google Key mode in 'API Keys' for direct Gemini client calls."
+      "OpenRouter (UPI) is active, which routes through OpenRouter instead of Google directly. Switch to Free Mode (₹0) or Paid Google Key in Billing & API Keys to use this feature."
     );
   }
   const pool = candidateKeys.length > 0 ? candidateKeys : getDefaultApiKeys();
   if (!pool || pool.length === 0) {
-    throw new Error("No Gemini API key found. Please add a free Gemini API key in API Keys or enter the secret access code.");
+    throw new Error("No Gemini API key is saved yet. Click the Key icon (Billing & API Keys) at the top to add a free or paid key.");
   }
   return getClientForApiKey(pool[0]);
 }
@@ -1936,7 +2220,7 @@ export function clearCompletedPaidBatchJobs(): void {
 }
 
 /**
- * Resolves a single Paid BYOK custom key (never built-in free keys) so Async Batch
+ * Resolves a single Paid BYOK custom key (never default free keys) so Async Batch
  * Files API uploads, `:batchGenerateContent`, polling, and result downloads stay pinned
  * to the same Google Cloud project.
  */
@@ -1947,20 +2231,20 @@ export function resolvePaidKeyByFingerprint(pinnedKeyFingerprint?: string): {
 } {
   if (!isPaidDirectActive()) {
     throw new Error(
-      "Paid Google Key Mode is required for Paid Async Batch (50% Off). Switch to Paid Mode in 'API Keys'."
+      "Offline Queue Batch (50% Off) requires a Paid Google Key. Open Billing & API Keys at the top and select the Paid Google Key tab."
     );
   }
   const customKeys = getUserApiKeys();
   if (customKeys.length === 0) {
     throw new Error(
-      "Paid Mode is active, but no Paid Gemini API key is saved yet. Add your Paid key in 'API Keys'."
+      "Paid Google Key is active, but no key is saved yet. Add your key in Billing & API Keys at the top."
     );
   }
   if (pinnedKeyFingerprint) {
     const matched = customKeys.find((k) => getApiKeyFingerprint(k) === pinnedKeyFingerprint);
     if (!matched) {
       throw new Error(
-        "The Paid API key that submitted this batch job is no longer saved in 'API Keys'. Re-add that key to poll or download results."
+        "The Paid Google Key used to start this batch is missing from Billing & API Keys. Re-add that key to check status or download reports."
       );
     }
     return {
