@@ -109,80 +109,80 @@ const GUIDE_TABS: TabMeta[] = [
 const SEVEN_MODELS_GUIDE = [
   {
     name: 'Gemini 4 Hydrogen',
-    tier: 'Top Tier',
+    tier: 'Top Quality',
     tierBadge:
       'bg-purple-100 text-purple-800 dark:bg-purple-900/50 dark:text-purple-200 border-purple-200 dark:border-purple-700/60',
     flexSupport: 'Yes (50% Off)',
     batchSupport: 'Yes (50% Off)',
     estCost: '~₹0.77 Flex/Batch • ~₹1.54 Std',
     summary:
-      'Highest clinical reasoning and nuance — ideal for complex MRI/CT, multi-patient dictations, and tricky differential impressions.',
+      'Highest clinical reasoning and accuracy for complex MRI/CT and multi-patient dictations — but prone to Busy errors that still count against your ~20/day free key quota without giving output.',
   },
   {
     name: 'Gemini 3.8 Flash',
-    tier: 'Top Tier',
+    tier: 'Top Quality',
     tierBadge:
       'bg-purple-100 text-purple-800 dark:bg-purple-900/50 dark:text-purple-200 border-purple-200 dark:border-purple-700/60',
     flexSupport: 'Yes (50% Off)',
     batchSupport: 'Yes (50% Off)',
     estCost: '~₹0.38 Flex/Batch • ~₹0.77 Std',
     summary:
-      'Fastest top-tier everyday workhorse — near-Hydrogen quality at half the paid price and speedy turnaround.',
+      'Fastest top-quality model at half the paid price of 4 Hydrogen — great for accurate daily reporting, though top-tier models can still hit Busy quota-consuming errors during peak hours.',
   },
   {
     name: 'Gemini Robotics ER-2 Preview',
-    tier: 'Medium Tier',
+    tier: 'Most Stable Currently',
     tierBadge:
-      'bg-sky-100 text-sky-800 dark:bg-sky-900/50 dark:text-sky-200 border-sky-200 dark:border-sky-700/60',
+      'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-200 border-emerald-200 dark:border-emerald-700/60',
     flexSupport: 'No (uses Instant Standard)',
     batchSupport: 'Yes (50% Off)',
     estCost: '~₹0.51 Batch • ~₹1.02 Std',
     summary:
-      'Tuned for crisp, disciplined radiology phrasing and strict template adherence with zero-temperature consistency.',
+      'Currently the MOST STABLE model with the fewest Busy errors. Specially tuned to combine related findings, avoid non-medical word errors, and write top-quality Impressions — great for steady everyday & small/medium dictations.',
   },
   {
     name: 'Gemini 3.6 Flash',
-    tier: 'Medium Tier',
+    tier: 'Balanced / Medium',
     tierBadge:
       'bg-sky-100 text-sky-800 dark:bg-sky-900/50 dark:text-sky-200 border-sky-200 dark:border-sky-700/60',
     flexSupport: 'Yes (50% Off)',
     batchSupport: 'Yes (50% Off)',
     estCost: '~₹0.38 Flex/Batch • ~₹0.77 Std',
     summary:
-      'Reliable, fast medium backup for routine X-rays, ultrasound, and daily CT lists (shares a free quota bucket with 3.5 Flash).',
+      'Good balanced option for smaller/routine X-rays, ultrasound, and daily lists. Fairly stable, though still occasionally prone to Busy errors that consume quota (shares a free quota bucket with 3.5 Flash).',
   },
   {
     name: 'Gemini 3 Flash Preview',
-    tier: 'Medium Tier',
+    tier: 'Balanced / Medium',
     tierBadge:
       'bg-sky-100 text-sky-800 dark:bg-sky-900/50 dark:text-sky-200 border-sky-200 dark:border-sky-700/60',
     flexSupport: 'Yes (50% Off)',
     batchSupport: 'Yes (50% Off)',
     estCost: '~₹0.34 Flex/Batch • ~₹0.68 Std',
     summary:
-      'Fast, dependable medium-tier backup model that steps in automatically when top models are busy.',
+      'Fast medium-tier backup model for smaller dictations and automatic failover; somewhat stable, though occasional Busy spikes can use daily quota.',
   },
   {
     name: 'Gemini 3.5 Flash',
-    tier: 'Medium Tier',
+    tier: 'Balanced / Medium',
     tierBadge:
       'bg-sky-100 text-sky-800 dark:bg-sky-900/50 dark:text-sky-200 border-sky-200 dark:border-sky-700/60',
     flexSupport: 'Yes (via 3.6 Flash alias)',
     batchSupport: 'Yes (50% Off)',
     estCost: '~₹0.38 Flex/Batch • ~₹0.77 Std',
     summary:
-      'Legacy-compatible medium option that maps onto the Gemini 3.6 Flash quota bucket and pricing.',
+      'Compatible medium-tier model for smaller dictations that shares the Gemini 3.6 Flash free quota bucket and pricing.',
   },
   {
     name: 'Gemini 3.5 Flash Lite',
-    tier: 'Low Tier',
+    tier: 'Light Fallback',
     tierBadge:
       'bg-slate-200 text-slate-800 dark:bg-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-600',
     flexSupport: 'Yes (50% Off)',
     batchSupport: 'Yes (50% Off)',
     estCost: '~₹0.20 Flex/Batch • ~₹0.40 Std',
     summary:
-      'Ultra-light, lowest-cost model — reserved for manual selection or absolute last-resort fallback on very simple notes.',
+      'Ultra-light, lowest-cost model — reserved for manual selection on very short/simple notes or last-resort fallback.',
   },
 ];
 
@@ -471,8 +471,8 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                         1
                       </span>
                       <div>
-                        <strong className="text-slate-900 dark:text-white">Do a quick 5-second Mic Test before a heavy list:</strong>{' '}
-                        Record one brief test line (or watch the live audio indicator in <strong>Live Dictation</strong>) to confirm your headset isn&apos;t hardware-muted and browser mic permission is allowed.
+                        <strong className="text-slate-900 dark:text-white">Do a quick 5-second Mic Test inside Single Dictation:</strong>{' '}
+                        Record one brief test line inside <strong>Single Dictation</strong> (or choose <strong>Gemini Robotics ER-2 Preview</strong> as your ultra-stable starter) to confirm your headset isn&apos;t hardware-muted and browser mic permission is allowed.
                       </div>
                     </div>
                     <div className="flex items-start gap-2.5 p-2.5 rounded-lg bg-white/80 dark:bg-slate-900/60 border border-emerald-200/70 dark:border-emerald-800/40">
@@ -533,17 +533,17 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                       </p>
                     </div>
 
-                    <div className="p-3.5 rounded-xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50/60 dark:bg-emerald-950/30 space-y-1.5">
+                    <div className="p-3.5 rounded-xl border border-amber-300 dark:border-amber-700/80 bg-amber-50/70 dark:bg-amber-950/30 space-y-1.5">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-bold text-sm text-emerald-900 dark:text-emerald-200 flex items-center gap-1.5">
-                          <Volume2 className="w-4 h-4" /> Live Dictation
+                        <span className="font-bold text-sm text-amber-950 dark:text-amber-200 flex items-center gap-1.5">
+                          <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400" /> Live Dictation
                         </span>
-                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-900/70 text-emerald-800 dark:text-emerald-200">
-                          Real-Time Words
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-100 dark:bg-rose-900/70 text-rose-800 dark:text-rose-200 border border-rose-200 dark:border-rose-700">
+                          Experimental — Do Not Use
                         </span>
                       </div>
                       <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
-                        Streams findings onto your screen every few seconds as you speak. Great when you want to <strong>watch text appear</strong>, click any line to edit mid-session without overwriting your edits, and use hands-free voice commands. Uses its own Speech Recognition Model dropdown.
+                        <strong>Experimental only — avoid for clinical reporting.</strong> Real-time chunked speech recognition may miss or fragment complex dictation. Please use <strong>Single Dictation</strong>, <strong>Simultaneous Dictation</strong>, or <strong>Batch Mode</strong> for full accuracy, Silence Trim, and Template Merging.
                       </p>
                     </div>
 
@@ -671,12 +671,29 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                       Click <strong>Create project</strong> (first-time setup), then click <strong>Create API key</strong> and copy your free key (<code className="font-mono text-[11px]">AIzaSy...</code>).
                     </li>
                     <li>
-                      Click the Key button (<strong>Billing &amp; API Keys</strong>) at the top of this app, keep <strong>Free Mode (₹0)</strong> selected, paste your key, click <strong>Add</strong>, then <strong>Done</strong>. <em>(Tip: Adding 2+ free keys from different projects boosts reliability during peak hours.)</em>
+                      Click the Key button (<strong>Billing &amp; API Keys</strong>) at the top of this app, keep <strong>Free Mode (₹0)</strong> selected, paste your key, click <strong>Add</strong>, then <strong>Done</strong>.
                     </li>
                     <li>
-                      Keep <strong>Silence Trim ON</strong> (₹0 cost — trims 40–65% dead air before upload). Google free daily quotas reset at <strong>1:30 PM IST</strong> (08:00 UTC); if <strong>Gemini 4 Hydrogen</strong> is crowded, switch to <strong>Gemini 3.8 Flash</strong>, <strong>Gemini Robotics ER-2 Preview</strong>, or <strong>Gemini 3.6 Flash</strong>.
+                      <strong>Understand Daily Limits &amp; Busy Errors:</strong> Free keys get a small daily quota per model (e.g., ~<strong>20 requests/day</strong> on <strong>Gemini 4 Hydrogen</strong>, resetting at <strong>1:30 PM IST</strong>).{' '}
+                      <strong>Crucial: Even when a Top model gives a Busy error with no report output, Google STILL deducts 1 request from your daily limit!</strong>
                     </li>
                   </ol>
+                  <div className="p-3 rounded-lg bg-white/85 dark:bg-slate-900/70 border border-emerald-200/80 dark:border-emerald-800/50 space-y-1.5 text-[11px] text-slate-700 dark:text-slate-300">
+                    <div className="font-bold text-emerald-900 dark:text-emerald-200">
+                      1 Key vs Few Keys vs Many Keys (Free Mode Strategy):
+                    </div>
+                    <ul className="list-disc list-inside space-y-1 leading-relaxed">
+                      <li>
+                        <strong>1 Free Key:</strong> Keep <strong>Auto-Pause Busy Models ON</strong> and <strong>Auto Switch ON</strong> so busy errors don&apos;t waste your ~20 tries on repeat failures — or pick <strong>Gemini Robotics ER-2 Preview</strong> directly (currently most stable with minimal busy errors).
+                      </li>
+                      <li>
+                        <strong>Few Keys (2–4 Keys from separate Google Cloud projects):</strong> Gives 2x–4x daily quota with healthy key rotation. Keep <strong>Retry All Keys on Top Models OFF</strong> during busy hours so 1 busy outage doesn&apos;t drain every key; turn it <strong>ON</strong> only for a few critical reports/day.
+                      </li>
+                      <li>
+                        <strong>Many Keys (5+ Free Keys):</strong> High daily free capacity (100+/day). The app rotates cleanly across keys and automatically locks any exhausted <em>Key + Model</em> (40x/429) until <strong>1:30 PM IST</strong> so zero time is wasted re-hitting empty keys.
+                      </li>
+                    </ul>
+                  </div>
                 </div>
 
                 {/* Option B — Step-by-Step Google AI Studio Direct INR Prepay via UPI */}
@@ -926,15 +943,15 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                     </span>
                   </div>
                   <div className="p-3.5 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50/50 dark:bg-blue-950/20 text-xs text-slate-700 dark:text-slate-300">
-                    <ol className="list-decimal list-inside space-y-1 leading-relaxed">
+                    <ol className="list-decimal list-inside space-y-1.5 leading-relaxed">
                       <li>
-                        <strong>Step 1 (Daily Default):</strong> Pick <strong>Gemini 4 Hydrogen</strong> for complex MRI/CT &amp; multi-patient cases, or <strong>Gemini 3.8 Flash</strong> for ultra-fast everyday reports at half the paid price.
+                        <strong>Step 1 (Need Highest Accuracy?):</strong> Pick <strong>Gemini 4 Hydrogen</strong> or <strong>Gemini 3.8 Flash</strong> for complex MRI/CT, subtle differentials, and multi-patient dictations. <em>Reality check:</em> Top models are more prone to server <strong>Busy</strong> errors during peak hours — and in Free Mode (~20/day per key), <strong>even a Busy error consumes 1 quota without giving output</strong>.
                       </li>
                       <li>
-                        <strong>Step 2 (Strict Clinical Phrasing):</strong> Pick <strong>Gemini Robotics ER-2 Preview</strong> for tight template adherence (note: requires Google Free or Google Paid mode — not available on OpenRouter).
+                        <strong>Step 2 (Want Maximum Stability &amp; Zero-Error Everyday Work?):</strong> Pick <strong>Gemini Robotics ER-2 Preview</strong>. It is currently the <strong>most stable model</strong>, specially tuned to combine related findings, avoid non-medical word mistakes, and craft clean Impressions reliably for routine &amp; smaller/medium cases.
                       </li>
                       <li>
-                        <strong>Step 3 (High-Volume Backups):</strong> Keep <strong>{ROUTING_POLICY_FIELD_LABEL}</strong> on <em>{ROUTING_POLICY_LABELS.top_and_medium.optionLabel}</em> so if top models are busy or reach daily quota, the app smoothly routes to <strong>3.6 Flash</strong> or <strong>3 Flash Preview</strong>.
+                        <strong>Step 3 (Need Small/Routine Backups?):</strong> Balanced/Medium options (<strong>3.6 Flash</strong>, <strong>3 Flash Preview</strong>, <strong>3.5 Flash</strong>) work well for smaller dictations and backups, though unlike Robotics ER-2 they can still occasionally hit Busy errors. Keep <strong>{ROUTING_POLICY_FIELD_LABEL}</strong> on <em>{ROUTING_POLICY_LABELS.top_and_medium.optionLabel}</em> — and whenever a backup finishes your report, the <strong>AI Model dropdown auto-switches to it</strong> so your next dictations stay smooth!
                       </li>
                     </ol>
                   </div>
@@ -1005,20 +1022,20 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                     <li className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/50 space-y-1">
                       <div className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
                         <Clock className="w-4 h-4 text-amber-600 dark:text-amber-400" />
-                        <span>4. Leave Auto-Pause Busy Models ON (5m–60m Skip)</span>
+                        <span>4. Leave Auto-Pause Busy Models ON (5m–60m Skip) — Why It Exists</span>
                       </div>
                       <p className="leading-relaxed">
-                        Briefly rests a crowded model so repeat reports finish quickly on healthy backups. Turn OFF (<strong>Always Try First</strong>) or manually select a model from the dropdown to retry it immediately.
+                        Because Google counts <strong>every Busy server failure against your daily free quota (~20/day on top models)</strong> without giving output, retrying a crowded model over and over silently wastes your keys. Auto-Pause briefly rests that busy model (5m → 15m → 30m → 60m) and switches to a healthy backup right away. Turn it OFF (<strong>Always Try First</strong>) or click <strong>Try Again</strong> / re-pick a model anytime to force trying it first.
                       </p>
                     </li>
 
                     <li className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/50 space-y-1">
                       <div className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
                         <Key className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                        <span>5. Optional: Retry All Keys on Top Models (2+ Keys)</span>
+                        <span>5. Optional: Retry All Keys on Top Models (2+ Keys) — When to Flip It</span>
                       </div>
                       <p className="leading-relaxed">
-                        Appears whenever 2+ keys are active. Turn ON if you only dictate a few scans daily and want every active key tried on <em>4 Hydrogen / 3.8 Flash</em> before falling back.
+                        Appears whenever 2+ keys are active. <strong>OFF (Recommended for busy clinics):</strong> moves cleanly to your backup model after the active key hits Busy, protecting your other keys&apos; daily quota. <strong>ON:</strong> tries <em>4 Hydrogen / 3.8 Flash</em> across every active key before falling back — ideal only when you dictate a few critical scans daily and want maximum top-tier persistence.
                       </p>
                     </li>
 

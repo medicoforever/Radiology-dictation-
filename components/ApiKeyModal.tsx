@@ -812,6 +812,27 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
 
           {tierMode === 'free' && (
           <div className="space-y-5">
+            {/* Free Tier Quota Reality & 1 Key vs Multiple Keys Guide */}
+            <div className="p-4 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50/50 dark:bg-blue-950/25 space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                  <HelpCircle className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                  <span>Free Quota Reality &amp; 1 Key vs Multiple Keys</span>
+                </span>
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-100 text-blue-800 dark:bg-blue-900/60 dark:text-blue-200">
+                  Resets 1:30 PM IST
+                </span>
+              </div>
+              <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
+                <strong>Important:</strong> Free Top models like <strong>Gemini 4 Hydrogen</strong> give only ~<strong>20 requests/day per key</strong>, and <strong>even a Busy server error still consumes 1 quota</strong> without giving output. <strong>Gemini Robotics ER-2 Preview</strong> is currently the <strong>most stable</strong> model (rarely busy).
+              </p>
+              <ul className="space-y-1 text-[11px] text-slate-700 dark:text-slate-300 leading-relaxed list-disc list-inside">
+                <li><strong>1 Free Key:</strong> Keep <strong>Auto-Pause Busy Models ON</strong> + <strong>Auto Switch</strong>, or pick <strong>Robotics ER-2 Preview</strong> for steady error-free reporting.</li>
+                <li><strong>Few Keys (2–4 Free Keys):</strong> Gives 2x–4x daily quota. Keep <strong>Retry All Keys OFF</strong> during peak hours so 1 busy wave doesn&apos;t burn all keys; turn ON only for a few critical cases/day.</li>
+                <li><strong>Many Keys (5+ Free Keys):</strong> Smooth key rotation + Daily Limit Ledger automatically skips exhausted Key + Model pairs until 1:30 PM IST.</li>
+              </ul>
+            </div>
+
             {/* Temporary Busy Model Pauses Panel */}
             <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-800/40 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -850,8 +871,8 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
                   </label>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
                     {autoPauseOnBusy
-                      ? 'ON: Automatically skips busy models for 5m–60m to avoid repeated stalls. Turning OFF stops 5m–60m auto-skips and always tries your chosen model first.'
-                      : 'OFF: Auto-pause is OFF — stops 5m–60m auto-skips and always tries your chosen model first.'}
+                      ? 'ON: Skips busy models for 5m–60m because even a Busy failure burns 1 free daily quota without output. Turning OFF always tries your chosen model first.'
+                      : 'OFF: Auto-pause is OFF — stops 5m–60m auto-skips and always tries your chosen model first (note: busy attempts still count against daily quota).'}
                   </p>
                 </div>
                 <button

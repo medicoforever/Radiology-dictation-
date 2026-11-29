@@ -347,11 +347,33 @@ const LiveDictation: React.FC<LiveDictationProps> = ({
                         {isLiveBlockedByBilling ? 'Switch billing mode below to start' : 'Tap icon above or Start Live Dictation below'}
                     </span>
                 </div>
-                <h2 className="text-2xl font-semibold text-slate-700 dark:text-slate-200 mb-2 text-center">
-                    Live Dictation
+                <div className="w-full max-w-xl mb-4 p-3.5 rounded-xl border border-amber-300 dark:border-amber-700/80 bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-100 text-xs sm:text-sm space-y-2 shadow-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 font-extrabold text-amber-900 dark:text-amber-200">
+                            <WarningIcon className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                            <span>Experimental Feature Only — Do Not Use for Clinical Reporting</span>
+                        </span>
+                        <button
+                            type="button"
+                            onClick={onBack}
+                            className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-2xs transition-colors cursor-pointer"
+                        >
+                            Switch to Single Dictation →
+                        </button>
+                    </div>
+                    <p className="text-xs text-amber-900/90 dark:text-amber-200/90 leading-relaxed">
+                        Live Dictation is strictly experimental and may drop or mishear phrases in real-time chunks. Please avoid using it for real patients — use <strong>Single Dictation</strong>, <strong>Simultaneous Dictation</strong>, or <strong>Batch Mode</strong> for full clinical accuracy, Silence Trim, and Template Merging.
+                    </p>
+                </div>
+
+                <h2 className="text-2xl font-semibold text-slate-700 dark:text-slate-200 mb-2 text-center flex flex-wrap items-center justify-center gap-2">
+                    <span>Live Dictation</span>
+                    <span className="text-[11px] font-bold uppercase px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300 dark:bg-amber-900/50 dark:text-amber-200 dark:border-amber-700">
+                        Experimental Only
+                    </span>
                 </h2>
                 <p className="text-slate-500 dark:text-slate-400 mb-4 text-center max-w-lg text-sm sm:text-base">
-                    Real-time speech recognition and continuous medical transcription powered by <strong className="text-emerald-700 dark:text-emerald-400">{getModelDisplayLabel(selectedModel)}</strong>. Features smart voice activity detection, custom instruction &amp; template enforcement, and {liveFallbackChain.length > 1 ? `automatic ${liveFallbackChain.length}-model backup switching when a model is busy` : ROUTING_POLICY_LABELS.selected_only.plainDescription.replace(/\.$/, '').toLowerCase()}.
+                    Experimental real-time chunk preview using <strong className="text-slate-700 dark:text-slate-200">{getModelDisplayLabel(selectedModel)}</strong>. For everyday clinical reporting, please use <strong>Single Dictation</strong> or <strong>Batch Mode</strong> instead ({liveFallbackChain.length > 1 ? `backup chain: ${liveFallbackChain.length} models` : ROUTING_POLICY_LABELS.selected_only.plainDescription.replace(/\.$/, '').toLowerCase()}).
                 </p>
 
                 <div className="w-full max-w-md mb-4 space-y-2">
