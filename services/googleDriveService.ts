@@ -2,6 +2,8 @@ import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
   getAuth,
   signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
   GoogleAuthProvider,
   onAuthStateChanged,
   signOut,
@@ -20,6 +22,7 @@ const SCOPES = ['https://www.googleapis.com/auth/drive.file'];
 
 const provider = new GoogleAuthProvider();
 SCOPES.forEach(scope => provider.addScope(scope));
+provider.setCustomParameters({ prompt: 'select_account' });
 
 // Persistent Drive auth storage key
 const DRIVE_AUTH_STORAGE_KEY = 'radiology_dictation_gdrive_auth';
@@ -219,6 +222,40 @@ onAuthStateChanged(auth, async (user: User | null) => {
   notifyAuthListeners();
 });
 
+// Complete any pending redirect-based Google sign-in (fallback when popups are blocked)
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  void (async () => {
+    try {
+      const result = await getRedirectResult(auth);
+      if (result?.user) {
+        const credential = GoogleAuthProvider.credentialFromResult(result);
+        if (credential?.accessToken) {
+          cachedAccessToken = credential.accessToken;
+          const user = result.user;
+          const newSession: PersistedDriveSession = {
+            accessToken: credential.accessToken,
+            uid: user.uid,
+            email: user.email,
+            displayName: user.displayName,
+            photoURL: user.photoURL,
+            savedAt: Date.now(),
+          };
+          savePersistedSession(newSession);
+          cachedUser = {
+            uid: user.uid,
+            email: user.email,
+            displayName: user.displayName,
+            photoURL: user.photoURL,
+          };
+          notifyAuthListeners();
+        }
+      }
+    } catch (err) {
+      console.warn('Redirect sign-in check notice:', err);
+    }
+  })();
+}
+
 export const signInWithGoogle = async (): Promise<{ user: User | DriveUser; accessToken: string }> => {
   try {
     isSigningIn = true;
@@ -252,6 +289,12 @@ export const signInWithGoogle = async (): Promise<{ user: User | DriveUser; acce
 
     return { user, accessToken: token };
   } catch (error: any) {
+    const code = error?.code || '';
+    if (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment') {
+      console.warn('Popup sign-in blocked or unsupported, falling back to redirect sign-in:', code);
+      await signInWithRedirect(auth, provider);
+      throw new Error('Redirecting to Google Sign-In...');
+    }
     console.error('Google Sign-in Error:', error);
     throw error;
   } finally {

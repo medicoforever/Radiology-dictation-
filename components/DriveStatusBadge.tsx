@@ -22,7 +22,7 @@ export const DriveStatusBadge: React.FC<DriveStatusBadgeProps> = ({ lastSaveResu
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [showDropdown, setShowDropdown] = useState<boolean>(false);
   const [showGuideModal, setShowGuideModal] = useState<boolean>(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ title: string; detail: string; showAllowlistHelp?: boolean } | null>(null);
 
   useEffect(() => {
     const unsubscribe = subscribeToAuth((currentUser, token) => {
@@ -43,7 +43,33 @@ export const DriveStatusBadge: React.FC<DriveStatusBadgeProps> = ({ lastSaveResu
       setShowDropdown(false);
     } catch (err: any) {
       console.error('Sign in error:', err);
-      setError(err?.message || 'Failed to connect Google Drive');
+      const code = String(err?.code || '');
+      const rawMsg = String(err?.message || 'Failed to connect Google Drive');
+      if (rawMsg.includes('Redirecting to Google Sign-In')) {
+        return;
+      }
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setError({
+          title: 'Google Sign-In Cancelled',
+          detail: 'The Google sign-in window was closed before completing authorization. Click "Connect Google Drive" to try again.',
+        });
+      } else if (code === 'auth/unauthorized-domain') {
+        setError({
+          title: 'Domain Authorization Required',
+          detail: `This domain (${window.location.hostname}) must be added under Firebase Authentication -> Settings -> Authorized domains before Google Drive sign-in can complete (${rawMsg}).`,
+        });
+      } else if (code === 'auth/popup-blocked') {
+        setError({
+          title: 'Sign-In Popup Blocked',
+          detail: 'Please allow popups for this site in your browser settings and try connecting again.',
+        });
+      } else {
+        setError({
+          title: 'Google Drive Connection Notice',
+          detail: rawMsg,
+          showAllowlistHelp: true,
+        });
+      }
     } finally {
       setIsLoading(false);
     }
@@ -242,19 +268,23 @@ export const DriveStatusBadge: React.FC<DriveStatusBadgeProps> = ({ lastSaveResu
               </div>
             )}
 
-            {/* Telegram Authorization note */}
-            <div className="p-2 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200/60 dark:border-slate-700/60 text-[10.5px] text-slate-600 dark:text-slate-400 leading-normal">
-              <span className="font-semibold text-slate-700 dark:text-slate-300">First-time setup: </span>
-              Because Drive Sync uses private clinical-test access, message your Gmail address to{' '}
-              <a
-                href="https://t.me/raddoc96"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="font-bold underline text-blue-600 dark:text-blue-400"
-              >
-                @raddoc96 on Telegram
-              </a>{' '}
-              to enable automatic saving to your personal Google Drive.
+            {/* Privacy & Consent Note */}
+            <div className="p-2 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200/60 dark:border-slate-700/60 text-[10.5px] text-slate-600 dark:text-slate-400 leading-normal space-y-1">
+              <div>
+                <span className="font-semibold text-slate-700 dark:text-slate-300">Scope &amp; privacy: </span>
+                Uses restricted <code className="font-mono text-[10px]">drive.file</code> access — only reports created in <span className="font-semibold">Radiology Dictations/</span> can be accessed.
+              </div>
+              <div>
+                If Google displays an &ldquo;unverified app&rdquo; notice, choose <span className="font-semibold">Advanced &rarr; Continue</span>. If sign-in shows <span className="font-semibold">access_blocked</span> during limited testing, message your Gmail to{' '}
+                <a
+                  href="https://t.me/raddoc96"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-bold underline text-blue-600 dark:text-blue-400"
+                >
+                  @raddoc96 on Telegram
+                </a>.
+              </div>
             </div>
 
             {/* Connected Account actions */}
@@ -285,32 +315,39 @@ export const DriveStatusBadge: React.FC<DriveStatusBadgeProps> = ({ lastSaveResu
         <div className="absolute left-0 mt-2 w-[calc(100vw-2rem)] max-w-sm p-3.5 rounded-2xl bg-white dark:bg-slate-800 shadow-2xl border border-amber-300 dark:border-amber-700/80 text-xs space-y-2 z-50 animate-in fade-in zoom-in-95 duration-150">
           <div className="flex items-center justify-between text-amber-800 dark:text-amber-300 font-bold">
             <span className="flex items-center gap-1.5">
-              <span>⚠️</span> Google Drive Connection Notice
+              <span>⚠️</span> {error.title}
             </span>
             <button onClick={() => setError(null)} className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-sm cursor-pointer">✕</button>
           </div>
-          <p className="text-[11.5px] text-slate-700 dark:text-slate-200 leading-relaxed">
-            Because Drive Sync currently uses Google&apos;s private clinical-test access, your Gmail needs a one-time allowlist approval before signing in. Please message your Google email address on Telegram to{' '}
-            <a
-              href="https://t.me/raddoc96"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="font-bold underline text-blue-600 dark:text-blue-400 hover:text-blue-500"
-            >
-              https://t.me/raddoc96
-            </a>{' '}
-            — once added, all reports auto-save directly into your personal Google Drive.
+          <p className="text-[11.5px] text-slate-700 dark:text-slate-200 leading-relaxed break-words">
+            {error.detail}
           </p>
+          {error.showAllowlistHelp && (
+            <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+              If Google shows &ldquo;App has not completed verification&rdquo;, click <span className="font-semibold">Advanced &rarr; Continue</span>. If Google blocks access with <code className="font-mono text-[10px]">403: access_blocked</code>, the OAuth app is still in Testing mode — message your Gmail to{' '}
+              <a
+                href="https://t.me/raddoc96"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-bold underline text-blue-600 dark:text-blue-400 hover:text-blue-500"
+              >
+                https://t.me/raddoc96
+              </a>{' '}
+              so it can be added or published.
+            </p>
+          )}
           <div className="flex items-center justify-between pt-1.5 border-t border-slate-100 dark:border-slate-700">
-            <a
-              href="https://t.me/raddoc96"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs transition-colors shadow-xs"
-            >
-              <span>Telegram @raddoc96</span>
-              <span>↗</span>
-            </a>
+            {error.showAllowlistHelp ? (
+              <a
+                href="https://t.me/raddoc96"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs transition-colors shadow-xs"
+              >
+                <span>Telegram @raddoc96</span>
+                <span>↗</span>
+              </a>
+            ) : <span />}
             <button
               onClick={() => setError(null)}
               className="px-2 py-1 text-xs text-slate-500 hover:text-slate-700 dark:text-slate-400 font-medium cursor-pointer"
@@ -349,14 +386,17 @@ export const DriveStatusBadge: React.FC<DriveStatusBadgeProps> = ({ lastSaveResu
               </button>
             </div>
 
-            {/* Point 1: Connection & Adding Email */}
+            {/* Point 1: Connecting Your Google Drive */}
             <div className="p-4 rounded-xl bg-blue-50/80 dark:bg-blue-950/30 border border-blue-200/80 dark:border-blue-800/60 space-y-2">
               <div className="flex items-center gap-2 text-blue-800 dark:text-blue-300 font-bold text-xs sm:text-sm">
                 <span className="text-base">📩</span>
-                <span>Connecting Your Google Drive (Account Authorization)</span>
+                <span>Connecting Your Google Drive</span>
               </div>
               <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed font-medium">
-                Because Drive Sync uses private clinical-test access, your Gmail address needs a one-time allowlist approval before signing in. Reach out on Telegram at{' '}
+                Click <span className="font-bold">Connect Google Drive</span> to sign in with Google and grant the <code className="font-mono text-[11px]">drive.file</code> scope (accessing only the <span className="font-bold">Radiology Dictations/</span> folder created by this app — never your personal Drive files).
+              </p>
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                If Google shows &ldquo;Google hasn&rsquo;t verified this app&rdquo;, choose <span className="font-semibold">Advanced &rarr; Continue</span>. If it shows <span className="font-semibold">Error 403: access_blocked</span>, the OAuth screen is still in Test User rollout — message your Gmail to{' '}
                 <a
                   href="https://t.me/raddoc96"
                   target="_blank"
@@ -364,8 +404,7 @@ export const DriveStatusBadge: React.FC<DriveStatusBadgeProps> = ({ lastSaveResu
                   className="font-bold underline text-blue-600 dark:text-blue-400 hover:text-blue-500"
                 >
                   https://t.me/raddoc96
-                </a>{' '}
-                with your Gmail — once added, you can auto-save all dictated reports straight into your personal Google Drive.
+                </a>.
               </p>
               <div className="pt-1">
                 <a
@@ -374,7 +413,7 @@ export const DriveStatusBadge: React.FC<DriveStatusBadgeProps> = ({ lastSaveResu
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs transition-colors shadow-xs"
                 >
-                  <span>Message on Telegram (@raddoc96)</span>
+                  <span>Support on Telegram (@raddoc96)</span>
                   <span>↗</span>
                 </a>
               </div>
@@ -413,12 +452,22 @@ export const DriveStatusBadge: React.FC<DriveStatusBadgeProps> = ({ lastSaveResu
                 </span>
               )}
 
-              <button
-                onClick={() => setShowGuideModal(false)}
-                className="px-4 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-xs transition-colors cursor-pointer"
-              >
-                Close
-              </button>
+              <div className="flex items-center gap-2">
+                <a
+                  href="./privacy.html"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3 py-2 rounded-xl text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/30 font-semibold text-xs transition-colors"
+                >
+                  Privacy Policy ↗
+                </a>
+                <button
+                  onClick={() => setShowGuideModal(false)}
+                  className="px-4 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-semibold text-xs transition-colors cursor-pointer"
+                >
+                  Close
+                </button>
+              </div>
             </div>
           </div>
         </div>

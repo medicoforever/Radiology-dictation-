@@ -4209,13 +4209,17 @@ const App: React.FC = () => {
                 onClick={() => setMode('live')}
                 className={`flex items-center justify-center gap-1.5 sm:gap-2 px-3 sm:px-5 py-2 rounded-lg text-xs sm:text-sm font-semibold transition-all min-h-[44px] cursor-pointer ${
                   mode === 'live'
-                    ? 'bg-white dark:bg-slate-700 text-emerald-600 dark:text-emerald-400 shadow-sm'
+                    ? 'bg-white dark:bg-slate-700 text-amber-700 dark:text-amber-300 shadow-sm'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                 }`}
-                aria-label="Live Dictation"
+                aria-label="Live Dictation (Experimental — Not Recommended)"
+                title="Experimental only — recommended NOT to use for clinical reports. Use Single Dictation or Batch Mode instead."
               >
                 <WaveformIcon className="w-4 h-4 shrink-0" />
                 <span className="whitespace-nowrap">Live Dictation</span>
+                <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-900/60 dark:text-amber-200 text-[9px] font-bold uppercase tracking-tight">
+                  Exp
+                </span>
               </button>
               <button
                 type="button"
@@ -4233,7 +4237,7 @@ const App: React.FC = () => {
             </nav>
           </div>
           <p className="text-center text-[11px] text-slate-500 dark:text-slate-400 mt-1.5 px-2 max-w-3xl mx-auto">
-            <strong>Single:</strong> 1 case (or start #2 while #1 loads) • <strong>Batch:</strong> 5–50+ files/cases • <strong>Live Dictation:</strong> Words appear as you speak • <strong>Autonomous:</strong> Multi-patient + files by voice
+            <strong>Single:</strong> 1 case (or start #2 while #1 loads) • <strong>Batch:</strong> 5–50+ files/cases • <strong>Live Dictation:</strong> <span className="text-amber-700 dark:text-amber-300 font-semibold">Experimental only (avoid — use Single/Batch)</span> • <strong>Autonomous:</strong> Multi-patient + files by voice
           </p>
 
           {/* Settings Bar + Active Billing Mode Badge */}
@@ -4285,7 +4289,18 @@ const App: React.FC = () => {
             <div className="flex flex-col sm:flex-row sm:flex-wrap justify-center items-center gap-3 sm:gap-x-5 sm:gap-y-2.5">
               {(status === AppStatus.Idle || isContinuousSessionReady) && (mode === 'single' || mode === 'batch' || mode === 'autonomous') && (
                   <div className="flex items-center gap-2 w-full sm:w-auto justify-between sm:justify-start">
-                      <label htmlFor="model-select" className="text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-300 whitespace-nowrap" title="Choose which Gemini model writes your report">AI Model:</label>
+                      <div className="flex items-center gap-1 whitespace-nowrap">
+                        <label htmlFor="model-select" className="text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-300" title="Top models (4 Hydrogen, 3.8 Flash) give highest accuracy; Robotics ER-2 Preview is currently most stable with minimal busy errors">AI Model:</label>
+                        <button
+                          type="button"
+                          onClick={() => openHelpGuide('settings')}
+                          className="text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
+                          title="Compare all 7 AI Models (Accuracy vs Stability)"
+                          aria-label="Explain AI Model choices"
+                        >
+                          <HelpCircle className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                       <select
                           id="model-select"
                           value={selectedModel}
@@ -4405,16 +4420,27 @@ const App: React.FC = () => {
                   </button>
               </div>
               <div className="flex items-center gap-2.5 w-full sm:w-auto justify-between sm:justify-start">
-                  <label
-                      htmlFor="auto-pause-busy-models-toggle"
-                      className="text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-300 cursor-pointer flex items-center gap-1.5"
-                      title="Temporarily skips busy models for 5–60 minutes so repeat reports stay fast. Turn OFF to always try your chosen model first."
-                  >
-                      <span>Auto-Pause Busy Models</span>
-                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-slate-200/80 text-slate-700 dark:bg-slate-700 dark:text-slate-200 border border-slate-300/70 dark:border-slate-600">
-                        {isAutoPauseOnBusy ? '5m–60m Skip' : 'Always Try First'}
-                      </span>
-                  </label>
+                  <div className="flex items-center gap-1">
+                    <label
+                        htmlFor="auto-pause-busy-models-toggle"
+                        className="text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-300 cursor-pointer flex items-center gap-1.5"
+                        title="In Free Tier, even a Busy (503) failure consumes 1 daily request. Auto-Pause skips crowded models for 5–60m to save your quota and keep reports fast."
+                    >
+                        <span>Auto-Pause Busy Models</span>
+                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-slate-200/80 text-slate-700 dark:bg-slate-700 dark:text-slate-200 border border-slate-300/70 dark:border-slate-600">
+                          {isAutoPauseOnBusy ? '5m–60m Skip' : 'Always Try First'}
+                        </span>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => openHelpGuide('settings')}
+                      className="text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
+                      title="Why Auto-Pause protects your daily free quota"
+                      aria-label="Explain Auto-Pause Busy Models"
+                    >
+                      <HelpCircle className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                   <button
                       type="button"
                       onClick={() => {
@@ -4429,7 +4455,7 @@ const App: React.FC = () => {
                       role="switch"
                       aria-checked={isAutoPauseOnBusy}
                       id="auto-pause-busy-models-toggle"
-                      title="Temporarily skips busy models for 5–60 minutes so repeat reports stay fast. Turn OFF to always try your chosen model first."
+                      title="In Free Tier, even a Busy (503) failure consumes 1 daily request. Auto-Pause skips crowded models for 5–60m to save your quota and keep reports fast."
                   >
                       <span
                       className={`inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
@@ -4440,16 +4466,27 @@ const App: React.FC = () => {
               </div>
               {totalActiveKeysCount >= 2 && (
                 <div className="flex items-center gap-2.5 w-full sm:w-auto justify-between sm:justify-start">
-                    <label
-                        htmlFor="retry-top-tier-all-keys-toggle"
-                        className="text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-300 cursor-pointer flex items-center gap-1.5"
-                        title="If you have 2 or more keys, keeps trying top models across every key before falling back to backup models"
-                    >
-                        <span>Retry All Keys on Top Models</span>
-                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-amber-100 text-amber-800 dark:bg-amber-900/60 dark:text-amber-200 border border-amber-200/80 dark:border-amber-700/60">
-                          Uses Extra Quota
-                        </span>
-                    </label>
+                    <div className="flex items-center gap-1">
+                      <label
+                          htmlFor="retry-top-tier-all-keys-toggle"
+                          className="text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-300 cursor-pointer flex items-center gap-1.5"
+                          title="If you have 2 or more keys, keeps trying top models across every key before falling back to backup models (uses extra daily quota if server is busy)"
+                      >
+                          <span>Retry All Keys on Top Models</span>
+                          <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-amber-100 text-amber-800 dark:bg-amber-900/60 dark:text-amber-200 border border-amber-200/80 dark:border-amber-700/60">
+                            Uses Extra Quota
+                          </span>
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => openHelpGuide('settings')}
+                        className="text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
+                        title="Explain Retry All Keys on Top Models"
+                        aria-label="Explain Retry All Keys on Top Models"
+                      >
+                        <HelpCircle className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                     <button
                         type="button"
                         onClick={() => {
@@ -4463,7 +4500,7 @@ const App: React.FC = () => {
                         role="switch"
                         aria-checked={isRetryTopTierAllKeys}
                         id="retry-top-tier-all-keys-toggle"
-                        title="Users with 2 or more keys who only do a few dictations a day can keep trying Gemini 4 Hydrogen / Gemini 3.8 Flash across keys when busy, even though it uses extra daily quota."
+                        title="Users with 2 or more keys who only do a few dictations a day can keep trying Gemini 4 Hydrogen / Gemini 3.8 Flash across keys when busy, even though busy attempts consume extra daily quota."
                     >
                         <span
                         className={`inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
@@ -4473,6 +4510,23 @@ const App: React.FC = () => {
                     </button>
                 </div>
               )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-center gap-x-2 gap-y-1 pt-1.5 border-t border-slate-200/70 dark:border-slate-700/60 text-[11px] text-slate-600 dark:text-slate-300 text-center">
+              <span>
+                <strong className="text-emerald-700 dark:text-emerald-300">Most Stable:</strong> Gemini Robotics ER-2 Preview (fewest busy errors)
+              </span>
+              <span className="hidden sm:inline text-slate-400">•</span>
+              <span>
+                <strong className="text-purple-700 dark:text-purple-300">Top Accuracy (4 Hydrogen / 3.8 Flash):</strong> Busy errors still use ~20/day free key quota (resets 1:30 PM IST)
+              </span>
+              <button
+                type="button"
+                onClick={() => openHelpGuide('settings')}
+                className="font-bold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+              >
+                Why these knobs? →
+              </button>
             </div>
 
             {!isAutoPauseOnBusy && (
@@ -4836,15 +4890,15 @@ const App: React.FC = () => {
                   </p>
                 </div>
                 <a
-                  href="https://github.com/medicoforever/ai-studio-applet-apk/releases/download/v1.0.8/RADDOC-Dictation-Release.apk"
+                  href="https://github.com/medicoforever/ai-studio-applet-apk/releases/download/v2.0.0/RADDOC-Dictation-Release.apk"
                   target="_blank"
                   rel="noopener noreferrer"
                   download="RADDOC-Dictation-Release.apk"
                   className="text-blue-600 dark:text-blue-400 hover:text-blue-700 dark:hover:text-blue-300 hover:underline inline-flex items-center gap-1.5 font-mono text-[11px] sm:text-xs truncate max-w-full sm:max-w-xs shrink-0 self-start sm:self-center font-medium"
-                  title="https://github.com/medicoforever/ai-studio-applet-apk/releases/download/v1.0.8/RADDOC-Dictation-Release.apk"
+                  title="https://github.com/medicoforever/ai-studio-applet-apk/releases/download/v2.0.0/RADDOC-Dictation-Release.apk"
                 >
                   <Download className="w-3.5 h-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                  <span className="truncate">Download APK (v1.0.8)</span>
+                  <span className="truncate">Download APK (v2.0.0)</span>
                   <ExternalLink className="w-3.5 h-3.5 shrink-0 opacity-70" />
                 </a>
               </li>
@@ -4857,7 +4911,15 @@ const App: React.FC = () => {
                   © 2024–2026 <span className="font-bold text-slate-900 dark:text-white">RADDOC™</span> • Created &amp; Authored by <span className="font-mono text-blue-600 dark:text-blue-400 font-medium">medicoforever002@gmail.com</span>
                 </p>
                 <p className="text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400">
-                  Proprietary medical AI dictation software • All Rights Reserved
+                  Proprietary medical AI dictation software • All Rights Reserved •{' '}
+                  <a
+                    href="./privacy.html"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-blue-600 dark:text-blue-400 hover:underline font-medium"
+                  >
+                    Privacy Policy
+                  </a>
                 </p>
               </div>
 
