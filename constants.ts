@@ -82,6 +82,7 @@ export const AVAILABLE_MODELS: AIModelOption[] = [
 export const LIVE_DICTATION_MODELS: AIModelOption[] = [
   { value: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', tier: 'top' },
   { value: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', tier: 'top' },
+  { value: 'gemini-4-live', label: 'Gemini 4 Live (WebSocket Hybrid)', tier: 'top' },
   { value: 'gemini-robotics-er-2-preview', label: 'Gemini Robotics ER-2 Preview', tier: 'medium' },
   { value: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash', tier: 'medium', quotaBucket: 'gemini-3.6-flash' },
   { value: 'gemini-3-flash-preview', label: 'Gemini 3 Flash Preview', tier: 'medium' },
@@ -92,6 +93,7 @@ export const LIVE_DICTATION_MODELS: AIModelOption[] = [
 export function getModelDisplayLabel(modelId: string): string {
   const clean = (modelId || '').replace(/^models\//, '').trim();
   if (!clean) return 'Selected Model';
+  if (clean === 'gemini-4-live') return 'Gemini 4 Live';
   const match = AVAILABLE_MODELS.find((m) => m.value === clean);
   if (match) return match.label;
   if (clean === 'gemini-3.7-flash') return 'Gemini 3.7 Flash';
@@ -318,6 +320,7 @@ interface ModelTokenPricingUsdPer1M {
 const MODEL_USD_PRICING_PER_1M: Record<string, ModelTokenPricingUsdPer1M> = {
   'gemini-4-hydrogen': { textIn: 1.50, audioIn: 1.50, out: 7.50, upiGatewayMultiplier: 1.05, supportedOnGateways: true },
   'gemini-3.8-flash': { textIn: 0.75, audioIn: 0.75, out: 3.75, upiGatewayMultiplier: 1.155, supportedOnGateways: true },
+  'gemini-4-live': { textIn: 0.75, audioIn: 3.00, out: 4.50, supportedOnGateways: false },
   'gemini-3.7-flash': { textIn: 0.75, audioIn: 0.75, out: 3.75, upiGatewayMultiplier: 1.155, supportedOnGateways: true },
   'gemini-robotics-er-2-preview': { textIn: 1.00, audioIn: 1.00, out: 5.00, supportedOnGateways: false },
   'gemini-3.6-flash': { textIn: 0.75, audioIn: 0.75, out: 3.75, upiGatewayMultiplier: 2.1, supportedOnGateways: true },

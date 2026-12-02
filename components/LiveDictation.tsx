@@ -408,6 +408,11 @@ const LiveDictation: React.FC<LiveDictationProps> = ({
                                 <>Automatic backup order: <span className="font-semibold">{liveFallbackChain.map(getModelDisplayLabel).join(' → ')}</span></>
                             )}
                         </p>
+                        {selectedModel === 'gemini-4-live' && (
+                            <p className="text-[11px] text-teal-800 dark:text-teal-300 mt-1 leading-snug">
+                                Hybrid WebSocket mode: streams silent 16kHz PCM turns (≤20s) over <code className="font-mono">gemini-4-live</code>, then polishes the final report on Stop via Gemini 4 Hydrogen (Free/Paid Google Key only).
+                            </p>
+                        )}
                     </div>
                     <span className="inline-flex items-center self-start sm:self-center px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-100 text-emerald-800 dark:bg-emerald-800/50 dark:text-emerald-200 whitespace-nowrap">
                         {fallbackPolicy === 'selected_only' || liveFallbackChain.length <= 1

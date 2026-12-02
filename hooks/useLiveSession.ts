@@ -6,8 +6,16 @@ import {
 } from '../services/soundService';
 import { processLiveAudioChunk, synthesizeLiveReport, resolveApiTargetModel, LiveHistoryContext, CustomDocxInput } from '../services/geminiService';
 import { DEFAULT_SELECTED_MODEL, DEFAULT_LIVE_MODEL, getModelDisplayLabel } from '../constants';
-import { hasUserApiKeys, isPaidDirectActive } from '../services/apiKeyService';
+import { hasUserApiKeys, isPaidDirectActive, getModelFallbackPolicy } from '../services/apiKeyService';
 import { getUpiGatewayAudioLimitationReason, isUpiGatewayActive } from '../services/upiGatewayService';
+import {
+  GEMINI_4_LIVE_MAX_TURN_SEC,
+  GEMINI_4_LIVE_MIN_TURN_SEC,
+  GEMINI_4_LIVE_MODEL_ID,
+  GEMINI_4_LIVE_SILENCE_END_MS,
+  Gemini4LiveSession,
+  mergeGemini4LiveTurnFindings,
+} from '../services/gemini4LiveService';
 
 export const LIVE_CHUNK_MIN_SPEECH_SEC = 3.0;
 export const LIVE_CHUNK_SILENCE_MS = 900;
@@ -191,6 +199,41 @@ export function pcmRangeToWavBlob(
   return new Blob([buffer], { type: 'audio/wav' });
 }
 
+/**
+ * Slice an exact sample range from recorded 16kHz PCM chunks into a contiguous Int16Array.
+ */
+export function extractPcmRange(
+  pcmChunks: Int16Array[],
+  startSample: number,
+  endSample: number
+): Int16Array {
+  let totalAvailable = 0;
+  for (const c of pcmChunks) totalAvailable += c.length;
+
+  const clampedStart = Math.max(0, Math.min(startSample, totalAvailable));
+  const clampedEnd = Math.max(clampedStart, Math.min(endSample, totalAvailable));
+  const numSamples = clampedEnd - clampedStart;
+  const out = new Int16Array(numSamples);
+  if (numSamples === 0) return out;
+
+  let outIdx = 0;
+  let runningSampleIdx = 0;
+  for (const chunk of pcmChunks) {
+    const chunkLen = chunk.length;
+    const chunkStart = runningSampleIdx;
+    const chunkEnd = runningSampleIdx + chunkLen;
+    if (chunkEnd > clampedStart && chunkStart < clampedEnd) {
+      const takeStart = Math.max(0, clampedStart - chunkStart);
+      const takeEnd = Math.min(chunkLen, clampedEnd - chunkStart);
+      out.set(chunk.subarray(takeStart, takeEnd), outIdx);
+      outIdx += takeEnd - takeStart;
+    }
+    runningSampleIdx += chunkLen;
+    if (runningSampleIdx >= clampedEnd) break;
+  }
+  return out;
+}
+
 export const useLiveSession = () => {
   const [status, setStatus] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
@@ -226,6 +269,14 @@ export const useLiveSession = () => {
   const customPromptRef = useRef<string>('');
   const customImagesRef = useRef<Array<{ data: string; mimeType: string }> | null>(null);
   const customDocxRef = useRef<CustomDocxInput>(null);
+
+  // Gemini 4 Live WebSocket Hybrid engine state
+  const liveEngineModeRef = useRef<'rest_chunks' | 'gemini4_live_ws'>('rest_chunks');
+  const liveWsSessionRef = useRef<Gemini4LiveSession | null>(null);
+  const liveWsTurnActiveRef = useRef<boolean>(false);
+  const liveWsTurnInFlightRef = useRef<boolean>(false);
+  const liveWsTurnStartSampleRef = useRef<number>(0);
+  const liveWsLastSentSampleRef = useRef<number>(0);
 
   // Voice Activity & Silence Gating state (VAD)
   const lastSpeechTimestampRef = useRef<number>(0);
@@ -459,8 +510,118 @@ export const useLiveSession = () => {
 
 
 
+  const flushWsAudioBuffer = useCallback(() => {
+    const session = liveWsSessionRef.current;
+    if (!session || !session.isConnected() || !liveWsTurnActiveRef.current) return;
+    const targetEnd = totalSamplesCountRef.current;
+    if (targetEnd <= liveWsLastSentSampleRef.current) return;
+    const slice = extractPcmRange(recordedPcmChunksRef.current, liveWsLastSentSampleRef.current, targetEnd);
+    if (slice.length > 0) {
+      session.sendPcmChunk(slice);
+      liveWsLastSentSampleRef.current = targetEnd;
+    }
+  }, []);
+
+  const handleWsFailure = useCallback((err: any) => {
+    const reason = err?.message || 'Gemini 4 Live WebSocket unavailable';
+    console.warn('Gemini 4 Live WebSocket notice:', err);
+    try {
+      liveWsSessionRef.current?.close();
+    } catch (_) {}
+    liveWsSessionRef.current = null;
+    liveWsTurnActiveRef.current = false;
+
+    const policy = getModelFallbackPolicy();
+    if (policy !== 'selected_only') {
+      const restFallbackModel = resolveApiTargetModel(requestedModelRef.current || DEFAULT_LIVE_MODEL || DEFAULT_SELECTED_MODEL);
+      liveEngineModeRef.current = 'rest_chunks';
+      selectedModelRef.current = restFallbackModel;
+      onActiveModelChangeRef.current?.(restFallbackModel, requestedModelRef.current, {
+        isFailover: true,
+        reason,
+      });
+      setStatus(`⚡ Switched from Gemini 4 Live to ${getModelDisplayLabel(restFallbackModel)} (${reason}). Continuing...`);
+      return;
+    }
+
+    setError(reason);
+    setStatus(reason);
+  }, []);
+
+  const finalizeActiveWsTurn = useCallback(async () => {
+    if (liveWsTurnInFlightRef.current || !liveWsTurnActiveRef.current) return;
+    const session = liveWsSessionRef.current;
+    if (!session) return;
+
+    liveWsTurnInFlightRef.current = true;
+    try {
+      flushWsAudioBuffer();
+      const sentEndSample = liveWsLastSentSampleRef.current;
+      chunkStartVersionRef.current = userEditVersionRef.current;
+      lastDispatchedFindingsRef.current = [...committedFindingsRef.current];
+      liveWsTurnActiveRef.current = false;
+      speechDetectedInWindowRef.current = false;
+      setStatus(`⚡ Transcribing turn with ${getModelDisplayLabel(GEMINI_4_LIVE_MODEL_ID)}...`);
+
+      const turnResult = await session.endTurnAndAwaitResult(15000);
+      if (turnResult.findings.length > 0) {
+        const userEditedDuringInFlight = userEditVersionRef.current > chunkStartVersionRef.current;
+        if (userEditedDuringInFlight) {
+          const baselineSet = new Set(lastDispatchedFindingsRef.current.map(f => f.trim().toLowerCase()));
+          const newlyAdded = turnResult.findings.filter(f => !baselineSet.has(f.trim().toLowerCase()));
+          if (newlyAdded.length > 0) {
+            committedFindingsRef.current = [...committedFindingsRef.current, ...newlyAdded];
+          }
+          emitFindings();
+        } else {
+          const merged = mergeGemini4LiveTurnFindings(
+            committedFindingsRef.current,
+            turnResult.action,
+            turnResult.findings
+          );
+          if (turnResult.action === 'replace_all' && committedFindingsRef.current.length > 0) {
+            const deleted = committedFindingsRef.current.filter(item => !merged.includes(item));
+            if (deleted.length > 0) {
+              lastDeletedItemsRef.current = deleted;
+              historyStackRef.current.push({
+                findings: [...committedFindingsRef.current],
+                deletedItems: deleted,
+                timestamp: Date.now(),
+              });
+              if (historyStackRef.current.length > 20) {
+                historyStackRef.current.shift();
+              }
+            }
+          }
+          committedFindingsRef.current = merged;
+          emitFindings();
+        }
+      }
+
+      lastProcessedSampleRef.current = Math.max(lastProcessedSampleRef.current, sentEndSample);
+      currentChunkIndexRef.current += 1;
+      if (isSessionActiveRef.current && !isPausedRef.current) {
+        setStatus(`🎙️ Gemini 4 Live active (${Math.round(sentEndSample / 16000)}s). Listening...`);
+      }
+    } catch (err: any) {
+      handleWsFailure(err);
+    } finally {
+      liveWsTurnInFlightRef.current = false;
+    }
+  }, [emitFindings, flushWsAudioBuffer, handleWsFailure]);
+
   const stopAudio = useCallback(() => {
     isSessionActiveRef.current = false;
+
+    // Close active Gemini 4 Live WebSocket session if open
+    liveWsTurnActiveRef.current = false;
+    liveWsTurnInFlightRef.current = false;
+    if (liveWsSessionRef.current) {
+      try {
+        liveWsSessionRef.current.close();
+      } catch (e) {}
+      liveWsSessionRef.current = null;
+    }
 
     // Clear progressive chunk scheduler
     if (schedulerIntervalRef.current) {
@@ -521,7 +682,9 @@ export const useLiveSession = () => {
     stopRepeatingInterruptedAlert();
     stopAudio();
     setError(null);
-    const initialModel = resolveApiTargetModel(model || DEFAULT_LIVE_MODEL || DEFAULT_SELECTED_MODEL);
+    const rawRequestedModel = (model || DEFAULT_LIVE_MODEL || DEFAULT_SELECTED_MODEL).replace(/^models\//, '').trim();
+    const isGemini4LiveWs = rawRequestedModel === GEMINI_4_LIVE_MODEL_ID;
+    const initialModel = isGemini4LiveWs ? GEMINI_4_LIVE_MODEL_ID : resolveApiTargetModel(rawRequestedModel);
     if (isPaidDirectActive() && !hasUserApiKeys()) {
       const msg =
         "Paid Google Key is active, but no paid key is saved yet. Click the Key icon (Billing & API Keys) at the top to add your key, or switch to Free Mode (₹0).";
@@ -535,7 +698,11 @@ export const useLiveSession = () => {
       setStatus(msg);
       return;
     }
-    setStatus(`Initializing microphone stream for low-latency ${getModelDisplayLabel(initialModel)}...`);
+    setStatus(
+      isGemini4LiveWs
+        ? `Connecting WebSocket & microphone for ${getModelDisplayLabel(initialModel)}...`
+        : `Initializing microphone stream for low-latency ${getModelDisplayLabel(initialModel)}...`
+    );
     recordedPcmChunksRef.current = [];
     committedFindingsRef.current = [];
     lastDispatchedFindingsRef.current = [];
@@ -554,10 +721,33 @@ export const useLiveSession = () => {
     pauseStartTimeRef.current = 0;
     selectedModelRef.current = initialModel;
     requestedModelRef.current = initialModel;
+    liveEngineModeRef.current = isGemini4LiveWs ? 'gemini4_live_ws' : 'rest_chunks';
+    liveWsTurnActiveRef.current = false;
+    liveWsTurnInFlightRef.current = false;
+    liveWsTurnStartSampleRef.current = 0;
+    liveWsLastSentSampleRef.current = 0;
     onActiveModelChangeRef.current = onActiveModelChange || null;
     customPromptRef.current = customPrompt || '';
     customImagesRef.current = customImages || null;
     customDocxRef.current = customDocx || null;
+
+    let wsPreconnectPromise: Promise<void> | null = null;
+    if (isGemini4LiveWs) {
+      const wsSession = new Gemini4LiveSession({
+        customPrompt,
+        customImages,
+        customDocx,
+        callbacks: {
+          onStatus: (msg) => {
+            if (isSessionActiveRef.current && !isPausedRef.current) {
+              setStatus(msg);
+            }
+          },
+        },
+      });
+      liveWsSessionRef.current = wsSession;
+      wsPreconnectPromise = wsSession.connect();
+    }
     onTranscriptUpdateRef.current = onTranscriptUpdate;
     onTranscriptUpdate([]);
     setIsPaused(false);
@@ -646,6 +836,15 @@ export const useLiveSession = () => {
         // Feature F: Persist chunk to IndexedDB rolling cache for crash resilience
         if (sessionIdRef.current) {
           cacheAudioChunk(sessionIdRef.current, recordedPcmChunksRef.current.length - 1, pcm16);
+        }
+
+        // Stream PCM live over WebSocket when Gemini 4 Live turn is active
+        if (
+          liveEngineModeRef.current === 'gemini4_live_ws' &&
+          liveWsTurnActiveRef.current &&
+          !liveWsTurnInFlightRef.current
+        ) {
+          flushWsAudioBuffer();
         }
       };
 
@@ -748,11 +947,84 @@ export const useLiveSession = () => {
       setError('Microphone permission required for Live Dictation. Please allow microphone access.');
     }
 
-    // 2. Start Progressive Semantic Chunking Scheduler
+    if (wsPreconnectPromise) {
+      try {
+        await wsPreconnectPromise;
+      } catch (wsErr: any) {
+        handleWsFailure(wsErr);
+      }
+    }
+
+    // 2. Start Progressive Semantic Chunking / Gemini 4 Live WebSocket Scheduler
     // Evaluates every 200ms for semantic thought boundaries (e.g. pauses)
     // or duration thresholds to guarantee low latency without arbitrary mid-sentence cuts.
     schedulerIntervalRef.current = setInterval(() => {
-      if (!isSessionActiveRef.current || isPausedRef.current || isProcessingChunkRef.current) {
+      if (!isSessionActiveRef.current || isPausedRef.current) {
+        return;
+      }
+
+      if (liveEngineModeRef.current === 'gemini4_live_ws') {
+        if (liveWsTurnInFlightRef.current) return;
+        const session = liveWsSessionRef.current;
+        if (!session) return;
+
+        const totalSamples = totalSamplesCountRef.current;
+
+        if (!liveWsTurnActiveRef.current) {
+          const unprocessedSamples = totalSamples - lastProcessedSampleRef.current;
+          const unprocessedSec = unprocessedSamples / 16000;
+
+          if (!speechDetectedInWindowRef.current) {
+            if (unprocessedSec >= 5.0) {
+              lastProcessedSampleRef.current = totalSamples;
+              setStatus('🎙️ Ambient room silence filtered. Listening for radiology dictation...');
+            }
+            return;
+          }
+
+          if (unprocessedSamples < 3200) {
+            return;
+          }
+
+          const startSample = Math.max(0, lastProcessedSampleRef.current - 4000);
+          liveWsTurnStartSampleRef.current = startSample;
+          liveWsLastSentSampleRef.current = startSample;
+          liveWsTurnInFlightRef.current = true;
+
+          session
+            .beginTurn()
+            .then(() => {
+              if (!isSessionActiveRef.current || liveEngineModeRef.current !== 'gemini4_live_ws') {
+                return;
+              }
+              liveWsTurnActiveRef.current = true;
+              flushWsAudioBuffer();
+              setStatus(`🎙️ ${getModelDisplayLabel(GEMINI_4_LIVE_MODEL_ID)} streaming dictation...`);
+            })
+            .catch((wsErr: any) => {
+              handleWsFailure(wsErr);
+            })
+            .finally(() => {
+              liveWsTurnInFlightRef.current = false;
+            });
+          return;
+        }
+
+        flushWsAudioBuffer();
+        const turnSamples = liveWsLastSentSampleRef.current - liveWsTurnStartSampleRef.current;
+        const turnSec = turnSamples / 16000;
+        const timeSinceSpeech = Date.now() - lastSpeechTimestampRef.current;
+
+        if (
+          (timeSinceSpeech >= GEMINI_4_LIVE_SILENCE_END_MS && turnSec >= GEMINI_4_LIVE_MIN_TURN_SEC) ||
+          turnSec >= GEMINI_4_LIVE_MAX_TURN_SEC
+        ) {
+          void finalizeActiveWsTurn();
+        }
+        return;
+      }
+
+      if (isProcessingChunkRef.current) {
         return;
       }
 
@@ -799,19 +1071,26 @@ export const useLiveSession = () => {
       }
     }, 200);
 
-    setStatus(`🎙️ Live Dictation active (${getModelDisplayLabel(initialModel)}). Speak clearly...`);
-  }, [stopAudio, dispatchLiveChunk]);
+    setStatus(
+      liveEngineModeRef.current === 'gemini4_live_ws'
+        ? `🎙️ ${getModelDisplayLabel(selectedModelRef.current)} WebSocket Hybrid active. Speak clearly...`
+        : `🎙️ Live Dictation active (${getModelDisplayLabel(selectedModelRef.current)}). Speak clearly...`
+    );
+  }, [stopAudio, dispatchLiveChunk, finalizeActiveWsTurn, flushWsAudioBuffer, handleWsFailure]);
 
   const pauseSession = useCallback(() => {
     setIsPaused(true);
     pauseStartTimeRef.current = Date.now();
+    if (liveEngineModeRef.current === 'gemini4_live_ws' && liveWsTurnActiveRef.current) {
+      void finalizeActiveWsTurn();
+    }
     setStatus('Live dictation paused.');
     releaseScreenWakeLock();
     if (audioContextRef.current && audioContextRef.current.state === 'running') {
       try { audioContextRef.current.suspend(); } catch (e) {}
     }
     setAudioLevel(0);
-  }, [releaseScreenWakeLock]);
+  }, [releaseScreenWakeLock, finalizeActiveWsTurn]);
 
   const resumeSession = useCallback(() => {
     if (pauseStartTimeRef.current > 0) {
@@ -837,13 +1116,47 @@ export const useLiveSession = () => {
       schedulerIntervalRef.current = null;
     }
 
-    // Wait if a chunk is currently in flight
-    if (isProcessingChunkRef.current) {
+    // Wait if a REST chunk or WS turn is currently in flight
+    if (isProcessingChunkRef.current || liveWsTurnInFlightRef.current) {
       setStatus('Finalizing active audio clause...');
       let waitCount = 0;
-      while (isProcessingChunkRef.current && waitCount < 30) {
+      while ((isProcessingChunkRef.current || liveWsTurnInFlightRef.current) && waitCount < 80) {
         await new Promise(r => setTimeout(r, 100));
         waitCount++;
+      }
+    }
+
+    // If Gemini 4 Live WebSocket mode is active, close out any active or trailing speech turn first
+    if (liveEngineModeRef.current === 'gemini4_live_ws') {
+      if (liveWsTurnActiveRef.current) {
+        flushWsAudioBuffer();
+        await finalizeActiveWsTurn();
+      } else {
+        const trailingSamples = totalSamplesCountRef.current - lastProcessedSampleRef.current;
+        if (trailingSamples > 8000 && liveWsSessionRef.current && recordedPcmChunksRef.current.length > 0) {
+          const startSample = Math.max(0, lastProcessedSampleRef.current - 4000);
+          const endSample = totalSamplesCountRef.current;
+          const vadMetrics = analyzePcmEnergy(recordedPcmChunksRef.current, startSample, endSample);
+          if (vadMetrics.hasSpeech) {
+            try {
+              setStatus(`Finalizing remaining clinical speech with ${getModelDisplayLabel(GEMINI_4_LIVE_MODEL_ID)}...`);
+              liveWsTurnStartSampleRef.current = startSample;
+              liveWsLastSentSampleRef.current = startSample;
+              await liveWsSessionRef.current.beginTurn();
+              liveWsTurnActiveRef.current = true;
+              flushWsAudioBuffer();
+              await finalizeActiveWsTurn();
+            } catch (wsTailErr) {
+              handleWsFailure(wsTailErr);
+            }
+          }
+        }
+      }
+      if (liveWsSessionRef.current) {
+        try {
+          liveWsSessionRef.current.close();
+        } catch (_) {}
+        liveWsSessionRef.current = null;
       }
     }
 
@@ -851,7 +1164,11 @@ export const useLiveSession = () => {
     const totalSamples = totalSamplesCountRef.current;
     const unprocessedSamples = totalSamples - lastProcessedSampleRef.current;
 
-    if (unprocessedSamples > 12000 && recordedPcmChunksRef.current.length > 0) {
+    if (
+      liveEngineModeRef.current === 'rest_chunks' &&
+      unprocessedSamples > 12000 &&
+      recordedPcmChunksRef.current.length > 0
+    ) {
       const startSample = Math.max(0, lastProcessedSampleRef.current - 4000);
       const endSample = totalSamples;
       const vadMetrics = analyzePcmEnergy(recordedPcmChunksRef.current, startSample, endSample);
@@ -927,7 +1244,11 @@ export const useLiveSession = () => {
               }
             },
             onModelResolved: ({ winningModel }) => {
-              if (winningModel && winningModel !== selectedModelRef.current) {
+              const expectedSynthModel = resolveApiTargetModel(selectedModelRef.current || DEFAULT_SELECTED_MODEL);
+              const isExpectedHybridSynthesis =
+                selectedModelRef.current === GEMINI_4_LIVE_MODEL_ID &&
+                winningModel === expectedSynthModel;
+              if (winningModel && winningModel !== selectedModelRef.current && !isExpectedHybridSynthesis) {
                 selectedModelRef.current = winningModel;
                 onActiveModelChangeRef.current?.(winningModel, requestedModelRef.current, {
                   isFailover: winningModel !== requestedModelRef.current,
@@ -967,7 +1288,7 @@ export const useLiveSession = () => {
       audioBlob: finalAudioBlob,
       activeModel: selectedModelRef.current,
     };
-  }, [stopAudio, emitFindings]);
+  }, [stopAudio, emitFindings, finalizeActiveWsTurn, flushWsAudioBuffer, handleWsFailure]);
 
   useEffect(() => {
     return () => {

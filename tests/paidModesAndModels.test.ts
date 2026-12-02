@@ -14,6 +14,8 @@ import {
   USD_TO_INR_BASE,
   USD_TO_INR_WITH_GST,
   getEstimatedCostPer2MinInr,
+  getLiveModelFallbackChain,
+  getModelDisplayLabel,
   supportsBatchServiceTier,
   supportsFlexServiceTier,
 } from '../constants';
@@ -77,10 +79,19 @@ import {
   getUpiGatewayConfig,
   getUpiGatewayPresetList,
   getUpiGatewaySupportedModels,
+  getUpiGatewayUnsupportedModelReason,
   isUpiGatewayModelSupported,
+  normalizeRozoCoinbasePaymentUrl,
   saveUpiGatewayConfig,
   testUpiGatewayConnection,
 } from '../services/upiGatewayService';
+import {
+  GEMINI_4_LIVE_MODEL_ID,
+  buildGemini4LiveSetupPayload,
+  int16ToBase64Pcm,
+  mergeGemini4LiveTurnFindings,
+  parseGemini4LiveServerMessage,
+} from '../services/gemini4LiveService';
 
 const EXPECTED_SEVEN_MODELS = [
   'gemini-4-hydrogen',
@@ -180,14 +191,23 @@ test('exact 7-model invariant, Flex/Batch capability helpers, and 2-min INR cost
   assert.equal(ROUTING_POLICY_LABELS.selected_only.optionLabel, 'Never Switch (Stay on Chosen Model Only)');
 
   assert.equal(AVAILABLE_MODELS.length, 7);
-  assert.equal(LIVE_DICTATION_MODELS.length, 7);
+  assert.equal(LIVE_DICTATION_MODELS.length, 8);
   assert.deepEqual(
     AVAILABLE_MODELS.map((m) => m.value),
     [...EXPECTED_SEVEN_MODELS]
   );
   assert.deepEqual(
     LIVE_DICTATION_MODELS.map((m) => m.value),
-    [...EXPECTED_SEVEN_MODELS]
+    [
+      'gemini-4-hydrogen',
+      'gemini-3.8-flash',
+      'gemini-4-live',
+      'gemini-robotics-er-2-preview',
+      'gemini-3.6-flash',
+      'gemini-3-flash-preview',
+      'gemini-3.5-flash',
+      'gemini-3.5-flash-lite',
+    ]
   );
 
   // Legacy 3.1-pro migration
@@ -1228,4 +1248,122 @@ test('Robotics prompt grounding removes "also noted" priming and bans unasked se
   assert.match(ROBOTICS_SYSTEM_INSTRUCTION, /ZERO UNASKED SENTENCES OR FILLER WORDS/i);
   assert.match(ROBOTICS_SYSTEM_INSTRUCTION, /NEVER insert additive filler words like "also"/i);
   assert.match(DEFAULT_GEMINI_PROMPT, /Strict Spoken Grounding \(Zero Extra Words\)/i);
+});
+
+test('Gemini 4 Live Hybrid service: setup payload, tool parser, findings merger, REST resolution, and fallback chain', () => {
+  assert.equal(GEMINI_4_LIVE_MODEL_ID, 'gemini-4-live');
+  assert.equal(getModelDisplayLabel('gemini-4-live'), 'Gemini 4 Live');
+  assert.equal(resolveApiTargetModel('gemini-4-live'), DEFAULT_SELECTED_MODEL);
+  assert.equal(supportsFlexServiceTier('gemini-4-live'), false);
+  assert.equal(supportsBatchServiceTier('gemini-4-live'), false);
+  assert.equal(isUpiGatewayModelSupported('gemini-4-live'), false);
+  const upiReason = getUpiGatewayUnsupportedModelReason('gemini-4-live');
+  assert.ok(upiReason && /WebSocket API/i.test(upiReason));
+
+  const liveChain = getLiveModelFallbackChain('gemini-4-live', 'top_and_medium');
+  assert.equal(liveChain[0], 'gemini-4-live');
+  assert.equal(liveChain[1], 'gemini-4-hydrogen');
+  assert.equal(liveChain[2], 'gemini-3.8-flash');
+
+  // PCM int16 base64 round-trip
+  const pcm = new Int16Array([0, 1200, -1200, 32767, -32768]);
+  const b64 = int16ToBase64Pcm(pcm);
+  const decoded = Buffer.from(b64, 'base64');
+  assert.equal(decoded.length, pcm.byteLength);
+  assert.equal(decoded.readInt16LE(2), 1200);
+  assert.equal(decoded.readInt16LE(4), -1200);
+
+  // Setup payload obeys Gemini 4 Live constraints (AUDIO modality, MINIMAL thinking, manual VAD, BLOCKING tool)
+  const setup = buildGemini4LiveSetupPayload({
+    customPrompt: 'Check partial empty sella and suprasellar cistern.',
+    resumptionHandle: 'resume_tok_123',
+  });
+  assert.equal(setup.model, 'models/gemini-4-live');
+  assert.deepEqual(setup.generationConfig.responseModalities, ['AUDIO']);
+  assert.deepEqual(setup.generationConfig.thinkingConfig, { thinkingLevel: 'MINIMAL' });
+  assert.deepEqual(setup.realtimeInputConfig, { automaticActivityDetection: { disabled: true } });
+  assert.deepEqual(setup.contextWindowCompression, { slidingWindow: {} });
+  assert.deepEqual(setup.sessionResumption, { handle: 'resume_tok_123' });
+  assert.equal(setup.tools[0].functionDeclarations[0].name, 'emit_radiology_findings');
+  assert.equal(setup.tools[0].functionDeclarations[0].behavior, 'BLOCKING');
+  assert.ok(Array.isArray(setup.inputAudioTranscription.customVocabulary));
+  assert.ok(setup.inputAudioTranscription.customVocabulary.includes('partial empty sella'));
+
+  // Parse server tool call + transcripts
+  const parsed = parseGemini4LiveServerMessage(
+    JSON.stringify({
+      serverContent: {
+        inputTranscription: { text: 'Partial empty sella noted.' },
+        turnComplete: true,
+      },
+      toolCall: {
+        functionCalls: [
+          {
+            id: 'call_1',
+            name: 'emit_radiology_findings',
+            args: {
+              action: 'append',
+              findings: ['BOLD::Partial empty sella is noted.'],
+            },
+          },
+        ],
+      },
+    })
+  );
+  assert.equal(parsed.toolCalls.length, 1);
+  assert.equal(parsed.toolCalls[0].action, 'append');
+  assert.deepEqual(parsed.toolCalls[0].findings, ['BOLD::Partial empty sella is noted.']);
+  assert.equal(parsed.turnComplete, true);
+
+  // Merge findings (deduplicate tail on append, overwrite on replace_all)
+  const appended = mergeGemini4LiveTurnFindings(
+    ['*Clinical Profile: Headache.*', 'BOLD::Partial empty sella is noted.'],
+    'append',
+    ['BOLD::Partial empty sella is noted.', 'BOLD::No acute infarct seen.']
+  );
+  assert.deepEqual(appended, [
+    '*Clinical Profile: Headache.*',
+    'BOLD::Partial empty sella is noted.',
+    'BOLD::No acute infarct seen.',
+  ]);
+  const replaced = mergeGemini4LiveTurnFindings(appended, 'replace_all', ['BOLD::Normal brain parenchyma.']);
+  assert.deepEqual(replaced, ['BOLD::Normal brain parenchyma.']);
+});
+
+test('normalizeRozoCoinbasePaymentUrl converts wallet.coinbase.com QR links to hosted payments.coinbase.com URLs', () => {
+  // Exact user QR payload (with stray whitespace around params)
+  const qrInput =
+    'https://wallet.coinbase.com/base-pay?paymentSessionId=paymentSession_59f83e3a-576b-4a53-95bb-58b55320c558&baseURL=https%3A%2F%2Fapi.cdp.coinbase.com%2f Platform Amount=10.50& asset=usdt';
+  const res = normalizeRozoCoinbasePaymentUrl(qrInput);
+  assert.equal(res.ok, true);
+  if (res.ok) {
+    assert.equal(res.convertedFromQr, true);
+    assert.equal(res.sessionId, 'paymentSession_59f83e3a-576b-4a53-95bb-58b55320c558');
+    assert.equal(
+      res.url,
+      'https://payments.coinbase.com/payment-sessions/paymentSession_59f83e3a-576b-4a53-95bb-58b55320c558'
+    );
+  }
+
+  // Already-hosted URL passes through without marking convertedFromQr
+  const hosted = normalizeRozoCoinbasePaymentUrl(
+    'https://payments.coinbase.com/payment-sessions/paymentSession_abc123-xyz'
+  );
+  assert.equal(hosted.ok, true);
+  if (hosted.ok) {
+    assert.equal(hosted.convertedFromQr, false);
+    assert.equal(hosted.url, 'https://payments.coinbase.com/payment-sessions/paymentSession_abc123-xyz');
+  }
+
+  // Bare paymentSession ID works
+  const bare = normalizeRozoCoinbasePaymentUrl('paymentSession_abc123');
+  assert.equal(bare.ok, true);
+  if (bare.ok) {
+    assert.equal(bare.convertedFromQr, true);
+    assert.equal(bare.url, 'https://payments.coinbase.com/payment-sessions/paymentSession_abc123');
+  }
+
+  // Unrelated input fails clearly
+  const bad = normalizeRozoCoinbasePaymentUrl('https://openrouter.ai/credits');
+  assert.equal(bad.ok, false);
 });
