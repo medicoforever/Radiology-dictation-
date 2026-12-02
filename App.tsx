@@ -47,7 +47,7 @@ import WarningIcon from './components/icons/WarningIcon';
 import StopIcon from './components/icons/StopIcon';
 import CloseIcon from './components/icons/CloseIcon';
 import CustomPromptInput, { DocxTemplateData } from './components/ui/CustomPromptInput';
-import { AVAILABLE_MODELS, DEFAULT_SELECTED_MODEL, ModelFallbackPolicy, ROUTING_POLICY_FIELD_LABEL, ROUTING_POLICY_LABELS, getModelDisplayLabel, isSupportedSelectableModel } from './constants';
+import { AVAILABLE_MODELS, DEFAULT_SELECTED_MODEL, ModelFallbackPolicy, ROUTING_POLICY_FIELD_LABEL, ROUTING_POLICY_LABELS, getModelDisplayLabel } from './constants';
 import { mergeAudioBlobs, triggerAudioDownload } from './services/audioMerger';
 import { autoSaveSingleDictation, autoSaveLiveDictation, autoSaveBatchDictations, SaveResult, syncPendingLocalDictationsToDrive, isDriveConnected, subscribeToAuth } from './services/googleDriveService';
 import { DriveStatusBadge } from './components/DriveStatusBadge';
@@ -220,7 +220,7 @@ const App: React.FC = () => {
   const [isChatting, setIsChatting] = useState<boolean>(false);
   const [selectedModel, setSelectedModel] = useState<string>(() => {
     const saved = safeLocalStorage.getRaw(SELECTED_MODEL_STORAGE_KEY, '');
-    if (saved && isSupportedSelectableModel(saved)) {
+    if (saved && AVAILABLE_MODELS.some(m => m.value === saved)) {
       return saved;
     }
     return DEFAULT_SELECTED_MODEL;
@@ -383,7 +383,7 @@ const App: React.FC = () => {
   }, [showRoutingPopup]);
 
   const syncSelectedModelFromFailover = useCallback((winningModel: string, requestedModel?: string) => {
-    if (!winningModel || !isSupportedSelectableModel(winningModel)) return;
+    if (!winningModel || !AVAILABLE_MODELS.some(m => m.value === winningModel)) return;
     // Invariant: Programmatic auto-sync MUST leave the failed model's pause pill visible until cooldown expires or manual override
     setSelectedModel(winningModel);
     safeLocalStorage.setRaw(SELECTED_MODEL_STORAGE_KEY, winningModel);
@@ -394,7 +394,7 @@ const App: React.FC = () => {
 
   const handleBatchAutoSyncGlobalModel = useCallback((winningModel: string, requestedModel: string) => {
     if (!winningModel || winningModel === requestedModel) return;
-    if (!isSupportedSelectableModel(winningModel)) return;
+    if (!AVAILABLE_MODELS.some(m => m.value === winningModel)) return;
     if (requestedModel === selectedModelRef.current) {
       syncSelectedModelFromFailover(winningModel, requestedModel);
     } else {
@@ -739,11 +739,11 @@ const App: React.FC = () => {
           setChatHistory(savedState.chatHistory || []);
           setStatus(AppStatus.Success);
           
-          const validModel = (savedState.selectedModel && isSupportedSelectableModel(savedState.selectedModel))
+          const validModel = (savedState.selectedModel && AVAILABLE_MODELS.some(m => m.value === savedState.selectedModel))
             ? savedState.selectedModel
             : (() => {
                 const persisted = safeLocalStorage.getRaw(SELECTED_MODEL_STORAGE_KEY, '');
-                return (persisted && isSupportedSelectableModel(persisted))
+                return (persisted && AVAILABLE_MODELS.some(m => m.value === persisted))
                   ? persisted
                   : DEFAULT_SELECTED_MODEL;
               })();
@@ -1380,7 +1380,7 @@ const App: React.FC = () => {
             }
           }
           const targetBatchBeforeUpdate = updatedBatches.find(b => b.id === batchId);
-          if (targetBatchBeforeUpdate && isSupportedSelectableModel(itemWinningModel)) {
+          if (targetBatchBeforeUpdate && AVAILABLE_MODELS.some(m => m.value === itemWinningModel)) {
             targetBatchBeforeUpdate.selectedModel = itemWinningModel;
           }
         } catch (err: any) {
@@ -2559,7 +2559,7 @@ const App: React.FC = () => {
       if (res.activeChat && res.activeChat !== chat) {
         setChat(res.activeChat);
       }
-      if (res.activeModel && res.activeModel !== requestedChatModel && isSupportedSelectableModel(res.activeModel)) {
+      if (res.activeModel && res.activeModel !== requestedChatModel && AVAILABLE_MODELS.some(m => m.value === res.activeModel)) {
         syncSelectedModelFromFailover(res.activeModel, requestedChatModel);
       }
       setChatHistory(prev => [...prev, { author: 'AI', text: res.text }]);
@@ -2728,7 +2728,7 @@ const App: React.FC = () => {
     setCustomPrompt(prev.customPrompt);
     setCustomImages(prev.customImages);
     setCustomDocx(prev.customDocx || null);
-    const restoredModel = (prev.selectedModel && isSupportedSelectableModel(prev.selectedModel))
+    const restoredModel = (prev.selectedModel && AVAILABLE_MODELS.some(m => m.value === prev.selectedModel))
       ? prev.selectedModel
       : DEFAULT_SELECTED_MODEL;
     setSelectedModel(restoredModel);
@@ -3034,7 +3034,7 @@ const App: React.FC = () => {
                             targetBatch.findings = retriedFindings;
                             targetBatch.status = 'complete';
                             targetBatch.error = undefined;
-                            if (isSupportedSelectableModel(finalRetryModel)) {
+                            if (AVAILABLE_MODELS.some(m => m.value === finalRetryModel)) {
                               targetBatch.selectedModel = finalRetryModel;
                             }
                             targetBatch.prefilterStats = retryStats;

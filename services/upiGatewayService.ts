@@ -1,12 +1,5 @@
-import {
-  AVAILABLE_MODELS,
-  EXTERNAL_MODEL_CATALOG,
-  getModelDisplayLabel,
-  getOptimalTemperature,
-  isExternalModelId,
-} from '../constants';
+import { AVAILABLE_MODELS, getModelDisplayLabel, getOptimalTemperature } from '../constants';
 import { getApiKeyTierMode, maskApiKey } from './apiKeyService';
-import { ensureOpenRouterCompatibleAudio } from './audioWavEncoder';
 import { safeLocalStorage } from './storageService';
 
 export const UPI_GATEWAY_CONFIG_KEY = 'raddoc_upi_gateway_config_v1';
@@ -264,21 +257,7 @@ export function resolveUpiGatewayModelId(
     return override.trim();
   }
   const mapped = preset.supportedModels[clean];
-  if (mapped) return mapped;
-
-  // Non-Gemini / external OpenRouter models (`openrouter:<slug>` or direct `org/model`)
-  if (clean.startsWith('openrouter:')) {
-    const slug = clean.slice('openrouter:'.length).trim();
-    return slug || null;
-  }
-  const externalMeta = EXTERNAL_MODEL_CATALOG.find(
-    (m) => m.provider === 'openrouter' && (m.value === clean || m.slug === clean)
-  );
-  if (externalMeta) return externalMeta.slug;
-  if (isExternalModelId(clean) && !clean.startsWith('groq:') && !clean.startsWith('stt:') && !clean.startsWith('cf:')) {
-    return clean.includes('/') ? clean : null;
-  }
-  return null;
+  return mapped || null;
 }
 
 export function isUpiGatewayModelSupported(
@@ -783,17 +762,6 @@ export async function executeUpiGatewayChatCompletion(
     );
   }
 
-  const externalMeta = EXTERNAL_MODEL_CATALOG.find(
-    (m) =>
-      m.provider === 'openrouter' &&
-      (m.value === cleanModelId(request.model) || m.slug === gatewayModel)
-  );
-  const isNonGeminiOpenRouter =
-    cleanModelId(request.model).startsWith('openrouter:') ||
-    Boolean(externalMeta && !gatewayModel.startsWith('google/'));
-  const allowsResponseFormat = externalMeta ? externalMeta.supportsResponseFormat : true;
-  const needsLowReasoning = Boolean(externalMeta?.supportsReasoning && isNonGeminiOpenRouter);
-
   const preset = UPI_GATEWAY_PRESETS[config.providerId];
   let messages: UpiGatewayChatMessage[];
   if (Array.isArray(request.messages) && request.messages.length > 0) {
@@ -814,28 +782,7 @@ export async function executeUpiGatewayChatCompletion(
       messages = [{ role: 'system', content: request.systemInstruction.trim() }, ...messages];
     }
   } else if (Array.isArray(request.parts) && request.parts.length > 0) {
-    let preparedParts = request.parts;
-    if (isNonGeminiOpenRouter) {
-      preparedParts = await Promise.all(
-        request.parts.map(async (part) => {
-          if (part?.inlineData?.data && String(part.inlineData.mimeType || '').toLowerCase().startsWith('audio/')) {
-            const converted = await ensureOpenRouterCompatibleAudio(
-              { base64: part.inlineData.data, mimeType: part.inlineData.mimeType },
-              { abortSignal: request.abortSignal }
-            );
-            return {
-              ...part,
-              inlineData: {
-                mimeType: converted.mimeType,
-                data: converted.base64,
-              },
-            };
-          }
-          return part;
-        })
-      );
-    }
-    messages = buildGatewayMessagesFromParts(preparedParts, request.systemInstruction, config);
+    messages = buildGatewayMessagesFromParts(request.parts, request.systemInstruction, config);
   } else if (typeof request.prompt === 'string' && request.prompt.trim()) {
     messages = [];
     if (request.systemInstruction && request.systemInstruction.trim()) {
@@ -875,14 +822,11 @@ export async function executeUpiGatewayChatCompletion(
     model: gatewayModel,
     messages,
     temperature: request.temperature ?? getOptimalTemperature(request.model, 0.1),
-    max_tokens: request.maxTokens ?? (needsLowReasoning ? 8192 : 4096),
+    max_tokens: request.maxTokens ?? 4096,
   };
-  if (needsLowReasoning) {
-    baseBody.reasoning = { effort: 'low' };
-  }
 
   const sendRequest = async (includeResponseFormat: boolean) => {
-    const body = includeResponseFormat && wantsJson && allowsResponseFormat
+    const body = includeResponseFormat && wantsJson
       ? { ...baseBody, response_format: { type: 'json_object' } }
       : baseBody;
 
@@ -901,8 +845,8 @@ export async function executeUpiGatewayChatCompletion(
   };
 
   try {
-    let { res, data } = await sendRequest(allowsResponseFormat);
-    if (!res.ok && res.status === 400 && wantsJson && allowsResponseFormat) {
+    let { res, data } = await sendRequest(true);
+    if (!res.ok && res.status === 400 && wantsJson) {
       // Some gateways/models reject response_format: { type: 'json_object' }; retry with prompt JSON guidance only.
       ({ res, data } = await sendRequest(false));
     }

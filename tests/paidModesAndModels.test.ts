@@ -13,25 +13,10 @@ import {
   ROUTING_POLICY_LABELS,
   USD_TO_INR_BASE,
   USD_TO_INR_WITH_GST,
-  buildCappedWhisperPrompt,
   getEstimatedCostPer2MinInr,
-  isExternalModelId,
-  isSupportedSelectableModel,
   supportsBatchServiceTier,
   supportsFlexServiceTier,
 } from '../constants';
-import {
-  base64ToUint8Array,
-  makeSilentWavBlob,
-  parseWavHeaderInfo,
-} from '../services/audioWavEncoder';
-import {
-  clearExternalProviderConfig,
-  getAllExternalSelectableModels,
-  getExternalProviderConfig,
-  isExternalModelConfigured,
-  saveExternalProviderConfig,
-} from '../services/externalProviderService';
 import { safeLocalStorage } from '../services/storageService';
 import {
   BUILTIN_VAULT_STORAGE_KEY,
@@ -93,7 +78,6 @@ import {
   getUpiGatewayPresetList,
   getUpiGatewaySupportedModels,
   isUpiGatewayModelSupported,
-  resolveUpiGatewayModelId,
   saveUpiGatewayConfig,
   testUpiGatewayConnection,
 } from '../services/upiGatewayService';
@@ -1244,83 +1228,4 @@ test('Robotics prompt grounding removes "also noted" priming and bans unasked se
   assert.match(ROBOTICS_SYSTEM_INSTRUCTION, /ZERO UNASKED SENTENCES OR FILLER WORDS/i);
   assert.match(ROBOTICS_SYSTEM_INSTRUCTION, /NEVER insert additive filler words like "also"/i);
   assert.match(DEFAULT_GEMINI_PROMPT, /Strict Spoken Grounding \(Zero Extra Words\)/i);
-});
-
-test('audioWavEncoder generates valid 16 kHz mono PCM16 WAV blobs and decodes base64 cleanly', async () => {
-  const wavBlob = makeSilentWavBlob(120, 16000);
-  const bytes = new Uint8Array(await wavBlob.arrayBuffer());
-  const header = parseWavHeaderInfo(bytes);
-  assert.ok(header, 'Expected valid WAV header info');
-  assert.equal(header!.isWav, true);
-  assert.equal(header!.audioFormat, 1);
-  assert.equal(header!.numChannels, 1);
-  assert.equal(header!.sampleRate, 16000);
-  assert.equal(header!.bitsPerSample, 16);
-  assert.ok(header!.dataBytes >= 160 * 2);
-
-  const decoded = base64ToUint8Array('data:audio/wav;base64,SGVsbG8=');
-  assert.equal(Buffer.from(decoded).toString('utf8'), 'Hello');
-});
-
-test('non-Gemini external models & OpenRouter slugs isolate config cleanly while preserving Gemini lists', () => {
-  const prevWindow = (globalThis as any).window;
-  const mockEnv = createMockBrowserEnv();
-  (globalThis as any).window = mockEnv.window;
-
-  try {
-    clearUpiGatewayConfig();
-    clearExternalProviderConfig();
-
-    assert.equal(isExternalModelId('gemini-robotics-er-2-preview'), false);
-    assert.equal(isExternalModelId('openrouter:nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free'), true);
-    assert.equal(isExternalModelId('groq:openai/gpt-oss-120b'), true);
-    assert.equal(isSupportedSelectableModel('gemini-robotics-er-2-preview'), true);
-    assert.equal(isSupportedSelectableModel('openrouter:xiaomi/mimo-v2.6-flash'), true);
-    assert.equal(isSupportedSelectableModel('not-a-model'), false);
-
-    assert.equal(
-      resolveUpiGatewayModelId('openrouter:xiaomi/mimo-v2.6-flash'),
-      'xiaomi/mimo-v2.6-flash'
-    );
-    assert.equal(
-      resolveUpiGatewayModelId('nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free'),
-      'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free'
-    );
-
-    const cappedPrompt = buildCappedWhisperPrompt(760);
-    assert.ok(cappedPrompt.length <= 760);
-    assert.ok(cappedPrompt.startsWith('Radiology dictation'));
-
-    // Without keys, external providers report disconnected cleanly
-    assert.equal(isExternalModelConfigured('groq:openai/gpt-oss-120b'), false);
-    assert.equal(isExternalModelConfigured('stt:deepgram:nova-3-medical|fmt:groq:openai/gpt-oss-120b'), false);
-
-    // Save Groq + Deepgram + OpenRouter keys and verify selective activation
-    saveExternalProviderConfig({
-      groqApiKey: 'gsk_test_1234567890abcdef',
-      deepgramApiKey: 'dg_test_1234567890abcdef',
-      openRouterCustomModel: 'openrouter:qwen/qwen3.8-omni-flash',
-    });
-    saveUpiGatewayConfig({
-      providerId: 'openrouter',
-      baseUrl: 'https://openrouter.ai/api/v1',
-      apiKey: 'sk-or-v1-test1234567890abcdef',
-    });
-
-    const cfg = getExternalProviderConfig();
-    assert.equal(cfg.groqSttModel, 'whisper-large-v3-turbo');
-    assert.equal(cfg.deepgramSttModel, 'nova-3-medical');
-    assert.equal(isExternalModelConfigured('groq:openai/gpt-oss-120b'), true);
-    assert.equal(isExternalModelConfigured('stt:deepgram:nova-3-medical|fmt:groq:openai/gpt-oss-120b'), true);
-    assert.equal(isExternalModelConfigured('openrouter:xiaomi/mimo-v2.6-flash'), true);
-
-    const allExt = getAllExternalSelectableModels();
-    assert.ok(allExt.some((m) => m.value === 'openrouter:nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free' && m.connected));
-    assert.ok(allExt.some((m) => m.value === 'groq:openai/gpt-oss-120b' && m.connected));
-    assert.ok(allExt.some((m) => m.provider === 'deepgram' && m.connected));
-  } finally {
-    clearUpiGatewayConfig();
-    clearExternalProviderConfig();
-    (globalThis as any).window = prevWindow;
-  }
 });
