@@ -36,7 +36,7 @@ import DownloadIcon from './icons/DownloadIcon';
 import UploadIcon from './icons/UploadIcon';
 import CopyIcon from './icons/CopyIcon';
 import PencilIcon from './icons/PencilIcon';
-import { AVAILABLE_MODELS, getModelDisplayLabel } from '../constants';
+import { AVAILABLE_MODELS, getModelDisplayLabel, isSupportedSelectableModel } from '../constants';
 import { ALL_RADNITO_TEMPLATES } from '../services/builtInTemplates';
 import { getDynamicTemplateStats } from '../services/templateStorage';
 import { markTabActive, getTabId, getSingleModeStorageKey, getBatchModeStorageKey } from '../services/storageService';
@@ -774,7 +774,7 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
       });
 
       const finalWinningModel = result.winningModel || effectiveModel;
-      if (finalWinningModel && finalWinningModel !== selectedModel && AVAILABLE_MODELS.some(m => m.value === finalWinningModel)) {
+      if (finalWinningModel && finalWinningModel !== selectedModel && isSupportedSelectableModel(finalWinningModel)) {
         onAutoSyncGlobalModel?.(finalWinningModel, selectedModel);
       }
 
@@ -969,7 +969,7 @@ export const AutonomousModeView: React.FC<AutonomousModeViewProps> = ({
       });
 
       const finalWinningModel = newResult.winningModel || effectiveModel;
-      if (finalWinningModel && finalWinningModel !== selectedModel && AVAILABLE_MODELS.some(m => m.value === finalWinningModel)) {
+      if (finalWinningModel && finalWinningModel !== selectedModel && isSupportedSelectableModel(finalWinningModel)) {
         onAutoSyncGlobalModel?.(finalWinningModel, selectedModel);
       }
 

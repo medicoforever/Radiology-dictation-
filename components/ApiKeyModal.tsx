@@ -77,6 +77,24 @@ import {
   testUpiGatewayConnection,
 } from '../services/upiGatewayService';
 import {
+  EXTERNAL_PROVIDERS_UPDATED_EVENT,
+  ExternalProviderConfig,
+  ExternalProviderTestResult,
+  getExternalProviderConfig,
+  saveExternalProviderConfig,
+  clearExternalProviderConfig,
+  hasGroqKey,
+  hasDeepgramKey,
+  hasAssemblyAiKey,
+  hasCloudflareProxy,
+  getMaskedExternalKey,
+  getAllExternalSelectableModels,
+  testGroqConnection,
+  testDeepgramConnection,
+  testAssemblyAiConnection,
+  testCloudflareProxyConnection,
+} from '../services/externalProviderService';
+import {
   AVAILABLE_MODELS,
   USD_TO_INR_BASE,
   getModelDisplayLabel,
@@ -115,6 +133,7 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
   onOpenHelpGuide,
 }) => {
   const [tierMode, setTierMode] = useState<ApiKeyTierMode>(() => getApiKeyTierMode());
+  const [activeModalTab, setActiveModalTab] = useState<'free' | 'paid' | 'upi_gateway' | 'external'>(() => getApiKeyTierMode());
   const [paidFlexMode, setPaidFlexMode] = useState<boolean>(() => isPaidFlexModeEnabled());
   const [paidFlexFallback, setPaidFlexFallback] = useState<boolean>(() => isPaidFlexFallbackToStandardEnabled());
   const [showUpiPrepayChecklist, setShowUpiPrepayChecklist] = useState<boolean>(true);
@@ -125,6 +144,39 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
   const [showOpenRouterSteps, setShowOpenRouterSteps] = useState<boolean>(true);
   const [isTestingUpi, setIsTestingUpi] = useState<boolean>(false);
   const [upiTestResult, setUpiTestResult] = useState<UpiGatewayConnectionTestResult | null>(null);
+
+  // External non-Gemini providers state
+  const [externalConfig, setExternalConfig] = useState<ExternalProviderConfig>(() => getExternalProviderConfig());
+  const [groqKeyInput, setGroqKeyInput] = useState<string>(() => getExternalProviderConfig().groqApiKey);
+  const [showGroqKey, setShowGroqKey] = useState<boolean>(false);
+  const [groqSttModel, setGroqSttModel] = useState<'whisper-large-v3-turbo' | 'whisper-large-v3'>(
+    () => getExternalProviderConfig().groqSttModel
+  );
+  const [isTestingGroq, setIsTestingGroq] = useState<boolean>(false);
+  const [groqTestResult, setGroqTestResult] = useState<ExternalProviderTestResult | null>(null);
+
+  const [deepgramKeyInput, setDeepgramKeyInput] = useState<string>(() => getExternalProviderConfig().deepgramApiKey);
+  const [showDeepgramKey, setShowDeepgramKey] = useState<boolean>(false);
+  const [deepgramSttModel, setDeepgramSttModel] = useState<'nova-3-medical' | 'nova-3'>(
+    () => getExternalProviderConfig().deepgramSttModel
+  );
+  const [isTestingDeepgram, setIsTestingDeepgram] = useState<boolean>(false);
+  const [deepgramTestResult, setDeepgramTestResult] = useState<ExternalProviderTestResult | null>(null);
+
+  const [assemblyKeyInput, setAssemblyKeyInput] = useState<string>(() => getExternalProviderConfig().assemblyAiApiKey);
+  const [showAssemblyKey, setShowAssemblyKey] = useState<boolean>(false);
+  const [isTestingAssembly, setIsTestingAssembly] = useState<boolean>(false);
+  const [assemblyTestResult, setAssemblyTestResult] = useState<ExternalProviderTestResult | null>(null);
+
+  const [cfUrlInput, setCfUrlInput] = useState<string>(() => getExternalProviderConfig().cloudflareProxyUrl);
+  const [cfTokenInput, setCfTokenInput] = useState<string>(() => getExternalProviderConfig().cloudflareProxyToken);
+  const [isTestingCf, setIsTestingCf] = useState<boolean>(false);
+  const [cfTestResult, setCfTestResult] = useState<ExternalProviderTestResult | null>(null);
+
+  const [openRouterCustomSlugInput, setOpenRouterCustomSlugInput] = useState<string>(
+    () => getExternalProviderConfig().openRouterCustomModel
+  );
+  const [showAdvancedExternalProviders, setShowAdvancedExternalProviders] = useState<boolean>(false);
 
   const [userKeys, setUserKeys] = useState<string[]>([]);
   const [newKeyInput, setNewKeyInput] = useState('');
@@ -164,6 +216,7 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
     setPaidFlexFallback(isPaidFlexFallbackToStandardEnabled());
     const latestUpi = getUpiGatewayConfig();
     setUpiConfig(latestUpi);
+    setExternalConfig(getExternalProviderConfig());
     setUserKeys(getUserApiKeys());
     setIsUnlocked(isBuiltinKeysUnlocked());
     setTotalActiveKeys(getTotalActiveApiKeyCount());
@@ -179,9 +232,23 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
       refreshState();
       const cfg = getUpiGatewayConfig();
       setUpiApiKeyInput(cfg.apiKey);
+      const extCfg = getExternalProviderConfig();
+      setExternalConfig(extCfg);
+      setGroqKeyInput(extCfg.groqApiKey);
+      setGroqSttModel(extCfg.groqSttModel);
+      setDeepgramKeyInput(extCfg.deepgramApiKey);
+      setDeepgramSttModel(extCfg.deepgramSttModel);
+      setAssemblyKeyInput(extCfg.assemblyAiApiKey);
+      setCfUrlInput(extCfg.cloudflareProxyUrl);
+      setCfTokenInput(extCfg.cloudflareProxyToken);
+      setOpenRouterCustomSlugInput(extCfg.openRouterCustomModel);
       setBannerMessage(null);
       setFailoverTestResult(null);
       setUpiTestResult(null);
+      setGroqTestResult(null);
+      setDeepgramTestResult(null);
+      setAssemblyTestResult(null);
+      setCfTestResult(null);
       syncApiKeysWithGoogleDrive()
         .then(() => refreshState())
         .catch(() => {});
@@ -195,12 +262,18 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
       setUpiConfig(cfg);
       refreshState();
     };
+    const handleExternalUpdate = () => {
+      const extCfg = getExternalProviderConfig();
+      setExternalConfig(extCfg);
+      refreshState();
+    };
 
     window.addEventListener(API_KEYS_UPDATED_EVENT, handleKeyUpdate);
     window.addEventListener(API_KEY_SETTINGS_UPDATED_EVENT, handleKeyUpdate);
     window.addEventListener(MODEL_OVERLOAD_UPDATED_EVENT, handleOverloadUpdate);
     window.addEventListener(DAILY_QUOTA_UPDATED_EVENT, handleDailyQuotaUpdate);
     window.addEventListener(UPI_GATEWAY_UPDATED_EVENT, handleUpiUpdate);
+    window.addEventListener(EXTERNAL_PROVIDERS_UPDATED_EVENT, handleExternalUpdate);
 
     return () => {
       window.removeEventListener(API_KEYS_UPDATED_EVENT, handleKeyUpdate);
@@ -208,6 +281,7 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
       window.removeEventListener(MODEL_OVERLOAD_UPDATED_EVENT, handleOverloadUpdate);
       window.removeEventListener(DAILY_QUOTA_UPDATED_EVENT, handleDailyQuotaUpdate);
       window.removeEventListener(UPI_GATEWAY_UPDATED_EVENT, handleUpiUpdate);
+      window.removeEventListener(EXTERNAL_PROVIDERS_UPDATED_EVENT, handleExternalUpdate);
     };
   }, [isOpen, refreshState]);
 
@@ -227,13 +301,172 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
 
   const isUsingCustomKeys = userKeys.length > 0;
   const openRouterPreset = UPI_GATEWAY_PRESETS.openrouter;
+  const externalModelsStatus = getAllExternalSelectableModels(externalConfig);
+  const connectedExternalCount = externalModelsStatus.filter((m) => m.connected).length;
 
   const handleSelectTierMode = (nextMode: ApiKeyTierMode) => {
     setApiKeyTierMode(nextMode);
     setTierMode(nextMode);
+    setActiveModalTab(nextMode);
     setBannerMessage(null);
     setFailoverTestResult(null);
     setUpiTestResult(null);
+    refreshState();
+  };
+
+  const handleSaveOpenRouterNonGeminiKey = () => {
+    const savedUpi = saveUpiGatewayConfig({
+      providerId: 'openrouter',
+      baseUrl: openRouterPreset.baseUrl,
+      apiKey: upiApiKeyInput.trim(),
+    });
+    const savedExt = saveExternalProviderConfig({
+      openRouterCustomModel: openRouterCustomSlugInput.trim().replace(/^openrouter:/, ''),
+    });
+    setUpiConfig(savedUpi);
+    setExternalConfig(savedExt);
+    refreshState();
+    setBannerMessage({
+      type: hasUpiGatewayKey(savedUpi) ? 'success' : 'info',
+      text: hasUpiGatewayKey(savedUpi)
+        ? 'OpenRouter key & custom slug saved! Non-Gemini OpenRouter models are now unlocked.'
+        : 'Saved custom slug. Paste your sk-or-v1-... OpenRouter key to unlock OpenRouter models.',
+    });
+  };
+
+  const handleSaveGroq = () => {
+    const saved = saveExternalProviderConfig({
+      groqApiKey: groqKeyInput.trim(),
+      groqSttModel,
+    });
+    setExternalConfig(saved);
+    refreshState();
+    setBannerMessage({
+      type: hasGroqKey(saved) ? 'success' : 'info',
+      text: hasGroqKey(saved)
+        ? `Groq Free connected (${groqSttModel} + GPT-OSS 120B / Qwen 3.8)!`
+        : 'Groq key cleared.',
+    });
+  };
+
+  const handleTestGroq = async () => {
+    setIsTestingGroq(true);
+    setGroqTestResult(null);
+    try {
+      const res = await testGroqConnection(groqKeyInput.trim());
+      setGroqTestResult(res);
+    } finally {
+      setIsTestingGroq(false);
+    }
+  };
+
+  const handleClearGroq = () => {
+    setGroqKeyInput('');
+    setGroqTestResult(null);
+    const saved = saveExternalProviderConfig({ groqApiKey: '' });
+    setExternalConfig(saved);
+    refreshState();
+  };
+
+  const handleSaveDeepgram = () => {
+    const saved = saveExternalProviderConfig({
+      deepgramApiKey: deepgramKeyInput.trim(),
+      deepgramSttModel,
+    });
+    setExternalConfig(saved);
+    refreshState();
+    setBannerMessage({
+      type: hasDeepgramKey(saved) ? 'success' : 'info',
+      text: hasDeepgramKey(saved)
+        ? `Deepgram (${deepgramSttModel}) saved! $200 free credit (~46,000+ min) ready.`
+        : 'Deepgram key cleared.',
+    });
+  };
+
+  const handleTestDeepgram = async () => {
+    setIsTestingDeepgram(true);
+    setDeepgramTestResult(null);
+    try {
+      const res = await testDeepgramConnection(deepgramKeyInput.trim(), deepgramSttModel);
+      setDeepgramTestResult(res);
+    } finally {
+      setIsTestingDeepgram(false);
+    }
+  };
+
+  const handleClearDeepgram = () => {
+    setDeepgramKeyInput('');
+    setDeepgramTestResult(null);
+    const saved = saveExternalProviderConfig({ deepgramApiKey: '' });
+    setExternalConfig(saved);
+    refreshState();
+  };
+
+  const handleSaveAssembly = () => {
+    const saved = saveExternalProviderConfig({
+      assemblyAiApiKey: assemblyKeyInput.trim(),
+    });
+    setExternalConfig(saved);
+    refreshState();
+    setBannerMessage({
+      type: hasAssemblyAiKey(saved) ? 'success' : 'info',
+      text: hasAssemblyAiKey(saved)
+        ? 'AssemblyAI ($50 free credit) saved and unlocked!'
+        : 'AssemblyAI key cleared.',
+    });
+  };
+
+  const handleTestAssembly = async () => {
+    setIsTestingAssembly(true);
+    setAssemblyTestResult(null);
+    try {
+      const res = await testAssemblyAiConnection(assemblyKeyInput.trim());
+      setAssemblyTestResult(res);
+    } finally {
+      setIsTestingAssembly(false);
+    }
+  };
+
+  const handleClearAssembly = () => {
+    setAssemblyKeyInput('');
+    setAssemblyTestResult(null);
+    const saved = saveExternalProviderConfig({ assemblyAiApiKey: '' });
+    setExternalConfig(saved);
+    refreshState();
+  };
+
+  const handleSaveCloudflare = () => {
+    const saved = saveExternalProviderConfig({
+      cloudflareProxyUrl: cfUrlInput.trim().replace(/\/+$/, ''),
+      cloudflareProxyToken: cfTokenInput.trim(),
+    });
+    setExternalConfig(saved);
+    refreshState();
+    setBannerMessage({
+      type: hasCloudflareProxy(saved) ? 'success' : 'info',
+      text: hasCloudflareProxy(saved)
+        ? 'Cloudflare Workers AI Proxy saved! Whisper Large v3 Turbo + Llama 3.3 70B ready.'
+        : 'Cloudflare Worker URL cleared.',
+    });
+  };
+
+  const handleTestCloudflare = async () => {
+    setIsTestingCf(true);
+    setCfTestResult(null);
+    try {
+      const res = await testCloudflareProxyConnection(cfUrlInput.trim(), cfTokenInput.trim());
+      setCfTestResult(res);
+    } finally {
+      setIsTestingCf(false);
+    }
+  };
+
+  const handleClearCloudflare = () => {
+    setCfUrlInput('');
+    setCfTokenInput('');
+    setCfTestResult(null);
+    const saved = saveExternalProviderConfig({ cloudflareProxyUrl: '', cloudflareProxyToken: '' });
+    setExternalConfig(saved);
     refreshState();
   };
 
@@ -627,19 +860,19 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
             </div>
           )}
 
-          {/* 3-Mode Billing Selector */}
+          {/* 4-Tab Billing & Provider Selector */}
           <div className="space-y-2">
             <span className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
               Select Active Billing &amp; Key Mode
             </span>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2" role="tablist" aria-label="Billing & API Key Modes">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2" role="tablist" aria-label="Billing & API Key Modes">
               <button
                 type="button"
                 role="tab"
-                aria-selected={tierMode === 'free'}
+                aria-selected={activeModalTab === 'free'}
                 onClick={() => handleSelectTierMode('free')}
                 className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
-                  tierMode === 'free'
+                  activeModalTab === 'free'
                     ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-500 ring-1 ring-emerald-500/40 shadow-xs'
                     : 'bg-slate-50/70 dark:bg-slate-800/40 border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600'
                 }`}
@@ -658,10 +891,10 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
               <button
                 type="button"
                 role="tab"
-                aria-selected={tierMode === 'paid'}
+                aria-selected={activeModalTab === 'paid'}
                 onClick={() => handleSelectTierMode('paid')}
                 className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
-                  tierMode === 'paid'
+                  activeModalTab === 'paid'
                     ? 'bg-indigo-50 dark:bg-indigo-950/40 border-indigo-500 ring-1 ring-indigo-500/40 shadow-xs'
                     : 'bg-slate-50/70 dark:bg-slate-800/40 border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600'
                 }`}
@@ -680,10 +913,10 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
               <button
                 type="button"
                 role="tab"
-                aria-selected={tierMode === 'upi_gateway'}
+                aria-selected={activeModalTab === 'upi_gateway'}
                 onClick={() => handleSelectTierMode('upi_gateway')}
                 className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
-                  tierMode === 'upi_gateway'
+                  activeModalTab === 'upi_gateway'
                     ? 'bg-teal-50 dark:bg-teal-950/40 border-teal-500 ring-1 ring-teal-500/40 shadow-xs'
                     : 'bg-slate-50/70 dark:bg-slate-800/40 border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600'
                 }`}
@@ -696,6 +929,35 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
                 </div>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
                   via upi.rozo.ai • Voice + Text
+                </p>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeModalTab === 'external'}
+                onClick={() => {
+                  setActiveModalTab('external');
+                  setBannerMessage(null);
+                }}
+                className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                  activeModalTab === 'external'
+                    ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-500 ring-1 ring-amber-500/40 shadow-xs'
+                    : 'bg-slate-50/70 dark:bg-slate-800/40 border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
+                    Non-Gemini (Free/Alt)
+                  </span>
+                  {connectedExternalCount > 0 && (
+                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 shrink-0">
+                      {connectedExternalCount}
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
+                  Groq Free • Nemotron :free • Deepgram
                 </p>
               </button>
             </div>
@@ -810,7 +1072,7 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
             </p>
           </div>
 
-          {tierMode === 'free' && (
+          {activeModalTab === 'free' && (
           <div className="space-y-5">
             {/* Free Tier Quota Reality & 1 Key vs Multiple Keys Guide */}
             <div className="p-4 rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50/50 dark:bg-blue-950/25 space-y-2 text-xs">
@@ -1145,7 +1407,7 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
           </div>
           )}
 
-          {tierMode === 'paid' && (
+          {activeModalTab === 'paid' && (
             <div className="space-y-5">
               {/* Strict Isolation + Zero-Training Privacy Notice */}
               <div className="p-4 rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/50 dark:bg-indigo-950/25 space-y-2">
@@ -1410,7 +1672,7 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
             </div>
           )}
 
-          {tierMode === 'upi_gateway' && (
+          {activeModalTab === 'upi_gateway' && (
             <div className="space-y-5">
               {/* OpenRouter Voice Audio + Text Highlight */}
               <div className="p-4 rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/70 dark:bg-emerald-950/30 text-xs text-emerald-950 dark:text-emerald-200 space-y-2">
@@ -1635,12 +1897,514 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
             </div>
           )}
 
+          {activeModalTab === 'external' && (
+            <div className="space-y-5">
+              {/* Overview & Same-Prompt Comparison Highlight */}
+              <div className="p-4 rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/25 text-xs text-amber-950 dark:text-amber-100 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-bold text-xs sm:text-sm flex items-center gap-2">
+                    <Sparkles className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                    <span>Connect Non-Gemini Free &amp; Low-Cost Models (Browser Direct)</span>
+                  </div>
+                  <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-white/80 dark:bg-slate-900/70 border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-200">
+                    {connectedExternalCount} / {externalModelsStatus.length} Ready
+                  </span>
+                </div>
+                <p className="leading-relaxed">
+                  Connect free or ultra-low-cost alternatives below — they appear automatically in your model selector and inside{' '}
+                  <strong>⚖️ Compare Models</strong> so you can compare <strong>Gemini Robotics ER-2</strong> vs{' '}
+                  <strong>OpenRouter Nemotron / MiMo / Qwen / Voxtral</strong> vs <strong>Groq Whisper Free</strong> vs{' '}
+                  <strong>Deepgram Medical ($200 credit)</strong> on the <strong>exact same audio &amp; prompt</strong>.
+                </p>
+              </div>
+
+              {/* Card 1: OpenRouter Free & Low-Cost Non-Gemini Audio/Text Models */}
+              <div className="p-4 rounded-xl border border-teal-200 dark:border-teal-800/70 bg-white dark:bg-slate-900/70 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                      <span>1. OpenRouter (Audio + Text — ₹0 Free &amp; Ultra-Cheap)</span>
+                    </h4>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      Same <code className="font-mono">sk-or-v1-...</code> key unlocks NVIDIA Nemotron Omni 30B (Free), Xiaomi MiMo v2.6 Flash, Qwen 3.8 Omni Flash, Voxtral Small, DeepSeek v3.2 &amp; Custom Slugs.
+                    </p>
+                  </div>
+                  <a
+                    href="https://openrouter.ai/settings/keys"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] font-bold text-teal-600 dark:text-teal-400 hover:underline shrink-0"
+                  >
+                    Get OpenRouter Key <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                      OpenRouter API Key (<code className="font-mono">sk-or-v1-...</code>)
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showUpiKeyInput ? 'text' : 'password'}
+                        value={upiApiKeyInput}
+                        onChange={(e) => setUpiApiKeyInput(e.target.value)}
+                        placeholder="sk-or-v1-..."
+                        className="w-full pr-9 pl-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:ring-2 focus:ring-teal-500 outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowUpiKeyInput((v) => !v)}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                        title={showUpiKeyInput ? 'Hide key' : 'Show key'}
+                      >
+                        {showUpiKeyInput ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                      Optional Custom OpenRouter Model Slug
+                    </label>
+                    <input
+                      type="text"
+                      value={openRouterCustomSlugInput}
+                      onChange={(e) => setOpenRouterCustomSlugInput(e.target.value)}
+                      placeholder="e.g. nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+                      className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:ring-2 focus:ring-teal-500 outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleTestUpiGateway}
+                    disabled={isTestingUpi}
+                    className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-teal-300 dark:border-teal-700 text-teal-700 dark:text-teal-300 hover:bg-teal-50 dark:hover:bg-teal-950/50 cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isTestingUpi ? 'animate-spin' : ''}`} />
+                    Test OpenRouter
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSaveOpenRouterNonGeminiKey}
+                    className="px-3.5 py-1.5 text-xs font-bold rounded-lg bg-teal-600 hover:bg-teal-700 text-white cursor-pointer"
+                  >
+                    Save OpenRouter Key &amp; Slug
+                  </button>
+                  {hasUpiGatewayKey(upiConfig) && (
+                    <span className="text-[11px] font-mono text-emerald-700 dark:text-emerald-300">
+                      Saved: {getMaskedUpiGatewayKey(upiConfig)}
+                    </span>
+                  )}
+                </div>
+
+                {upiTestResult && (
+                  <div
+                    className={`p-2.5 rounded-lg text-xs border ${
+                      upiTestResult.ok
+                        ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                        : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
+                    }`}
+                  >
+                    {upiTestResult.message}
+                  </div>
+                )}
+              </div>
+
+              {/* Card 2: Groq Free Tier */}
+              <div className="p-4 rounded-xl border border-orange-200 dark:border-orange-800/70 bg-white dark:bg-slate-900/70 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                      <span>2. Groq Free Tier (Whisper Large v3 Turbo → GPT-OSS 120B / Qwen 3.8)</span>
+                    </h4>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      Free tier (~2,000 audio sec/hr + 1,000+ LLM req/day). Ultra-fast 2-step pipeline with radiology prompt hinting.
+                    </p>
+                  </div>
+                  <a
+                    href="https://console.groq.com/keys"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] font-bold text-orange-600 dark:text-orange-400 hover:underline shrink-0"
+                  >
+                    Get Free Groq Key <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div className="sm:col-span-2">
+                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                      Groq API Key (<code className="font-mono">gsk_...</code>)
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showGroqKey ? 'text' : 'password'}
+                        value={groqKeyInput}
+                        onChange={(e) => setGroqKeyInput(e.target.value)}
+                        placeholder="gsk_..."
+                        className="w-full pr-9 pl-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:ring-2 focus:ring-orange-500 outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowGroqKey((v) => !v)}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                      >
+                        {showGroqKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                      Whisper Model
+                    </label>
+                    <select
+                      value={groqSttModel}
+                      onChange={(e) => setGroqSttModel(e.target.value === 'whisper-large-v3' ? 'whisper-large-v3' : 'whisper-large-v3-turbo')}
+                      className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                    >
+                      <option value="whisper-large-v3-turbo">whisper-large-v3-turbo (Fastest)</option>
+                      <option value="whisper-large-v3">whisper-large-v3 (Higher Accuracy)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <p className="text-[11px] text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 rounded-lg px-2.5 py-1.5">
+                  <strong>Privacy note:</strong> Keep dictated patient names out of audio unless Zero Data Retention (ZDR) is enabled in your Groq console settings.
+                </p>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleTestGroq}
+                    disabled={isTestingGroq}
+                    className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-orange-300 dark:border-orange-700 text-orange-700 dark:text-orange-300 hover:bg-orange-50 dark:hover:bg-orange-950/50 cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isTestingGroq ? 'animate-spin' : ''}`} />
+                    Test Groq
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSaveGroq}
+                    className="px-3.5 py-1.5 text-xs font-bold rounded-lg bg-orange-600 hover:bg-orange-700 text-white cursor-pointer"
+                  >
+                    Save Groq Key
+                  </button>
+                  {hasGroqKey(externalConfig) && (
+                    <button
+                      type="button"
+                      onClick={handleClearGroq}
+                      className="px-2.5 py-1.5 text-xs font-semibold rounded-lg text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                  {hasGroqKey(externalConfig) && (
+                    <span className="text-[11px] font-mono text-emerald-700 dark:text-emerald-300">
+                      Connected: {getMaskedExternalKey(externalConfig.groqApiKey)}
+                    </span>
+                  )}
+                </div>
+
+                {groqTestResult && (
+                  <div
+                    className={`p-2.5 rounded-lg text-xs border ${
+                      groqTestResult.ok
+                        ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                        : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
+                    }`}
+                  >
+                    {groqTestResult.message}
+                  </div>
+                )}
+              </div>
+
+              {/* Card 3: Deepgram Medical ($200 Free Credit) */}
+              <div className="p-4 rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-white dark:bg-slate-900/70 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
+                      3. Deepgram Nova-3 Medical ($200 Free Credit ≈ 46,000 min)
+                    </h4>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      Clinical medical vocabulary STT + radiology keyterms, paired automatically with Free Groq GPT-OSS 120B, OpenRouter Qwen, or Gemini 3.8 Flash.
+                    </p>
+                  </div>
+                  <a
+                    href="https://console.deepgram.com/"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline shrink-0"
+                  >
+                    Claim $200 Credit <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div className="sm:col-span-2">
+                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                      Deepgram API Key
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showDeepgramKey ? 'text' : 'password'}
+                        value={deepgramKeyInput}
+                        onChange={(e) => setDeepgramKeyInput(e.target.value)}
+                        placeholder="dg_... / Token"
+                        className="w-full pr-9 pl-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:ring-2 focus:ring-indigo-500 outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowDeepgramKey((v) => !v)}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                      >
+                        {showDeepgramKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                      Deepgram Model
+                    </label>
+                    <select
+                      value={deepgramSttModel}
+                      onChange={(e) => setDeepgramSttModel(e.target.value === 'nova-3' ? 'nova-3' : 'nova-3-medical')}
+                      className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                    >
+                      <option value="nova-3-medical">nova-3-medical (Clinical)</option>
+                      <option value="nova-3">nova-3 (General + Multilingual)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleTestDeepgram}
+                    disabled={isTestingDeepgram}
+                    className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-indigo-300 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isTestingDeepgram ? 'animate-spin' : ''}`} />
+                    Test Deepgram CORS
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSaveDeepgram}
+                    className="px-3.5 py-1.5 text-xs font-bold rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer"
+                  >
+                    Save Deepgram Key
+                  </button>
+                  {hasDeepgramKey(externalConfig) && (
+                    <button
+                      type="button"
+                      onClick={handleClearDeepgram}
+                      className="px-2.5 py-1.5 text-xs font-semibold rounded-lg text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                  {hasDeepgramKey(externalConfig) && (
+                    <span className="text-[11px] font-mono text-emerald-700 dark:text-emerald-300">
+                      Connected: {getMaskedExternalKey(externalConfig.deepgramApiKey)}
+                    </span>
+                  )}
+                </div>
+
+                {deepgramTestResult && (
+                  <div
+                    className={`p-2.5 rounded-lg text-xs border ${
+                      deepgramTestResult.ok
+                        ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                        : 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
+                    }`}
+                  >
+                    {deepgramTestResult.message}
+                  </div>
+                )}
+              </div>
+
+              {/* Card 4: Collapsible AssemblyAI ($50 Free) & Cloudflare Workers AI Free Proxy */}
+              <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-800/40 space-y-3">
+                <button
+                  type="button"
+                  onClick={() => setShowAdvancedExternalProviders((v) => !v)}
+                  className="w-full flex items-center justify-between text-left cursor-pointer"
+                >
+                  <div>
+                    <span className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
+                      4. Advanced: AssemblyAI ($50 Credit) &amp; Cloudflare Workers AI Free Proxy (10k neurons/day)
+                    </span>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Optional extra non-Gemini engines &amp; serverless free edge worker support
+                    </p>
+                  </div>
+                  {showAdvancedExternalProviders ? (
+                    <ChevronUp className="w-4 h-4 text-slate-500" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-slate-500" />
+                  )}
+                </button>
+
+                {showAdvancedExternalProviders && (
+                  <div className="pt-2 space-y-4 border-t border-slate-200 dark:border-slate-700">
+                    {/* AssemblyAI */}
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <label className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                          AssemblyAI API Key ($50 Free Credit ≈ 333 hrs)
+                        </label>
+                        <a
+                          href="https://www.assemblyai.com/app/account"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-[11px] font-bold text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-1"
+                        >
+                          AssemblyAI Key <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <div className="relative flex-1 min-w-[200px]">
+                          <input
+                            type={showAssemblyKey ? 'text' : 'password'}
+                            value={assemblyKeyInput}
+                            onChange={(e) => setAssemblyKeyInput(e.target.value)}
+                            placeholder="AssemblyAI API key..."
+                            className="w-full pr-9 pl-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowAssemblyKey((v) => !v)}
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 cursor-pointer"
+                          >
+                            {showAssemblyKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleTestAssembly}
+                          disabled={isTestingAssembly}
+                          className="px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-600 cursor-pointer"
+                        >
+                          {isTestingAssembly ? 'Testing...' : 'Test'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleSaveAssembly}
+                          className="px-3 py-1.5 text-xs font-bold rounded-lg bg-slate-800 dark:bg-slate-700 text-white cursor-pointer"
+                        >
+                          Save
+                        </button>
+                        {hasAssemblyAiKey(externalConfig) && (
+                          <button type="button" onClick={handleClearAssembly} className="px-2 text-xs text-rose-500 cursor-pointer">
+                            Clear
+                          </button>
+                        )}
+                      </div>
+                      {assemblyTestResult && (
+                        <p className={`text-[11px] ${assemblyTestResult.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                          {assemblyTestResult.message}
+                        </p>
+                      )}
+                    </div>
+
+                    {/* Cloudflare Workers AI Proxy */}
+                    <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-slate-700">
+                      <label className="block text-xs font-bold text-slate-800 dark:text-slate-200">
+                        Cloudflare Workers AI Edge Proxy URL (Free 10,000 Neurons/day)
+                      </label>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <input
+                          type="url"
+                          value={cfUrlInput}
+                          onChange={(e) => setCfUrlInput(e.target.value)}
+                          placeholder="https://raddoc-cf-ai.your-subdomain.workers.dev"
+                          className="px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                        />
+                        <input
+                          type="password"
+                          value={cfTokenInput}
+                          onChange={(e) => setCfTokenInput(e.target.value)}
+                          placeholder="Optional Bearer auth token"
+                          className="px-3 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                        />
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={handleTestCloudflare}
+                          disabled={isTestingCf}
+                          className="px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-600 cursor-pointer"
+                        >
+                          {isTestingCf ? 'Testing...' : 'Test Proxy'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleSaveCloudflare}
+                          className="px-3 py-1.5 text-xs font-bold rounded-lg bg-slate-800 dark:bg-slate-700 text-white cursor-pointer"
+                        >
+                          Save Worker URL
+                        </button>
+                        {hasCloudflareProxy(externalConfig) && (
+                          <button type="button" onClick={handleClearCloudflare} className="px-2 text-xs text-rose-500 cursor-pointer">
+                            Clear
+                          </button>
+                        )}
+                      </div>
+                      {cfTestResult && (
+                        <p className={`text-[11px] ${cfTestResult.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                          {cfTestResult.message}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Ready Non-Gemini Models Status Pills */}
+              <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-800/40 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                    Selectable Non-Gemini Models in Model Picker &amp; Comparison Modal
+                  </span>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Green = Ready Now
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {externalModelsStatus.map((m) => (
+                    <span
+                      key={m.value}
+                      title={m.requiresNote || `${m.label} (${m.estInrSummary})`}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold border ${
+                        m.connected
+                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-200 dark:border-emerald-800/70'
+                          : 'bg-slate-100 text-slate-500 border-slate-200 dark:bg-slate-900 dark:text-slate-400 dark:border-slate-700'
+                      }`}
+                    >
+                      {m.connected ? <CheckCircle2 className="w-3 h-3 shrink-0" /> : <Key className="w-3 h-3 shrink-0" />}
+                      <span>{m.label}</span>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Privacy Note */}
           <div className="p-3 rounded-xl bg-slate-100/70 dark:bg-slate-800/40 border border-slate-200/80 dark:border-slate-700/60 flex items-start gap-2.5 text-xs text-slate-500 dark:text-slate-400">
             <ShieldCheck className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
             <div>
               <span className="font-semibold text-slate-700 dark:text-slate-300">Privacy &amp; Clinical Note:</span> Custom keys remain privately on this device in your browser (and your personal Google Drive if connected) and are sent directly to{' '}
-              <strong>{tierMode === 'upi_gateway' ? 'OpenRouter' : 'Google Gemini'}</strong>.
+              <strong>
+                {activeModalTab === 'external'
+                  ? 'your chosen provider (OpenRouter / Groq / Deepgram / AssemblyAI / Cloudflare)'
+                  : tierMode === 'upi_gateway'
+                  ? 'OpenRouter'
+                  : 'Google Gemini'}
+              </strong>.
             </div>
           </div>
         </div>

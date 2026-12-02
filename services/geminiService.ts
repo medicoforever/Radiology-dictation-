@@ -23,6 +23,7 @@ import {
   getOptimalThinkingLevel,
   supportsBatchServiceTier,
   supportsFlexServiceTier,
+  isExternalModelId,
   ModelTaskType,
   ReportTemplate,
 } from '../constants';
@@ -75,7 +76,12 @@ import {
   isUpiGatewayActive,
   isUpiGatewayConfiguredAndActive,
   isUpiGatewayModelSupported,
+  resolveUpiGatewayModelId,
 } from "./upiGatewayService";
+import {
+  executeExternalModelDictation,
+  ExternalExecutionResult,
+} from "./externalProviderService";
 import { findTemplateByIdOrNumber } from "./templateStorage";
 import { buildCombinedTemplateBundle, extractTemplateTagIds, mergeTemplateImages, DocxTemplateData as BundleDocxTemplateData } from "./upcomingTemplateService";
 import {
@@ -246,6 +252,9 @@ export function resolveApiTargetModel(model?: string): string {
   if (!model) return DEFAULT_SELECTED_MODEL;
   const clean = model.replace(/^models\//, '').trim();
   if (!clean) return DEFAULT_SELECTED_MODEL;
+  if (isExternalModelId(clean)) {
+    return clean;
+  }
   // Legacy migration & audio-only transcription models that do not support JSON mode / schema reasoning
   if (
     clean === 'gemini-3.1-pro-preview' ||
@@ -1829,6 +1838,17 @@ export async function resolveBlobDescriptorPartsForAttempt(params: {
       continue;
     }
 
+    if (!apiKey) {
+      const fallbackBase64 = await blobToBase64(desc.blob);
+      resolved.push({
+        inlineData: {
+          mimeType: desc.cleanMime,
+          data: fallbackBase64,
+        },
+      });
+      continue;
+    }
+
     let keyUploads = uploadedByKey.get(apiKey);
     if (!keyUploads) {
       keyUploads = new Map();
@@ -2172,10 +2192,71 @@ export async function generateContentWithJsonFallbackMeta(
     onFlexProgress?: (update: FlexProgressUpdate) => void;
     switchToInstantSignal?: AbortSignal;
     disableFlex?: boolean;
+    onExternalExecution?: (info: ExternalExecutionResult) => void;
   }
 ): Promise<{ text: string; winningModel: string }> {
   const resolvedModel = resolveApiTargetModel(model);
   const shouldInjectRobotics = options?.injectRoboticsDirectives !== false;
+
+  if (isExternalModelId(resolvedModel)) {
+    const parts =
+      typeof partsOrResolver === 'function'
+        ? await partsOrResolver(null as any, '', resolvedModel)
+        : partsOrResolver;
+
+    options?.onRoutingUpdate?.({
+      requestedModel: resolvedModel,
+      activeModel: resolvedModel,
+      phase: 'attempting',
+      userMessage: `Connecting to ${getModelDisplayLabel(resolvedModel)}...`,
+    });
+
+    const extSysInstruction =
+      getRoboticsSystemInstructionForModel(resolvedModel, shouldInjectRobotics) ||
+      (shouldInjectRobotics ? ROBOTICS_SYSTEM_INSTRUCTION : undefined);
+
+    const extRes = await executeExternalModelDictation({
+      modelId: resolvedModel,
+      parts,
+      systemInstruction: extSysInstruction,
+      responseSchema: schema ? toStandardJsonSchema(schema) : undefined,
+      temperature: getOptimalTemperature(resolvedModel, temperature),
+      abortSignal,
+      onStatus: (msg) => {
+        options?.onRoutingUpdate?.({
+          requestedModel: resolvedModel,
+          activeModel: resolvedModel,
+          phase: 'attempting',
+          userMessage: msg,
+        });
+      },
+      geminiTextFallback: async (textPrompt, geminiFmtId) => {
+        const sub = await generateContentWithJsonFallbackMeta(
+          geminiFmtId,
+          [{ text: textPrompt }],
+          schema,
+          temperature,
+          abortSignal,
+          'reasoning',
+          {
+            skipCrossModelFallback: options?.skipCrossModelFallback,
+            injectRoboticsDirectives: options?.injectRoboticsDirectives,
+          }
+        );
+        return sub.text;
+      },
+    });
+
+    options?.onExternalExecution?.(extRes);
+    options?.onRoutingUpdate?.({
+      requestedModel: resolvedModel,
+      activeModel: resolvedModel,
+      phase: 'completed',
+      userMessage: `Completed with ${getModelDisplayLabel(resolvedModel)}.`,
+    });
+
+    return { text: extRes.text, winningModel: resolvedModel };
+  }
 
   if (isUpiGatewayActive()) {
     if (!isUpiGatewayConfiguredAndActive()) {
@@ -2427,6 +2508,8 @@ export interface ProcessAudioOptions {
   onModelResolved?: (info: { requestedModel: string; winningModel: string }) => void;
   onFlexProgress?: (update: FlexProgressUpdate) => void;
   switchToInstantSignal?: AbortSignal;
+  skipCrossModelFallback?: boolean;
+  onExternalExecution?: (info: ExternalExecutionResult) => void;
 }
 
 async function resolveAndApplySpokenTemplates(
@@ -2682,7 +2765,7 @@ export const processAudio = async (
   }
 
   const targetModel = resolveApiTargetModel(model);
-  if (!isUpiGatewayActive()) {
+  if (!isUpiGatewayActive() && !isExternalModelId(targetModel)) {
     assertPaidPoolHasKeys();
   }
 
@@ -2699,7 +2782,7 @@ export const processAudio = async (
 
   const blobDescriptors = await prepareBlobPartDescriptors(audioBlobs, { includeContextLabels: true });
 
-  if (isUpiGatewayActive()) {
+  if (isUpiGatewayActive() && !isExternalModelId(targetModel)) {
     validateUpiGatewayBlobDescriptors(blobDescriptors, targetModel);
   }
 
@@ -2919,6 +3002,8 @@ export const processAudio = async (
       audioTaskType,
       {
         timeoutMs: processTimeoutMs,
+        skipCrossModelFallback: options?.skipCrossModelFallback,
+        onExternalExecution: options?.onExternalExecution,
         onRoutingUpdate: options?.onRoutingUpdate,
         onFlexProgress: options?.onFlexProgress,
         switchToInstantSignal: options?.switchToInstantSignal,
@@ -4122,6 +4207,70 @@ export async function sendChatMessageWithFailover(
     ctx?.systemInstruction ||
     'You are a helpful AI assistant for a radiologist. Answer follow-up questions based on the radiology dictation and report.';
   const baseHistory = ctx?.history || [];
+
+  if (isExternalModelId(targetModel)) {
+    const historyTranscript = baseHistory
+      .map((turn) => {
+        const roleLabel = turn.role === 'model' ? 'Assistant' : 'User';
+        const txt = (turn.parts || [])
+          .map((p: any) => (typeof p?.text === 'string' ? p.text : ''))
+          .filter(Boolean)
+          .join('\n');
+        return txt ? `${roleLabel}: ${txt}` : '';
+      })
+      .filter(Boolean)
+      .join('\n\n');
+
+    const promptParts: any[] = [];
+    if (historyTranscript) {
+      promptParts.push({ text: `Previous Conversation:\n${historyTranscript}\n\nFollow-up Request:` });
+    }
+    promptParts.push(...messageParts);
+
+    const extRes = await executeExternalModelDictation({
+      modelId: targetModel,
+      parts: promptParts,
+      systemInstruction,
+      temperature: 0.2,
+      abortSignal,
+      geminiTextFallback: async (textPrompt, geminiFmtId) => {
+        const sub = await generateContentWithJsonFallbackMeta(
+          geminiFmtId,
+          [{ text: textPrompt }],
+          undefined,
+          0.2,
+          abortSignal,
+          'reasoning'
+        );
+        return sub.text;
+      },
+    });
+
+    const updatedHistory: Array<{ role: 'user' | 'model'; parts: any[] }> = [
+      ...baseHistory.map((t) => ({ role: t.role, parts: [...t.parts] })),
+      { role: 'user', parts: [...messageParts] },
+      { role: 'model', parts: [{ text: extRes.text }] },
+    ];
+    if (ctx) {
+      ctx.model = targetModel;
+      ctx.history = updatedHistory;
+    }
+    const activeChat =
+      chat ||
+      createManagedChatSession({
+        model: targetModel,
+        systemInstruction,
+        history: updatedHistory,
+      });
+    if (!chatFailoverContextMap.has(activeChat)) {
+      chatFailoverContextMap.set(activeChat, {
+        model: targetModel,
+        systemInstruction,
+        history: updatedHistory,
+      });
+    }
+    return { text: extRes.text, activeChat, activeModel: targetModel };
+  }
 
   if (isUpiGatewayActive()) {
     if (!isUpiGatewayConfiguredAndActive()) {
@@ -6362,6 +6511,86 @@ export async function cancelGeminiBatchJob(
     updatedAt,
   };
 }
+
+export interface ModelComparisonRunResult {
+  modelId: string;
+  label: string;
+  ok: boolean;
+  findings: string[];
+  latencyMs: number;
+  sttTranscript?: string;
+  sttModelUsed?: string;
+  winningModel?: string;
+  error?: string;
+}
+
+/**
+ * Executes multiple selected Gemini & non-Gemini models in parallel on the EXACT SAME
+ * audio recording, prompt, templates, and formatting rules (`skipCrossModelFallback: true`)
+ * so doctors can compare outputs side-by-side inside the app.
+ */
+export async function runModelsWithSamePromptForComparison(params: {
+  audioBlob: Blob | Blob[];
+  modelIds: string[];
+  customPrompt?: string;
+  customImages?: Array<{ data: string; mimeType: string }> | null;
+  customDocx?: CustomDocxInput;
+  abortSignal?: AbortSignal;
+  onModelResult?: (result: ModelComparisonRunResult) => void;
+}): Promise<ModelComparisonRunResult[]> {
+  const uniqueModels = Array.from(new Set(params.modelIds.map((m) => m.trim()).filter(Boolean)));
+  const results = await Promise.all(
+    uniqueModels.map(async (modelId): Promise<ModelComparisonRunResult> => {
+      const t0 = Date.now();
+      let extTelemetry: ExternalExecutionResult | null = null;
+      const label = getModelDisplayLabel(modelId);
+      try {
+        const out = await processAudio(
+          params.audioBlob,
+          modelId,
+          params.customPrompt,
+          params.customImages,
+          undefined,
+          params.customDocx,
+          params.abortSignal,
+          {
+            skipCrossModelFallback: true,
+            onExternalExecution: (info) => {
+              extTelemetry = info;
+            },
+          }
+        );
+        const item: ModelComparisonRunResult = {
+          modelId,
+          label,
+          ok: true,
+          findings: Array.from(out),
+          latencyMs: Date.now() - t0,
+          sttTranscript: extTelemetry?.sttTranscript,
+          sttModelUsed: extTelemetry?.sttModelUsed,
+          winningModel: out.winningModel || modelId,
+        };
+        params.onModelResult?.(item);
+        return item;
+      } catch (err: any) {
+        const item: ModelComparisonRunResult = {
+          modelId,
+          label,
+          ok: false,
+          findings: [],
+          latencyMs: Date.now() - t0,
+          sttTranscript: extTelemetry?.sttTranscript,
+          sttModelUsed: extTelemetry?.sttModelUsed,
+          error: err?.message || 'Execution failed',
+        };
+        params.onModelResult?.(item);
+        return item;
+      }
+    })
+  );
+  return results;
+}
+
 
 
 
