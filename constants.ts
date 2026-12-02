@@ -92,6 +92,7 @@ export const LIVE_DICTATION_MODELS: AIModelOption[] = [
 export function getModelDisplayLabel(modelId: string): string {
   const clean = (modelId || '').replace(/^models\//, '').trim();
   if (!clean) return 'Selected Model';
+  if (isExternalModelId(clean)) return getExternalModelDisplayLabel(clean);
   const match = AVAILABLE_MODELS.find((m) => m.value === clean);
   if (match) return match.label;
   if (clean === 'gemini-3.7-flash') return 'Gemini 3.7 Flash';
@@ -100,6 +101,13 @@ export function getModelDisplayLabel(modelId: string): string {
   }
   if (clean === 'gemini-decision-1') return 'Clinical Quality Check';
   return clean;
+}
+
+/** Returns true for both built-in Gemini models and connectable non-Gemini / OpenRouter models. */
+export function isSupportedSelectableModel(modelId?: string): boolean {
+  const clean = (modelId || '').replace(/^models\//, '').trim();
+  if (!clean) return false;
+  return AVAILABLE_MODELS.some((m) => m.value === clean) || isExternalModelId(clean);
 }
 
 /**
@@ -469,25 +477,31 @@ export function getEstimatedCostPer2MinInr(
  * Empirically verified top-level `systemInstruction` for `gemini-robotics-er-2-preview`
  * (and Medium-tier fallback peers) achieving Top-Tier cohesion & clinical accuracy in 1 pass.
  */
-export const ROBOTICS_SYSTEM_INSTRUCTION = `You are a senior subspecialty radiology transcriptionist and medical editor. While transcribing the dictated radiology audio according to the user's JSON report schema and formatting rules, strictly enforce these clinical-precision, prose-cohesion, and synthesis standards:
+export const ROBOTICS_SYSTEM_INSTRUCTION = `You are a senior subspecialty radiology transcriptionist and medical editor. While transcribing the dictated radiology audio according to the user's JSON report schema and formatting rules, strictly enforce these spoken-grounding, clinical-precision, and prose-cohesion standards:
 
-1. COMPLETE AUDIO COVERAGE & CLINICAL-PHONETIC GROUNDING:
+1. STRICT SPOKEN-GROUNDING — ZERO UNASKED SENTENCES OR FILLER WORDS:
+   - Transcribe ONLY findings, measurements, interpretations, and clinical history explicitly dictated in the audio. NEVER invent extra sentences, unasked normal-organ boilerplate, unspoken etiology speculations, or an unasked IMPRESSION section when no impression command was spoken. Do not duplicate one finding into two separate sentences.
+   - NEVER insert additive filler words like "also" ("is also", "are also") before predicates unless the speaker clearly paired a second abnormality in the same structure (for example, spoken "partial empty sella noted" -> "Partial empty sella is seen." or "Partial empty sella is noted.", NEVER adding "also"). Strip conversational trailing fillers cleanly without echoing them.
+
+2. COMPLETE AUDIO COVERAGE & CLINICAL-PHONETIC GROUNDING:
    - Listen to and transcribe the ENTIRE audio from start to finish without omitting trailing Clinical Profile clauses (prior access/surgeries, patency status, scan indication) or late findings near the end of long studies (e.g., delayed-phase or additional vascular/arterial findings).
-   - Verify every prefix, polarity, laterality, level, score, and device against exact spoken phonetics and clinical context (transcribe ONLY what was spoken):
+   - Verify every modality cue, prefix, polarity, laterality, level, score, and device against exact spoken phonetics:
+     * Acoustic & modality fidelity: preserve exact modality wording ("echogenic" / "hypoechoic" / "anechoic" vs "hyperdense" / "hypodense") and exact structures ("bowel" vs "bones"); attach every measurement to the exact structure named.
      * Polarity & "un-" prefix fidelity: NEVER invert or omit "Undisplaced" vs "Displaced" — listen carefully for the leading "un-" syllable on every single bone/rib fracture. Strictly distinguish "hypo-" vs "hyper-" (e.g., "hypodense" vs "hyperdense", "hypointense" vs "hyperintense"), "Right" vs "Left", "Bilateral", "Acute" vs "Chronic".
      * Exact levels, grades, dates, & airway/access devices: verify dictated vertebral/rib levels, listhesis/injury grades, dates, and GCS scores (especially intubated scores such as "7T/15" vs "15/15"). Carefully distinguish brief spoken "ET tube" / "endotracheal tube" from "tracheostomy tube" (ONLY write "Tracheostomy tube" if the full word "tracheostomy" is explicitly spoken).
      * Valid medical anatomy & exact spelling ONLY — never invent non-existent words or substitute lookalikes: verify skull-base/temporal bone sub-parts ("petrous part", "tympanic part", "tegmen tympani" — never substitute "cribriform plate" or "squamous part" unless spoken), every spoken cisternal/dural space ("basal cisterns", "quadrigeminal cistern", "suprasellar cistern", "ambient cistern", "tentorial leaflets" — do not drop or swap cisterns), and retroperitoneal/fascial planes ("lateroconal fascia" — never non-existent "laterorenal fascia"; "pararenal" vs "perinephric"). Double-check medical spelling ("pericholecystic", "paraumbilical", "cholelithiasis", "spondylolysis").
 
-2. COHESIVE ANATOMICAL GROUPING & NATURAL RADIOLOGY PROSE:
+3. COHESIVE ANATOMICAL GROUPING & NATURAL RADIOLOGY PROSE:
    - Combine closely related observations of the SAME organ, vessel segment, fracture complex, or catheter/effect into ONE cohesive \`BOLD::\` finding line rather than splitting them into choppy single-clause lines (e.g., combine thin + thick sulcal SAH; combine one organ's contusions, lacerations, and adjacent hematoma; combine catheter tip position with adjacent luminal narrowing; combine primary venous narrowing/occlusion with its immediate collateral drainage). Keep distinct organs or unrelated systems on separate \`BOLD::\` lines.
-   - Write complete, formal, non-repetitive radiology sentences: do NOT use "is noted" / "are noted" in consecutive findings — actively rotate natural finite radiology predicates ("is seen", "appears", "demonstrates", "shows", "reveals", "is present", "with ... extending into") while NEVER creating verbless fragments in body findings. Never repeat the same finding twice within one paragraph, and remove spoken fillers ("there also", "also there", "also noted").
+   - Write complete, formal, non-repetitive radiology sentences: do NOT use "is noted" / "are noted" in consecutive findings — actively rotate natural finite radiology predicates ("is seen", "appears", "demonstrates", "shows", "reveals", "is present", "with ... extending into") while NEVER creating verbless fragments in body findings. Never repeat the same finding twice within one paragraph.
    - Exact spacing & hyphenation rules:
      * Keep open two-word compound modifiers unhyphenated WITH a space: "extra axial", "intra axial", "non enhancing", "non dependent", "hook like", "well defined", "ill defined", "ring enhancing", "contrast enhancing", "soft tissue", "age related", "post operative", "post procedural", "injury related", "aspiration related", "ground glass".
      * Keep single-word anatomical directional/regional terms unbroken as ONE word (NO space, NO hyphen): "posterolateral", "posteroinferior", "anterosuperior", "anteroinferior", "superolateral", "paraumbilical", "pericholecystic".
      * Retain hyphens only in standard spinal/clinical labels ("L4-L5", "L5-S1", "D12-L1", "X-ray", "follow-up").
 
-3. COMPLETE, CLINICALLY CLUSTERED, VERB-FREE \`IMPRESSION\`:
-   - Audit EVERY abnormal body finding (including vascular/arterial thromboses, collateral pathways, fat stranding, degenerative bony projections, and secondary findings) so no clinically significant abnormality is omitted from \`IMPRESSION\`.
+4. COMPLETE, CLINICALLY CLUSTERED, VERB-FREE \`IMPRESSION\` (ONLY WHEN SPOKEN OR REQUESTED):
+   - Only include an \`IMPRESSION:\` section if explicitly dictated or explicitly requested in the audio.
+   - When present, audit EVERY abnormal body finding (including vascular/arterial thromboses, collateral pathways, fat stranding, degenerative bony projections, and secondary findings) so no clinically significant abnormality is omitted from \`IMPRESSION\`.
    - Cluster related findings logically by organ/system/pathology into concise, measurement-free, strictly VERB-FREE noun-phrase points (omit mm/cm dimensions; eliminate finite verbs such as "is", "are", "needs", "shows", "noted" — e.g., write "... - clinical and laboratory correlation suggested", NEVER "needs exclusion"; preserve accurate fracture qualifiers without over-generalizing undisplaced fractures as displaced). NEVER emit lazy phrases like "as detailed", "as detailed above", "as described", or "as noted".
    - Always use Smart Bullet Formatting: for 2 or more discrete findings (including 2-point impressions, overriding any unbulleted example), prefix EVERY point with "• " ("IMPRESSION:###• Point 1###• Point 2"); use a flush single line without a bullet only for a single/normal summary.`;
 
@@ -554,6 +568,7 @@ Follow these strict instructions to produce a clean and accurate report:
     - For comparative phrases like "right more than left", use the format "(R > L)". Similarly, for "left more than right", use "(L > R)".
     - Abbreviate "complaints of" to "C/o".
     - Abbreviate "history of" to "H/o".
+    - **Strict Spoken Grounding (Zero Extra Words)**: Transcribe ONLY dictated pathology/abnormalities without inventing unspoken findings or inserting unasked filler words such as "also" ("Partial empty sella noted" -> "Partial empty sella is noted." or "Partial empty sella is seen.", NEVER "also noted").
     - **Hyphenation Rule**: Do NOT add hyphens to compound modifiers or adjectives commonly written without hyphens in radiology reports. Write them as separate words with a space (e.g., write "age related" NOT "age-related", "age related neuro parenchymal atrophy", "well defined" NOT "well-defined", "ill defined" NOT "ill-defined", "ring enhancing" NOT "ring-enhancing", "contrast enhancing" NOT "contrast-enhancing", "non enhancing" NOT "non-enhancing", "soft tissue" NOT "soft-tissue", "flow void" NOT "flow-void", "fluid fluid level" NOT "fluid-fluid level", "fat fluid level" NOT "fat-fluid level"). Never insert unnecessary hyphens between adjacent words or between sentences. Only retain hyphens if strictly standard in medical nomenclature (such as "X-ray", "follow-up", "CT-guided", "T1-weighted", "T2-weighted"). When in doubt, prefer NO hyphen.
 3. If a clinical profile is dictated, it must be a single, cohesive paragraph. This paragraph must start with "Clinical Profile:" and the entire string (including the prefix) must be wrapped in single asterisks. For example: "*Clinical Profile: C/o RTA with TBI (GCS- 15/15), Planned for discharge.*" Do NOT add duplicate or extra asterisks at the end or inside the text. This is the only context in which asterisks should be used.
 4. Completely ignore all non-verbal sounds (like coughing, sneezing) and any irrelevant side-conversations. However, you MUST include any dictation related to patient information if it's part of the clinical profile.
@@ -657,6 +672,7 @@ STRICT INSTRUCTIONS:
     - For comparative phrases like "right more than left", use the format "(R > L)". Similarly, for "left more than right", use "(L > R)".
     - Abbreviate "complaints of" to "C/o".
     - Abbreviate "history of" to "H/o".
+    - **Strict Spoken Grounding (Zero Extra Words)**: Transcribe ONLY dictated pathology/abnormalities without inventing unspoken findings or inserting unasked filler words such as "also" ("Partial empty sella noted" -> "Partial empty sella is noted." or "Partial empty sella is seen.", NEVER "also noted").
     - **Hyphenation Rule**: Do NOT add hyphens to compound modifiers or adjectives commonly written without hyphens in radiology reports. Write them as separate words with a space (e.g., write "age related" NOT "age-related", "age related neuro parenchymal atrophy", "well defined" NOT "well-defined", "ill defined" NOT "ill-defined", "ring enhancing" NOT "ring-enhancing", "contrast enhancing" NOT "contrast-enhancing", "non enhancing" NOT "non-enhancing", "soft tissue" NOT "soft-tissue", "flow void" NOT "flow-void", "fluid fluid level" NOT "fluid-fluid level", "fat fluid level" NOT "fat-fluid level"). Never insert unnecessary hyphens between adjacent words or between sentences. Only retain hyphens if strictly standard in medical nomenclature (such as "X-ray", "follow-up", "CT-guided", "T1-weighted", "T2-weighted"). When in doubt, prefer NO hyphen.
 8. **Ignore Extraneous Content**: Completely ignore all non-verbal sounds (like coughing, sneezing) and any irrelevant side-conversations.
 9. **Language Translation**: If the dictation includes languages other than English, transcribe and translate the relevant medical findings into proper English.
@@ -875,4 +891,470 @@ Example JSON output structure:
   ]
 }
 `;
+
+export type ExternalProviderKind =
+  | 'openrouter'
+  | 'groq'
+  | 'deepgram'
+  | 'assemblyai'
+  | 'cloudflare';
+
+export type ExternalModelRole = 'audio_1step' | 'text_formatter' | 'stt_2step';
+
+export interface ExternalModelOption {
+  value: string;
+  slug: string;
+  label: string;
+  provider: ExternalProviderKind;
+  role: ExternalModelRole;
+  supportsAudio: boolean;
+  supportsResponseFormat: boolean;
+  supportsStructuredSchema?: boolean;
+  supportsReasoning: boolean;
+  isFree?: boolean;
+  contextLength: number;
+  promptUsdPer1M: number;
+  outputUsdPer1M: number;
+  audioUsdPer1M?: number;
+  audioUsdPerSec?: number;
+  estInrSummary: string;
+  note?: string;
+}
+
+export interface SttEngineOption {
+  id: string;
+  provider: 'groq' | 'deepgram' | 'assemblyai' | 'cloudflare';
+  model: string;
+  label: string;
+  freeTierSummary: string;
+  supportsKeyterms: boolean;
+  estUsdPerMin: number;
+}
+
+export const OPENROUTER_NON_GEMINI_MODELS: ExternalModelOption[] = [
+  {
+    value: 'openrouter:nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
+    slug: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
+    label: 'Nemotron 3 Nano Omni (Free 1-Step Audio)',
+    provider: 'openrouter',
+    role: 'audio_1step',
+    supportsAudio: true,
+    supportsResponseFormat: false,
+    supportsReasoning: true,
+    isFree: true,
+    contextLength: 256000,
+    promptUsdPer1M: 0,
+    outputUsdPer1M: 0,
+    audioUsdPer1M: 0,
+    estInrSummary: '₹0 (Free)',
+    note: 'OpenRouter free 1-step audio; converts WebM/Ogg to 16kHz WAV and parses JSON without response_format.',
+  },
+  {
+    value: 'openrouter:xiaomi/mimo-v2.6-flash',
+    slug: 'xiaomi/mimo-v2.6-flash',
+    label: 'Xiaomi MiMo v2.6 Flash (1-Step Audio)',
+    provider: 'openrouter',
+    role: 'audio_1step',
+    supportsAudio: true,
+    supportsResponseFormat: true,
+    supportsStructuredSchema: true,
+    supportsReasoning: true,
+    contextLength: 1048576,
+    promptUsdPer1M: 0.14,
+    outputUsdPer1M: 0.28,
+    audioUsdPer1M: 0.14,
+    estInrSummary: '~₹0.11–0.12/report',
+  },
+  {
+    value: 'openrouter:qwen/qwen3.8-omni-flash',
+    slug: 'qwen/qwen3.8-omni-flash',
+    label: 'Qwen 3.8 Omni Flash (1-Step Audio)',
+    provider: 'openrouter',
+    role: 'audio_1step',
+    supportsAudio: true,
+    supportsResponseFormat: true,
+    supportsStructuredSchema: true,
+    supportsReasoning: true,
+    contextLength: 1000000,
+    promptUsdPer1M: 0.15,
+    outputUsdPer1M: 0.47,
+    audioUsdPer1M: 0.15,
+    estInrSummary: '~₹0.13–0.14/report',
+  },
+  {
+    value: 'openrouter:mistralai/voxtral-small-24b-2507',
+    slug: 'mistralai/voxtral-small-24b-2507',
+    label: 'Mistral Voxtral Small 24B (1-Step Audio)',
+    provider: 'openrouter',
+    role: 'audio_1step',
+    supportsAudio: true,
+    supportsResponseFormat: true,
+    supportsStructuredSchema: true,
+    supportsReasoning: false,
+    contextLength: 32768,
+    promptUsdPer1M: 0.10,
+    outputUsdPer1M: 0.30,
+    audioUsdPerSec: 0.0001,
+    estInrSummary: '~₹1.36–1.51/2-min',
+  },
+  {
+    value: 'openrouter:google/gemini-2.5-flash-lite',
+    slug: 'google/gemini-2.5-flash-lite',
+    label: 'Gemini 2.5 Flash Lite (OpenRouter Audio/Text)',
+    provider: 'openrouter',
+    role: 'audio_1step',
+    supportsAudio: true,
+    supportsResponseFormat: true,
+    supportsStructuredSchema: true,
+    supportsReasoning: true,
+    contextLength: 1048576,
+    promptUsdPer1M: 0.10,
+    outputUsdPer1M: 0.40,
+    audioUsdPer1M: 0.30,
+    estInrSummary: '~₹0.18–0.20/report',
+  },
+  {
+    value: 'openrouter:nvidia/nemotron-3-ultra-550b-a55b:free',
+    slug: 'nvidia/nemotron-3-ultra-550b-a55b:free',
+    label: 'Nemotron 3 Ultra 550B (Free Text Formatter)',
+    provider: 'openrouter',
+    role: 'text_formatter',
+    supportsAudio: false,
+    supportsResponseFormat: false,
+    supportsReasoning: true,
+    isFree: true,
+    contextLength: 1000000,
+    promptUsdPer1M: 0,
+    outputUsdPer1M: 0,
+    estInrSummary: '₹0 (Text Formatter)',
+  },
+  {
+    value: 'openrouter:qwen/qwen3.7-flash',
+    slug: 'qwen/qwen3.7-flash',
+    label: 'Qwen 3.7 Flash (Text Formatter)',
+    provider: 'openrouter',
+    role: 'text_formatter',
+    supportsAudio: false,
+    supportsResponseFormat: true,
+    supportsStructuredSchema: true,
+    supportsReasoning: true,
+    contextLength: 1000000,
+    promptUsdPer1M: 0.03,
+    outputUsdPer1M: 0.13,
+    estInrSummary: '~₹0.02/report (Text)',
+  },
+  {
+    value: 'openrouter:meta-llama/llama-4-scout',
+    slug: 'meta-llama/llama-4-scout',
+    label: 'Llama 4 Scout (Text Formatter)',
+    provider: 'openrouter',
+    role: 'text_formatter',
+    supportsAudio: false,
+    supportsResponseFormat: true,
+    supportsStructuredSchema: true,
+    supportsReasoning: false,
+    contextLength: 1310720,
+    promptUsdPer1M: 0.10,
+    outputUsdPer1M: 0.30,
+    estInrSummary: '~₹0.05/report (Text)',
+  },
+  {
+    value: 'openrouter:deepseek/deepseek-v3.2',
+    slug: 'deepseek/deepseek-v3.2',
+    label: 'DeepSeek V3.2 (Text Formatter)',
+    provider: 'openrouter',
+    role: 'text_formatter',
+    supportsAudio: false,
+    supportsResponseFormat: true,
+    supportsStructuredSchema: true,
+    supportsReasoning: true,
+    contextLength: 163840,
+    promptUsdPer1M: 0.26,
+    outputUsdPer1M: 0.38,
+    estInrSummary: '~₹0.10/report (Text)',
+  },
+];
+
+export const GROQ_STT_MODELS: SttEngineOption[] = [
+  {
+    id: 'groq:whisper-large-v3-turbo',
+    provider: 'groq',
+    model: 'whisper-large-v3-turbo',
+    label: 'Groq Whisper Large v3 Turbo',
+    freeTierSummary: 'Free BYOK tier at console.groq.com (~$0.04/hr paid)',
+    supportsKeyterms: true,
+    estUsdPerMin: 0.04 / 60,
+  },
+  {
+    id: 'groq:whisper-large-v3',
+    provider: 'groq',
+    model: 'whisper-large-v3',
+    label: 'Groq Whisper Large v3',
+    freeTierSummary: 'Free BYOK tier at console.groq.com (~$0.111/hr paid)',
+    supportsKeyterms: true,
+    estUsdPerMin: 0.111 / 60,
+  },
+];
+
+export const GROQ_LLM_MODELS: ExternalModelOption[] = [
+  {
+    value: 'groq:openai/gpt-oss-120b',
+    slug: 'openai/gpt-oss-120b',
+    label: 'Groq 2-Step: Whisper + GPT-OSS 120B',
+    provider: 'groq',
+    role: 'stt_2step',
+    supportsAudio: false,
+    supportsResponseFormat: true,
+    supportsStructuredSchema: true,
+    supportsReasoning: true,
+    isFree: true,
+    contextLength: 131072,
+    promptUsdPer1M: 0.15,
+    outputUsdPer1M: 0.75,
+    estInrSummary: '₹0 Free BYOK (~₹0.25 paid)',
+  },
+  {
+    value: 'groq:qwen/qwen3.8-27b',
+    slug: 'qwen/qwen3.8-27b',
+    label: 'Groq 2-Step: Whisper + Qwen 3.8 27B',
+    provider: 'groq',
+    role: 'stt_2step',
+    supportsAudio: false,
+    supportsResponseFormat: true,
+    supportsStructuredSchema: true,
+    supportsReasoning: true,
+    isFree: true,
+    contextLength: 131072,
+    promptUsdPer1M: 0.10,
+    outputUsdPer1M: 0.40,
+    estInrSummary: '₹0 Free BYOK (~₹0.20 paid)',
+  },
+  {
+    value: 'groq:openai/gpt-oss-20b',
+    slug: 'openai/gpt-oss-20b',
+    label: 'Groq 2-Step: Whisper + GPT-OSS 20B',
+    provider: 'groq',
+    role: 'stt_2step',
+    supportsAudio: false,
+    supportsResponseFormat: true,
+    supportsStructuredSchema: true,
+    supportsReasoning: true,
+    isFree: true,
+    contextLength: 131072,
+    promptUsdPer1M: 0.075,
+    outputUsdPer1M: 0.30,
+    estInrSummary: '₹0 Free BYOK (~₹0.18 paid)',
+  },
+];
+
+export const STT_ENGINE_OPTIONS: SttEngineOption[] = [
+  ...GROQ_STT_MODELS,
+  {
+    id: 'deepgram:nova-3-medical',
+    provider: 'deepgram',
+    model: 'nova-3-medical',
+    label: 'Deepgram Nova-3 Medical ($200 Free Credit)',
+    freeTierSummary: '$200 free signup credit (~46,000 mins)',
+    supportsKeyterms: true,
+    estUsdPerMin: 0.0043,
+  },
+  {
+    id: 'deepgram:nova-3',
+    provider: 'deepgram',
+    model: 'nova-3',
+    label: 'Deepgram Nova-3 General ($200 Free Credit)',
+    freeTierSummary: '$200 free signup credit (~46,000 mins)',
+    supportsKeyterms: true,
+    estUsdPerMin: 0.0043,
+  },
+  {
+    id: 'assemblyai:universal-2',
+    provider: 'assemblyai',
+    model: 'universal-2',
+    label: 'AssemblyAI Universal-2 ($50 Free Credit)',
+    freeTierSummary: '$50 free signup credit (~13,000 mins)',
+    supportsKeyterms: true,
+    estUsdPerMin: 0.0037,
+  },
+  {
+    id: 'cloudflare:@cf/openai/whisper',
+    provider: 'cloudflare',
+    model: '@cf/openai/whisper',
+    label: 'Cloudflare Proxy: @cf/openai/whisper',
+    freeTierSummary: '10,000 free Neurons/day via your Worker URL',
+    supportsKeyterms: false,
+    estUsdPerMin: 0,
+  },
+  {
+    id: 'cloudflare:@cf/deepgram/nova-3',
+    provider: 'cloudflare',
+    model: '@cf/deepgram/nova-3',
+    label: 'Cloudflare Proxy: @cf/deepgram/nova-3',
+    freeTierSummary: 'Via your Cloudflare Workers AI Proxy URL',
+    supportsKeyterms: true,
+    estUsdPerMin: 0.0043,
+  },
+];
+
+export const CLOUDFLARE_LLM_MODELS: ExternalModelOption[] = [
+  {
+    value: 'cf:@cf/openai/gpt-oss-20b',
+    slug: '@cf/openai/gpt-oss-20b',
+    label: 'Cloudflare Proxy: GPT-OSS 20B',
+    provider: 'cloudflare',
+    role: 'stt_2step',
+    supportsAudio: false,
+    supportsResponseFormat: true,
+    supportsReasoning: true,
+    contextLength: 131072,
+    promptUsdPer1M: 0.20,
+    outputUsdPer1M: 0.30,
+    estInrSummary: 'Free Neurons / ~₹0.05',
+  },
+  {
+    value: 'cf:@cf/meta/llama-4-scout-17b-16e-instruct',
+    slug: '@cf/meta/llama-4-scout-17b-16e-instruct',
+    label: 'Cloudflare Proxy: Llama 4 Scout 17B',
+    provider: 'cloudflare',
+    role: 'stt_2step',
+    supportsAudio: false,
+    supportsResponseFormat: true,
+    supportsReasoning: false,
+    contextLength: 131072,
+    promptUsdPer1M: 0.27,
+    outputUsdPer1M: 0.85,
+    estInrSummary: 'Free Neurons / ~₹0.12',
+  },
+  {
+    value: 'cf:@cf/qwen/qwen3.8-27b',
+    slug: '@cf/qwen/qwen3.8-27b',
+    label: 'Cloudflare Proxy: Qwen 3.8 27B',
+    provider: 'cloudflare',
+    role: 'stt_2step',
+    supportsAudio: false,
+    supportsResponseFormat: true,
+    supportsReasoning: true,
+    contextLength: 131072,
+    promptUsdPer1M: 0.15,
+    outputUsdPer1M: 0.45,
+    estInrSummary: 'Free Neurons / ~₹0.08',
+  },
+];
+
+export const EXTERNAL_MODEL_CATALOG: ExternalModelOption[] = [
+  ...OPENROUTER_NON_GEMINI_MODELS,
+  ...GROQ_LLM_MODELS,
+  ...CLOUDFLARE_LLM_MODELS,
+];
+
+/**
+ * Returns true if the model ID targets a non-Gemini / external provider route
+ * (`openrouter:*`, `groq:*`, `stt:*|fmt:*`, `cf:*`, `external:*`, or an explicit
+ * `org/model` OpenRouter slug). Bare Gemini IDs always return false.
+ */
+export function isExternalModelId(model?: string): boolean {
+  const clean = (model || '').replace(/^models\//, '').trim();
+  if (!clean) return false;
+  if (
+    clean.startsWith('openrouter:') ||
+    clean.startsWith('groq:') ||
+    clean.startsWith('stt:') ||
+    clean.startsWith('cf:') ||
+    clean.startsWith('external:')
+  ) {
+    return true;
+  }
+  return clean.includes('/') && !clean.startsWith('models/');
+}
+
+export function getExternalModelDisplayLabel(modelId: string): string {
+  const clean = (modelId || '').replace(/^models\//, '').trim();
+  if (!clean) return 'External Model';
+  const catalogMatch = EXTERNAL_MODEL_CATALOG.find(
+    (m) => m.value === clean || m.slug === clean || `openrouter:${m.slug}` === clean
+  );
+  if (catalogMatch) return catalogMatch.label;
+
+  if (clean.startsWith('stt:')) {
+    const [sttPart, fmtPart] = clean.split('|');
+    const sttId = sttPart.slice(4);
+    const fmtId = fmtPart?.startsWith('fmt:') ? fmtPart.slice(4) : '';
+    const sttMeta = STT_ENGINE_OPTIONS.find((s) => s.id === sttId);
+    const sttLabel = sttMeta ? sttMeta.label.replace(/\s*\([^)]*\)/g, '') : sttId;
+    const fmtLabel = fmtId ? getExternalModelDisplayLabel(fmtId) : 'Formatter';
+    return `${sttLabel} → ${fmtLabel}`;
+  }
+
+  if (clean.startsWith('openrouter:')) return `OpenRouter (${clean.slice('openrouter:'.length)})`;
+  if (clean.startsWith('groq:')) return `Groq (${clean.slice('groq:'.length)})`;
+  if (clean.startsWith('cf:')) return `Cloudflare (${clean.slice('cf:'.length)})`;
+  if (clean.startsWith('external:')) return clean.slice('external:'.length);
+  return clean;
+}
+
+/**
+ * Builds a Whisper `prompt` string strictly within Groq/OpenAI Whisper's 224-token limit
+ * (~<= 760 chars) using high-yield terms from `RADIOLOGY_CUSTOM_VOCABULARY`.
+ */
+export function buildCappedWhisperPrompt(maxChars = 760): string {
+  const prefix = 'Radiology dictation (S/p, C/o, H/o): ';
+  let out = prefix;
+  for (const term of RADIOLOGY_CUSTOM_VOCABULARY) {
+    const addition = out === prefix ? term : `, ${term}`;
+    if (out.length + addition.length + 1 > maxChars) break;
+    out += addition;
+  }
+  return `${out}.`;
+}
+
+/**
+ * Returns Deepgram Nova-3 `keyterm` entries capped within Nova-3's 500-token limit.
+ */
+export function getDeepgramKeyterms(maxTerms = 75): string[] {
+  return RADIOLOGY_CUSTOM_VOCABULARY.slice(0, Math.max(1, maxTerms));
+}
+
+export function getExternalEstimatedCostPer2MinInr(
+  modelId: string,
+  viaUpi = false
+): { inrPer2Min: number; formattedInr: string; usdPer2Min: number; note: string } {
+  const clean = (modelId || '').replace(/^models\//, '').trim();
+  const meta = EXTERNAL_MODEL_CATALOG.find(
+    (m) => m.value === clean || m.slug === clean || `openrouter:${m.slug}` === clean
+  );
+  if (!meta) {
+    return {
+      inrPer2Min: 0,
+      formattedInr: 'Variable',
+      usdPer2Min: 0,
+      note: 'Custom external model pricing depends on provider rate.',
+    };
+  }
+  if (meta.isFree) {
+    return {
+      inrPer2Min: 0,
+      formattedInr: '₹0',
+      usdPer2Min: 0,
+      note: meta.estInrSummary,
+    };
+  }
+  const audioUsd =
+    typeof meta.audioUsdPerSec === 'number'
+      ? 120 * meta.audioUsdPerSec
+      : ((meta.supportsAudio ? BASELINE_2MIN_AUDIO_TOKENS : 0) * (meta.audioUsdPer1M ?? meta.promptUsdPer1M)) /
+        1_000_000;
+  const textInUsd = (BASELINE_2MIN_PROMPT_TOKENS * meta.promptUsdPer1M) / 1_000_000;
+  const outUsd = (BASELINE_2MIN_OUTPUT_TOKENS * meta.outputUsdPer1M) / 1_000_000;
+  const baseUsd = audioUsd + textInUsd + outUsd;
+  const mult = meta.provider === 'openrouter' && viaUpi ? 1.113 : 1;
+  const usdPer2Min = Math.round(baseUsd * mult * 100000) / 100000;
+  const inrPer2Min = Math.round(usdPer2Min * USD_TO_INR_WITH_GST * 100) / 100;
+  return {
+    inrPer2Min,
+    formattedInr: `₹${inrPer2Min.toFixed(2)}`,
+    usdPer2Min,
+    note: meta.estInrSummary,
+  };
+}
+
 

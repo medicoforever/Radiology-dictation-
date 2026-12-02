@@ -47,7 +47,7 @@ import CustomPromptInput, { DocxTemplateData } from './ui/CustomPromptInput';
 import ImageIcon from './icons/ImageIcon';
 import SparklesIcon from './icons/SparklesIcon';
 import { IdentifiedError } from '../types';
-import { AVAILABLE_MODELS, DEFAULT_SELECTED_MODEL, REPORT_TEMPLATES, ReportTemplate, getModelDisplayLabel } from '../constants';
+import { AVAILABLE_MODELS, DEFAULT_SELECTED_MODEL, REPORT_TEMPLATES, ReportTemplate, getModelDisplayLabel, isSupportedSelectableModel } from '../constants';
 import WarningIcon from './icons/WarningIcon';
 import BrainIcon from './icons/BrainIcon';
 import { autoSaveBatchDictations, SaveResult, BatchFolderInfo, isDriveConnected, subscribeToAuth } from '../services/googleDriveService';
@@ -304,7 +304,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
 
     const handleBatchAutoSync = useCallback((batchId: string, winningModel: string, requestedModel: string) => {
         if (!winningModel || winningModel === requestedModel) return;
-        if (!AVAILABLE_MODELS.some(m => m.value === winningModel)) return;
+        if (!isSupportedSelectableModel(winningModel)) return;
         // Programmatic auto-sync: update only the batch card's model without clearing the failed model's pause pill
         setBatches(prev => prev.map(b => b.id === batchId ? { ...b, selectedModel: winningModel } : b));
         onAutoSyncGlobalModel?.(winningModel, requestedModel);
@@ -454,7 +454,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
             setBatches(prev => prev.map(b => b.id === batchId ? {
                 ...b,
                 findings: mergedFindings,
-                ...(AVAILABLE_MODELS.some(m => m.value === resolvedModel) ? { selectedModel: resolvedModel } : {}),
+                ...(isSupportedSelectableModel(resolvedModel) ? { selectedModel: resolvedModel } : {}),
             } : b));
             if (resolvedModel && resolvedModel !== requested) {
                 handleBatchAutoSync(batchId, resolvedModel, requested);
@@ -774,7 +774,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
 
                     const { audioCount: _, audioBlobs: __, hasCompactedAudio: ___, ...batchFields } = savedBatch;
                     const resolvedSavedModel = resolveApiTargetModel(batchFields.selectedModel);
-                    const sanitizedSelectedModel = AVAILABLE_MODELS.some((m) => m.value === resolvedSavedModel)
+                    const sanitizedSelectedModel = isSupportedSelectableModel(resolvedSavedModel)
                         ? resolvedSavedModel
                         : DEFAULT_SELECTED_MODEL;
 
@@ -1696,7 +1696,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
 
             if (abortController.signal.aborted || batchProcessingIdRef.current[batch.id] !== currentReqId) return;
 
-            const isValidSynced = Boolean(resolvedModel && AVAILABLE_MODELS.some(m => m.value === resolvedModel));
+            const isValidSynced = Boolean(resolvedModel && isSupportedSelectableModel(resolvedModel));
             setBatches(prev => prev.map(b => b.id === batch.id ? {
                 ...b,
                 status: 'complete',
@@ -1849,7 +1849,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
             }
 
             const resolvedJobModel = resolveApiTargetModel(status.model || job.model);
-            const cleanJobModel = AVAILABLE_MODELS.some((m) => m.value === resolvedJobModel)
+            const cleanJobModel = isSupportedSelectableModel(resolvedJobModel)
                 ? resolvedJobModel
                 : DEFAULT_SELECTED_MODEL;
 
@@ -2049,7 +2049,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
 
             if (abortController.signal.aborted || batchProcessingIdRef.current[batchId] !== currentReqId) return;
 
-            const isValidSynced = Boolean(resolvedModel && AVAILABLE_MODELS.some(m => m.value === resolvedModel));
+            const isValidSynced = Boolean(resolvedModel && isSupportedSelectableModel(resolvedModel));
             setBatches(prev => {
                 const updated = prev.map(b => b.id === batchId ? {
                     ...b,
@@ -2110,7 +2110,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
             const res = await sendChatMessageWithFailover(batch.chat, messagePayload, requestedChatModel, undefined, {
                 onRoutingUpdate: (u) => setBatchRouting(batchId, u),
             });
-            const isValidSynced = Boolean(res.activeModel && AVAILABLE_MODELS.some(m => m.value === res.activeModel));
+            const isValidSynced = Boolean(res.activeModel && isSupportedSelectableModel(res.activeModel));
             setBatches(prev => prev.map(b => b.id === batchId ? {
                 ...b,
                 chat: res.activeChat || b.chat,
@@ -2833,7 +2833,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                 const aiGreeting = "I have updated the transcript with your new dictation. How can I help you further?";
                 const updatedChatHistory = [{ author: 'AI' as const, text: `${updatedFindings.join('\n\n')}\n\n${aiGreeting}` }];
 
-                const isValidSynced = Boolean(resolvedModel && AVAILABLE_MODELS.some(m => m.value === resolvedModel));
+                const isValidSynced = Boolean(resolvedModel && isSupportedSelectableModel(resolvedModel));
                 setBatches(prev => {
                     const updated = prev.map(b => b.id === batchId ? { 
                         ...b,
@@ -2952,7 +2952,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                 const aiGreeting = "I have updated the transcript with your new dictation. How can I help you further?";
                 const updatedChatHistory = [{ author: 'AI' as const, text: `${newFindings.join('\n\n')}\n\n${aiGreeting}` }];
     
-                const isValidSynced = Boolean(resolvedModel && AVAILABLE_MODELS.some(m => m.value === resolvedModel));
+                const isValidSynced = Boolean(resolvedModel && isSupportedSelectableModel(resolvedModel));
                 setBatches(prev => prev.map(b => b.id === batchId ? { 
                     ...b, 
                     findings: newFindings,
