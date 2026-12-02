@@ -25,13 +25,6 @@ import {
   isUpiGatewayModelSupported,
   getUpiGatewayUnsupportedModelReason,
 } from '../services/upiGatewayService';
-import {
-  EXTERNAL_PROVIDERS_UPDATED_EVENT,
-  ExternalModelOptionWithStatus,
-  getAllExternalSelectableModels,
-  isExternalModelConfigured,
-} from '../services/externalProviderService';
-import { ModelComparisonModal } from './ModelComparisonModal';
 import type { HelpGuideTab } from './HelpGuideModal';
 import Spinner from './ui/Spinner';
 import PencilIcon from './icons/PencilIcon';
@@ -45,7 +38,7 @@ import ReorderIcon from './icons/ReorderIcon';
 import MergeIcon from './icons/MergeIcon';
 import CustomPromptInput from './ui/CustomPromptInput';
 import { IdentifiedError } from '../types';
-import { AIModelOption, AVAILABLE_MODELS, REPORT_TEMPLATES, ReportTemplate, getModelDisplayLabel, isExternalModelId } from '../constants';
+import { AIModelOption, AVAILABLE_MODELS, REPORT_TEMPLATES, ReportTemplate, getModelDisplayLabel } from '../constants';
 import { splitMultiPatientFindings, joinMultiPatientFindings, PatientReportSegment } from '../services/templateHandling';
 import WarningIcon from './icons/WarningIcon';
 import BrainIcon from './icons/BrainIcon';
@@ -191,15 +184,6 @@ export function useBillingAndGatewayStatus(): BillingAndGatewayStatus {
 }
 
 export function checkMicRecordingAllowed(selectedModel?: string): { allowed: boolean; reason: string } {
-  if (selectedModel && isExternalModelId(selectedModel)) {
-    if (!isExternalModelConfigured(selectedModel)) {
-      return {
-        allowed: false,
-        reason: `${getModelDisplayLabel(selectedModel)} needs its provider API key saved first. Click Billing & API Keys → Non-Gemini / External to connect.`,
-      };
-    }
-    return { allowed: true, reason: '' };
-  }
   if (!isUpiGatewayActive()) {
     return { allowed: true, reason: '' };
   }
@@ -298,13 +282,6 @@ export const BillingMicGuardBanner: React.FC<BillingMicGuardBannerProps> = ({
 }) => {
   const billing = useBillingAndGatewayStatus();
   const { tierMode, paidFlexEnabled, upiConfig, hasUpiKey, isPaidMissingKeys } = billing;
-  const isUsingReadyExternalModel = Boolean(
-    selectedModel && isExternalModelId(selectedModel) && isExternalModelConfigured(selectedModel)
-  );
-
-  if (!isLiveMode && isUsingReadyExternalModel) {
-    return null;
-  }
 
   if (isLiveMode && tierMode === 'upi_gateway') {
     return (
@@ -627,30 +604,9 @@ export const TieredModelOptgroups: React.FC<{
   models?: AIModelOption[];
   isPaidAvailable?: boolean;
 }> = ({ models = AVAILABLE_MODELS }) => {
-  const [externalModels, setExternalModels] = useState<ExternalModelOptionWithStatus[]>(() =>
-    models === AVAILABLE_MODELS ? getAllExternalSelectableModels() : []
-  );
-
-  useEffect(() => {
-    if (models !== AVAILABLE_MODELS) {
-      setExternalModels([]);
-      return;
-    }
-    const sync = () => setExternalModels(getAllExternalSelectableModels());
-    sync();
-    window.addEventListener(EXTERNAL_PROVIDERS_UPDATED_EVENT, sync);
-    window.addEventListener(UPI_GATEWAY_UPDATED_EVENT, sync);
-    return () => {
-      window.removeEventListener(EXTERNAL_PROVIDERS_UPDATED_EVENT, sync);
-      window.removeEventListener(UPI_GATEWAY_UPDATED_EVENT, sync);
-    };
-  }, [models]);
-
   const topModels = models.filter((m) => m.tier === 'top');
   const mediumModels = models.filter((m) => m.tier === 'medium');
   const lowModels = models.filter((m) => m.tier === 'low');
-  const connectedExternal = externalModels.filter((m) => m.connected);
-  const unconnectedExternal = externalModels.filter((m) => !m.connected);
 
   return (
     <>
@@ -677,24 +633,6 @@ export const TieredModelOptgroups: React.FC<{
           {lowModels.map((m) => (
             <option key={m.value} value={m.value}>
               {m.label}
-            </option>
-          ))}
-        </optgroup>
-      )}
-      {connectedExternal.length > 0 && (
-        <optgroup label="Connected Non-Gemini / OpenRouter (Same Prompt)">
-          {connectedExternal.map((m) => (
-            <option key={m.value} value={m.value}>
-              {m.label} · {m.estInrSummary}
-            </option>
-          ))}
-        </optgroup>
-      )}
-      {unconnectedExternal.length > 0 && (
-        <optgroup label="Free / Low-Cost Non-Gemini (Connect Key in Billing)">
-          {unconnectedExternal.map((m) => (
-            <option key={m.value} value={m.value}>
-              🔒 {m.label} ({m.estInrSummary})
             </option>
           ))}
         </optgroup>
@@ -750,7 +688,6 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
   const [selectedIndices, setSelectedIndices] = useState<Set<number>>(new Set<number>());
   const [copyNotification, setCopyNotification] = useState<{ text: string; visible: boolean }>({ text: '', visible: false });
   const [multiSelectMode, setMultiSelectMode] = useState<boolean>(false);
-  const [isCompareModalOpen, setIsCompareModalOpen] = useState<boolean>(false);
   const [activePatientTabIndex, setActivePatientTabIndex] = useState<number | null>(null);
   const [editingPatientIndex, setEditingPatientIndex] = useState<number | null>(null);
   const [copiedPatientId, setCopiedPatientId] = useState<string | null>(null);
@@ -2876,15 +2813,6 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
               </button>
 
               <button
-                type="button"
-                onClick={() => setIsCompareModalOpen(true)}
-                className="flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-3.5 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 transition-colors w-full sm:w-auto flex-shrink-0 shadow-xs cursor-pointer"
-                title="Run Gemini and connected Non-Gemini models side-by-side on this exact audio and prompt"
-              >
-                <span>⚖️ Compare Models</span>
-              </button>
-
-              <button
                 onClick={() => {
                   setExpertNotes(null);
                   setUndoState(findings);
@@ -4587,25 +4515,6 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
           showNotification(`Added ${files.length} text/file item(s) for report changes`);
         }}
         mode="single"
-      />
-      {/* Side-by-Side Same-Prompt Model Comparison Modal */}
-      <ModelComparisonModal
-        isOpen={isCompareModalOpen}
-        onClose={() => setIsCompareModalOpen(false)}
-        audioBlob={audioBlob}
-        currentSelectedModel={selectedModel}
-        customPrompt={customPrompt}
-        customImages={customImages}
-        customDocx={customDocx}
-        onApplyFindings={(newFindings, winningModelId) => {
-          setUndoState(findings);
-          onAllFindingsUpdate(newFindings);
-          if (winningModelId) {
-            onAutoSyncModel?.(winningModelId);
-          }
-          showNotification(`Applied report from ${getModelDisplayLabel(winningModelId)}`);
-        }}
-        onOpenApiKeyModal={onOpenApiKeyModal}
       />
     </div>
   );
