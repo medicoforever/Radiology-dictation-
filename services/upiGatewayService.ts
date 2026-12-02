@@ -278,10 +278,89 @@ export function getUpiGatewayUnsupportedModelReason(
   if (isUpiGatewayModelSupported(model, config)) return null;
   const clean = cleanModelId(model);
   const label = getModelDisplayLabel(clean);
+  if (clean === 'gemini-4-live') {
+    return 'Gemini 4 Live uses the stateful Gemini Live WebSocket API and is only available in Free Mode (₹0) or Paid Google Key mode — switch to Gemini 4 Hydrogen or Gemini 3.8 Flash for OpenRouter (UPI).';
+  }
   const supportedList = getUpiGatewaySupportedModels(config)
     .map((m) => getModelDisplayLabel(m))
     .join(', ');
   return `${label} is not available on OpenRouter (UPI). Choose a supported model (${supportedList}) or switch to Free Mode (₹0) / Paid Google Key in Billing & API Keys.`;
+}
+
+export type RozoCoinbaseUrlConversionResult =
+  | { ok: true; url: string; sessionId: string; convertedFromQr: boolean }
+  | { ok: false; error: string };
+
+/**
+ * Converts a Coinbase Base Pay QR deeplink (`https://wallet.coinbase.com/base-pay?paymentSessionId=paymentSession_...`)
+ * or raw `paymentSession_...` ID into the hosted `https://payments.coinbase.com/payment-sessions/...` URL expected by upi.rozo.ai.
+ */
+export function normalizeRozoCoinbasePaymentUrl(rawInput: string): RozoCoinbaseUrlConversionResult {
+  const trimmed = String(rawInput || '').trim();
+  if (!trimmed) {
+    return {
+      ok: false,
+      error: 'Paste the Coinbase link (payments.coinbase.com/... or wallet.coinbase.com/base-pay?paymentSessionId=...) first.',
+    };
+  }
+
+  const sessionMatch = trimmed.match(/paymentSession_[a-zA-Z0-9_-]+/);
+  if (/^paymentSession_[a-zA-Z0-9_-]+$/i.test(trimmed)) {
+    return {
+      ok: true,
+      url: `https://payments.coinbase.com/payment-sessions/${trimmed}`,
+      sessionId: trimmed,
+      convertedFromQr: true,
+    };
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'payments.coinbase.com') {
+      const id = parsed.pathname.match(/paymentSession_[a-zA-Z0-9_-]+/)?.[0] || '';
+      if (!id) {
+        return {
+          ok: true,
+          url: parsed.toString(),
+          sessionId: '',
+          convertedFromQr: false,
+        };
+      }
+      return {
+        ok: true,
+        url: `https://payments.coinbase.com/payment-sessions/${id}`,
+        sessionId: id,
+        convertedFromQr: false,
+      };
+    }
+
+    const querySessionId = parsed.searchParams.get('paymentSessionId')?.trim() || '';
+    if (querySessionId && /^paymentSession_[a-zA-Z0-9_-]+$/i.test(querySessionId)) {
+      return {
+        ok: true,
+        url: `https://payments.coinbase.com/payment-sessions/${querySessionId}`,
+        sessionId: querySessionId,
+        convertedFromQr: true,
+      };
+    }
+  } catch {
+    // Non-URL input falls through to regex extraction below
+  }
+
+  if (sessionMatch?.[0]) {
+    return {
+      ok: true,
+      url: `https://payments.coinbase.com/payment-sessions/${sessionMatch[0]}`,
+      sessionId: sessionMatch[0],
+      convertedFromQr: true,
+    };
+  }
+
+  return {
+    ok: false,
+    error: 'Could not find a paymentSession_... ID in that link. Copy the browser URL starting with https://payments.coinbase.com/payment-sessions/... or the QR wallet.coinbase.com/base-pay?paymentSessionId=... URL.',
+  };
 }
 
 export function getUpiGatewayAudioLimitationReason(

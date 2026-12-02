@@ -1572,7 +1572,7 @@ function pruneRecentRequests(poolKey: string, now: number): number[] {
   return fresh;
 }
 
-function markApiKeyDispatched(apiKey: string, poolModel: string, now = Date.now()): void {
+export function markApiKeyDispatched(apiKey: string, poolModel: string, now = Date.now()): void {
   const poolKey = getPoolKey(apiKey, poolModel);
   const fresh = pruneRecentRequests(poolKey, now);
   fresh.push(now);
@@ -1580,7 +1580,7 @@ function markApiKeyDispatched(apiKey: string, poolModel: string, now = Date.now(
   keyLastDispatchedAt.set(apiKey, now);
 }
 
-function recordApiKeyFailure(apiKey: string, poolModel: string, err: any, now = Date.now()): void {
+export function recordApiKeyFailure(apiKey: string, poolModel: string, err: any, now = Date.now()): void {
   const status = err?.status ?? err?.code ?? err?.error?.code;
   const msg = extractErrorMessage(err).toLowerCase();
 

@@ -20,6 +20,8 @@ import {
   HelpCircle,
   Mic,
   Zap,
+  Copy,
+  Check,
 } from 'lucide-react';
 import {
   ApiKeyTierMode,
@@ -75,6 +77,7 @@ import {
   isUpiGatewayModelSupported,
   getUpiGatewayUnsupportedModelReason,
   testUpiGatewayConnection,
+  normalizeRozoCoinbasePaymentUrl,
 } from '../services/upiGatewayService';
 import {
   AVAILABLE_MODELS,
@@ -123,6 +126,8 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
   const [upiApiKeyInput, setUpiApiKeyInput] = useState<string>(() => getUpiGatewayConfig().apiKey);
   const [showUpiKeyInput, setShowUpiKeyInput] = useState<boolean>(false);
   const [showOpenRouterSteps, setShowOpenRouterSteps] = useState<boolean>(true);
+  const [rozoQrInput, setRozoQrInput] = useState<string>('');
+  const [copiedRozoUrl, setCopiedRozoUrl] = useState<boolean>(false);
   const [isTestingUpi, setIsTestingUpi] = useState<boolean>(false);
   const [upiTestResult, setUpiTestResult] = useState<UpiGatewayConnectionTestResult | null>(null);
 
@@ -1555,50 +1560,132 @@ export const ApiKeyModal: React.FC<ApiKeyModalProps> = ({
                     <ChevronDown className="w-4 h-4 text-teal-600" />
                   )}
                 </button>
-                {showOpenRouterSteps && (
-                  <ol className="space-y-1.5 text-xs text-slate-700 dark:text-slate-300 pt-1 list-decimal list-inside leading-relaxed">
-                    <li>
-                      Open{' '}
-                      <a
-                        href="https://openrouter.ai"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 font-bold text-blue-600 dark:text-blue-400 underline"
-                      >
-                        openrouter.ai <ExternalLink className="w-3 h-3" />
-                      </a>{' '}
-                      and create/sign in to your account.
-                    </li>
-                    <li>
-                      Go to <strong>Credits → Add Credits</strong>, enter an amount (e.g., <strong>$5</strong>), pick{' '}
-                      <strong>Crypto / Coinbase</strong>, and copy the generated Coinbase top-up link.
-                    </li>
-                    <li>
-                      Open{' '}
-                      <a
-                        href="https://upi.rozo.ai"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 font-bold text-blue-600 dark:text-blue-400 underline"
-                      >
-                        upi.rozo.ai <ExternalLink className="w-3 h-3" />
-                      </a>
-                      , paste that Coinbase link, verify OTP if asked, and pay using <strong>GPay, PhonePe, Paytm, or BHIM UPI</strong>.
-                    </li>
-                    <li>
-                      Once credits arrive in OpenRouter, visit <strong>Settings → Keys → Create API Key</strong> and copy your{' '}
-                      <code className="font-mono">sk-or-v1-...</code> key.
-                    </li>
-                    <li>
-                      Paste the <code className="font-mono">sk-or-v1-...</code> key above, click <strong>Test Connection</strong>, then{' '}
-                      <strong>Save &amp; Activate</strong>.
-                    </li>
-                    <li>
-                      Keep <strong>Silence Trim ON</strong> in the main Settings Bar (keeps files well under{' '}
-                      <strong>14.5 MB</strong>) and pick <strong>Gemini 4 Hydrogen</strong> or <strong>Gemini 3.8 Flash</strong>.
-                    </li>
-                  </ol>
-                )}
+                {showOpenRouterSteps && (() => {
+                  const rozoResult = rozoQrInput.trim()
+                    ? normalizeRozoCoinbasePaymentUrl(rozoQrInput)
+                    : null;
+                  return (
+                    <div className="space-y-3 pt-1">
+                      <ol className="space-y-1.5 text-xs text-slate-700 dark:text-slate-300 list-decimal list-inside leading-relaxed">
+                        <li>
+                          Open{' '}
+                          <a
+                            href="https://openrouter.ai"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 font-bold text-blue-600 dark:text-blue-400 underline"
+                          >
+                            openrouter.ai <ExternalLink className="w-3 h-3" />
+                          </a>{' '}
+                          and create/sign in to your account.
+                        </li>
+                        <li>
+                          Go to <strong>Credits → Buy Credits</strong>, enter an amount (e.g., <strong>$5</strong>), turn ON{' '}
+                          <strong>Use crypto</strong>, and click <strong>Purchase</strong> to open Coinbase Commerce.
+                        </li>
+                        <li>
+                          <strong>Copy the browser URL — do NOT scan the QR code:</strong>{' '}
+                          <code className="font-mono">upi.rozo.ai</code> only accepts the hosted{' '}
+                          <code className="font-mono break-all">https://payments.coinbase.com/payment-sessions/paymentSession_...</code>{' '}
+                          link from the Coinbase checkout page&apos;s address bar. Scanning the QR code copies a mobile{' '}
+                          <code className="font-mono break-all">wallet.coinbase.com/base-pay?paymentSessionId=...</code>{' '}
+                          link which <code className="font-mono">upi.rozo.ai</code> rejects.{' '}
+                          <em>(If you already scanned the QR code, paste it in the converter box below.)</em>
+                        </li>
+                        <li>
+                          Open{' '}
+                          <a
+                            href="https://upi.rozo.ai"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 font-bold text-blue-600 dark:text-blue-400 underline"
+                          >
+                            upi.rozo.ai <ExternalLink className="w-3 h-3" />
+                          </a>
+                          , paste the <code className="font-mono">https://payments.coinbase.com/payment-sessions/...</code>{' '}
+                          link, verify OTP if asked, and pay using <strong>GPay, PhonePe, Paytm, or BHIM UPI</strong>{' '}
+                          <em>(~6% ROZO gateway fee applies)</em>.
+                        </li>
+                        <li>
+                          Once credits arrive in OpenRouter, visit <strong>Settings → Keys → Create API Key</strong> and copy your{' '}
+                          <code className="font-mono">sk-or-v1-...</code> key.
+                        </li>
+                        <li>
+                          Paste the <code className="font-mono">sk-or-v1-...</code> key above, click <strong>Test Connection</strong>, then{' '}
+                          <strong>Save &amp; Activate</strong>.
+                        </li>
+                        <li>
+                          Keep <strong>Silence Trim ON</strong> in the main Settings Bar (keeps files well under{' '}
+                          <strong>14.5 MB</strong>) and pick <strong>Gemini 4 Hydrogen</strong> or <strong>Gemini 3.8 Flash</strong>.
+                        </li>
+                      </ol>
+
+                      {/* Scanned QR Link -> upi.rozo.ai Hosted URL Converter */}
+                      <div className="p-3 rounded-lg bg-white dark:bg-slate-900/70 border border-teal-200 dark:border-teal-800/70 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-bold text-teal-900 dark:text-teal-200">
+                            Scanned the Coinbase QR Code? Convert QR Link → upi.rozo.ai URL
+                          </span>
+                          {rozoQrInput && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRozoQrInput('');
+                                setCopiedRozoUrl(false);
+                              }}
+                              className="text-[10px] font-semibold text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer"
+                            >
+                              Clear
+                            </button>
+                          )}
+                        </div>
+                        <input
+                          type="text"
+                          value={rozoQrInput}
+                          onChange={(e) => {
+                            setRozoQrInput(e.target.value);
+                            setCopiedRozoUrl(false);
+                          }}
+                          placeholder="Paste wallet.coinbase.com/base-pay?paymentSessionId=paymentSession_... or raw paymentSession_... ID"
+                          className="w-full px-2.5 py-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[11px] font-mono text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                        />
+                        {rozoResult ? (
+                          rozoResult.ok ? (
+                            <div className="p-2 rounded-md bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/60 space-y-1.5">
+                              <p className="text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
+                                {rozoResult.convertedFromQr
+                                  ? 'Converted QR link to hosted upi.rozo.ai URL:'
+                                  : 'Valid hosted upi.rozo.ai URL:'}
+                              </p>
+                              <div className="flex items-center gap-1.5">
+                                <code className="flex-1 text-[11px] font-mono break-all text-slate-800 dark:text-slate-100 bg-white/80 dark:bg-slate-900/70 px-2 py-1 rounded border border-emerald-200/70 dark:border-emerald-800/50">
+                                  {rozoResult.url}
+                                </code>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    navigator.clipboard?.writeText(rozoResult.url).then(() => {
+                                      setCopiedRozoUrl(true);
+                                      setTimeout(() => setCopiedRozoUrl(false), 2000);
+                                    }).catch(() => {});
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-bold bg-emerald-600 hover:bg-emerald-700 text-white shrink-0 cursor-pointer"
+                                >
+                                  {copiedRozoUrl ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                                  {copiedRozoUrl ? 'Copied' : 'Copy'}
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <p className="text-[11px] text-rose-700 dark:text-rose-300">
+                              {'error' in rozoResult ? rozoResult.error : 'Invalid Coinbase session link.'}
+                            </p>
+                          )
+                        ) : null}
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* Visual Model Support Matrix (Exact 7 Models) */}

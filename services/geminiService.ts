@@ -246,11 +246,12 @@ export function resolveApiTargetModel(model?: string): string {
   if (!model) return DEFAULT_SELECTED_MODEL;
   const clean = model.replace(/^models\//, '').trim();
   if (!clean) return DEFAULT_SELECTED_MODEL;
-  // Legacy migration & audio-only transcription models that do not support JSON mode / schema reasoning
+  // Legacy migration, audio-only, and WebSocket-only models that do not support REST :generateContent JSON mode
   if (
     clean === 'gemini-3.1-pro-preview' ||
     clean === 'gemini-3.5-transcribe' ||
-    clean === 'gemini-3.5-transcribe-live'
+    clean === 'gemini-3.5-transcribe-live' ||
+    clean === 'gemini-4-live'
   ) {
     return DEFAULT_SELECTED_MODEL;
   }

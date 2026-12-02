@@ -901,14 +901,19 @@ export const HelpGuideModal: React.FC<HelpGuideModalProps> = ({
                       .
                     </li>
                     <li>
-                      Open <strong>Credits → Add Credits</strong>, enter an amount (e.g., <strong>$5</strong>), select <strong>Crypto / Coinbase</strong>, and copy the generated Coinbase top-up link (do not pay on Coinbase directly).
+                      Open <strong>Credits → Buy Credits</strong>, enter an amount (e.g., <strong>$5</strong>), switch ON{' '}
+                      <strong>Use crypto</strong>, and click <strong>Purchase</strong> to open Coinbase Commerce. Copy the{' '}
+                      <code className="font-mono text-[11px]">https://payments.coinbase.com/payment-sessions/...</code>{' '}
+                      URL from your browser address bar — <strong>do NOT scan the QR code</strong>{' '}
+                      (<code className="font-mono text-[11px]">wallet.coinbase.com/base-pay?paymentSessionId=...</code>{' '}
+                      mobile links are rejected by <code className="font-mono text-[11px]">upi.rozo.ai</code>; if you already scanned the QR code, paste it in the QR Converter inside <strong>Billing &amp; API Keys → OpenRouter (UPI)</strong>).
                     </li>
                     <li>
                       Open{' '}
                       <code className="px-1 py-0.5 rounded bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 font-mono text-[11px]">
                         upi.rozo.ai
                       </code>
-                      , paste that Coinbase link, verify OTP if prompted, and pay via <strong>GPay, PhonePe, Paytm, or BHIM UPI</strong>. <em>(~11.3% combined bridge/crypto fee on non-refundable rails + 10% markup on 3.8 Flash; no 50% Flex/Batch.)</em>
+                      , paste that <code className="font-mono text-[11px]">https://payments.coinbase.com/payment-sessions/...</code> link, verify OTP if prompted, and pay via <strong>GPay, PhonePe, Paytm, or BHIM UPI</strong>. <em>(~6% ROZO gateway fee + ~11.3% combined bridge/crypto spread on non-refundable rails + 10% markup on 3.8 Flash; no 50% Flex/Batch.)</em>
                     </li>
                     <li>
                       Once credits appear on OpenRouter, go to <strong>Settings → Keys → Create API Key</strong> and copy your <code className="font-mono text-[11px]">sk-or-v1-...</code> key.
