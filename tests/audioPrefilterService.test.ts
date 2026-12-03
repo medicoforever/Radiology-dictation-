@@ -769,21 +769,11 @@ test('filterAudioInputsForModel combines multi-audio inputs and downloads origin
   }
 });
 
-test('AVAILABLE_MODELS exposes exact 7 REST models and LIVE_DICTATION_MODELS adds gemini-4-live (no 3.1-pro)', () => {
+test('AVAILABLE_MODELS and LIVE_DICTATION_MODELS expose exact 7 selectable models in order (no 3.1-pro)', () => {
   assert.equal(DEFAULT_SELECTED_MODEL, 'gemini-4-hydrogen');
-  const expectedRestOrder = [
+  const expectedOrder = [
     'gemini-4-hydrogen',
     'gemini-3.8-flash',
-    'gemini-robotics-er-2-preview',
-    'gemini-3.6-flash',
-    'gemini-3-flash-preview',
-    'gemini-3.5-flash',
-    'gemini-3.5-flash-lite',
-  ];
-  const expectedLiveOrder = [
-    'gemini-4-hydrogen',
-    'gemini-3.8-flash',
-    'gemini-4-live',
     'gemini-robotics-er-2-preview',
     'gemini-3.6-flash',
     'gemini-3-flash-preview',
@@ -791,15 +781,19 @@ test('AVAILABLE_MODELS exposes exact 7 REST models and LIVE_DICTATION_MODELS add
     'gemini-3.5-flash-lite',
   ];
   assert.equal(AVAILABLE_MODELS.length, 7);
-  assert.equal(LIVE_DICTATION_MODELS.length, 8);
-  assert.deepEqual(AVAILABLE_MODELS.map((m) => m.value), expectedRestOrder);
-  assert.deepEqual(LIVE_DICTATION_MODELS.map((m) => m.value), expectedLiveOrder);
+  assert.equal(LIVE_DICTATION_MODELS.length, 7);
+  assert.deepEqual(AVAILABLE_MODELS.map((m) => m.value), expectedOrder);
+  assert.deepEqual(LIVE_DICTATION_MODELS.map((m) => m.value), expectedOrder);
   assert.equal(
     AVAILABLE_MODELS.some((m) => m.value === 'gemini-3.1-pro-preview' || m.label === 'Gemini 3.1 Pro Preview'),
     false
   );
   assert.equal(
     LIVE_DICTATION_MODELS.some((m) => m.value === 'gemini-3.1-pro-preview' || m.label === 'Gemini 3.1 Pro Preview'),
+    false
+  );
+  assert.equal(
+    LIVE_DICTATION_MODELS.some((m) => m.value === 'gemini-4-live'),
     false
   );
   assert.deepEqual(FREE_TIER_MEDIUM_MODELS, [
@@ -820,8 +814,6 @@ test('AVAILABLE_MODELS exposes exact 7 REST models and LIVE_DICTATION_MODELS add
   assert.equal(AVAILABLE_MODELS[5].quotaBucket, 'gemini-3.6-flash');
   assert.equal(AVAILABLE_MODELS[6].label, 'Gemini 3.5 Flash Lite');
   assert.equal(AVAILABLE_MODELS[6].tier, 'low');
-  assert.equal(LIVE_DICTATION_MODELS[2].label, 'Gemini 4 Live (WebSocket Hybrid)');
-  assert.equal(LIVE_DICTATION_MODELS[2].tier, 'top');
   for (const m of AVAILABLE_MODELS) {
     assert.equal('paidOnly' in m, false);
   }

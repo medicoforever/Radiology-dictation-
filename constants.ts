@@ -82,7 +82,6 @@ export const AVAILABLE_MODELS: AIModelOption[] = [
 export const LIVE_DICTATION_MODELS: AIModelOption[] = [
   { value: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', tier: 'top' },
   { value: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', tier: 'top' },
-  { value: 'gemini-4-live', label: 'Gemini 4 Live (WebSocket Hybrid)', tier: 'top' },
   { value: 'gemini-robotics-er-2-preview', label: 'Gemini Robotics ER-2 Preview', tier: 'medium' },
   { value: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash', tier: 'medium', quotaBucket: 'gemini-3.6-flash' },
   { value: 'gemini-3-flash-preview', label: 'Gemini 3 Flash Preview', tier: 'medium' },

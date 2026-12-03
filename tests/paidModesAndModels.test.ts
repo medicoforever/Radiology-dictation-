@@ -191,23 +191,14 @@ test('exact 7-model invariant, Flex/Batch capability helpers, and 2-min INR cost
   assert.equal(ROUTING_POLICY_LABELS.selected_only.optionLabel, 'Never Switch (Stay on Chosen Model Only)');
 
   assert.equal(AVAILABLE_MODELS.length, 7);
-  assert.equal(LIVE_DICTATION_MODELS.length, 8);
+  assert.equal(LIVE_DICTATION_MODELS.length, 7);
   assert.deepEqual(
     AVAILABLE_MODELS.map((m) => m.value),
     [...EXPECTED_SEVEN_MODELS]
   );
   assert.deepEqual(
     LIVE_DICTATION_MODELS.map((m) => m.value),
-    [
-      'gemini-4-hydrogen',
-      'gemini-3.8-flash',
-      'gemini-4-live',
-      'gemini-robotics-er-2-preview',
-      'gemini-3.6-flash',
-      'gemini-3-flash-preview',
-      'gemini-3.5-flash',
-      'gemini-3.5-flash-lite',
-    ]
+    [...EXPECTED_SEVEN_MODELS]
   );
 
   // Legacy 3.1-pro migration
