@@ -20,6 +20,27 @@ export interface ParsedDocxResult {
   fileSize: number;
 }
 
+const DOCX_HEADING_RUN_STYLE = {
+  font: 'Times New Roman',
+  size: 24,
+  bold: true,
+  color: '000000',
+};
+
+const DOCX_TIMES_12PT_STYLES = {
+  default: {
+    document: {
+      run: {
+        font: 'Times New Roman',
+        size: 24,
+      },
+    },
+    heading1: { run: DOCX_HEADING_RUN_STYLE },
+    heading2: { run: DOCX_HEADING_RUN_STYLE },
+    heading3: { run: DOCX_HEADING_RUN_STYLE },
+  },
+};
+
 export interface ZipEntry {
   name: string;
   data: Uint8Array;
@@ -1074,7 +1095,7 @@ export function findingsToRichHtml(findings: string[]): string {
     // 0. Patient separator (resets per-patient <h1> title tracking)
     if (isPatientHeaderLine(trimmed)) {
       const cleanTitle = trimmed.replace(/^BOLD::/i, '').trim();
-      htmlParts.push(`<h2 style="margin-top: 24px; margin-bottom: 12px; font-size: 14pt; font-weight: bold; border-bottom: 2px solid #3b82f6; padding-bottom: 4px; color: #1d4ed8; font-family: 'Times New Roman', serif;">${escapeHtml(cleanTitle)}</h2>`);
+      htmlParts.push(`<h2 style="margin-top: 24px; margin-bottom: 12px; font-size: 12pt; font-weight: bold; border-bottom: 2px solid #3b82f6; padding-bottom: 4px; color: #1d4ed8; font-family: 'Times New Roman', serif;">${escapeHtml(cleanTitle)}</h2>`);
       isFirst = true;
       sectionStartIdx = idx + 1;
       continue;
@@ -1087,7 +1108,7 @@ export function findingsToRichHtml(findings: string[]): string {
         const titleText = matchGlued[1].trim().replace(/^BOLD::/i, '').replace(/[*_]+$/g, '').trim();
         let profText = matchGlued[2].trim().replace(/^BOLD::/i, '').trim();
         profText = profText ? cleanClinicalProfileText(`Clinical Profile: ${profText}`) : '';
-        htmlParts.push(`<h1 style="margin-bottom: 14px; font-size: 16pt; font-weight: bold; text-align: center; text-decoration: underline; color: #0f172a; font-family: 'Times New Roman', serif; text-transform: uppercase;">${escapeHtml(titleText)}</h1>`);
+        htmlParts.push(`<h1 style="margin-bottom: 14px; font-size: 12pt; font-weight: bold; text-align: center; text-decoration: underline; color: #0f172a; font-family: 'Times New Roman', serif; text-transform: uppercase;">${escapeHtml(titleText)}</h1>`);
         const profStyle = parseClinicalProfileStyle(profText || 'Clinical Profile: Routine evaluation.');
         htmlParts.push(`<p class="clinical-profile" style="margin-bottom: 14px; color: #334155; font-family: 'Times New Roman', serif; font-size: 12pt;">${clinicalProfileStyleToHtml(profStyle).replace(/^<p[^>]*>|<\/p>$/g, '')}</p>`);
         isFirst = false;
@@ -1150,7 +1171,7 @@ export function findingsToRichHtml(findings: string[]): string {
     // 6. Patient separator fallback
     if (trimmed.startsWith('BOLD::--- PATIENT') || trimmed.startsWith('--- PATIENT')) {
       const cleanTitle = trimmed.replace('BOLD::', '').trim();
-      htmlParts.push(`<h2 style="margin-top: 24px; margin-bottom: 12px; font-size: 14pt; font-weight: bold; border-bottom: 2px solid #3b82f6; padding-bottom: 4px; color: #1d4ed8; font-family: 'Times New Roman', serif;">${escapeHtml(cleanTitle)}</h2>`);
+      htmlParts.push(`<h2 style="margin-top: 24px; margin-bottom: 12px; font-size: 12pt; font-weight: bold; border-bottom: 2px solid #3b82f6; padding-bottom: 4px; color: #1d4ed8; font-family: 'Times New Roman', serif;">${escapeHtml(cleanTitle)}</h2>`);
       isFirst = true;
       sectionStartIdx = idx + 1;
       continue;
@@ -1162,14 +1183,14 @@ export function findingsToRichHtml(findings: string[]): string {
         .replace(/^BOLD::/i, '')
         .replace(/\s*clinical\s*(profile|history)\s*:?.*$/i, '')
         .trim();
-      htmlParts.push(`<h1 style="margin-bottom: 14px; font-size: 16pt; font-weight: bold; text-align: center; text-decoration: underline; color: #0f172a; font-family: 'Times New Roman', serif; text-transform: uppercase;">${escapeHtml(cleanTitle)}</h1>`);
+      htmlParts.push(`<h1 style="margin-bottom: 14px; font-size: 12pt; font-weight: bold; text-align: center; text-decoration: underline; color: #0f172a; font-family: 'Times New Roman', serif; text-transform: uppercase;">${escapeHtml(cleanTitle)}</h1>`);
       isFirst = false;
       continue;
     }
 
     // 8. Anatomical Subheadings (C.T. SCAN OF BRAIN, C.T. SCAN OF CHEST, etc.)
     if (/^(?:C\.?T\.?\s*SCAN\s+OF|CT\s+SCAN\s+OF|MRI\s+OF|ULTRASOUND\s+OF|USG\s+OF|X-?RAY\s+OF)\s+[A-Z\s\(\)\-\/\&]+$/i.test(trimmed)) {
-      htmlParts.push(`<h2 style="margin-top: 20px; margin-bottom: 10px; font-size: 13pt; font-weight: bold; text-align: center; text-decoration: underline; color: #0f172a; font-family: 'Times New Roman', serif;">${escapeHtml(trimmed)}</h2>`);
+      htmlParts.push(`<h2 style="margin-top: 20px; margin-bottom: 10px; font-size: 12pt; font-weight: bold; text-align: center; text-decoration: underline; color: #0f172a; font-family: 'Times New Roman', serif;">${escapeHtml(trimmed)}</h2>`);
       isFirst = false;
       continue;
     }
@@ -1278,7 +1299,7 @@ export function generateRtfDocument(htmlOrText: string, title = 'Radiology Repor
             .replace(/^BOLD::/i, '')
             .replace(/\s*clinical\s*(profile|history)\s*:?.*$/i, '')
             .trim();
-          paragraphs.push(`\\pard\\qc\\sa180\\sb60\\b\\ul\\fs28 ${escapeRtf(text)}\\ul0\\b0\\par`);
+          paragraphs.push(`\\pard\\qc\\sa180\\sb60\\b\\ul\\fs24 ${escapeRtf(text)}\\ul0\\b0\\par`);
           return;
         }
 
@@ -1404,7 +1425,7 @@ export function generateRtfDocument(htmlOrText: string, title = 'Radiology Repor
     }
 
     if (!seenH1 && cleanTitle) {
-      paragraphs.unshift(`\\pard\\qc\\sa180\\sb60\\b\\ul\\fs28 ${escapeRtf(cleanTitle)}\\ul0\\b0\\par`);
+      paragraphs.unshift(`\\pard\\qc\\sa180\\sb60\\b\\ul\\fs24 ${escapeRtf(cleanTitle)}\\ul0\\b0\\par`);
     }
   } else {
     // Non-DOM fallback
@@ -1415,7 +1436,7 @@ export function generateRtfDocument(htmlOrText: string, title = 'Radiology Repor
         paragraphs.push(`\\pard\\sa60\\sb140\\sl276\\slmult1\\b\\fs24 ${escapeRtf(line)}\\b0\\par`);
       } else if (idx === 0 || isReportTitle(line, idx, lines)) {
         const cleanH1 = line.replace(/\s*clinical\s*(profile|history)\s*:?.*$/i, '').trim();
-        paragraphs.push(`\\pard\\qc\\sa180\\sb60\\b\\ul\\fs28 ${escapeRtf(cleanH1)}\\ul0\\b0\\par`);
+        paragraphs.push(`\\pard\\qc\\sa180\\sb60\\b\\ul\\fs24 ${escapeRtf(cleanH1)}\\ul0\\b0\\par`);
       } else if (/^\*?\s*clinical\s*(profile|history):/i.test(line)) {
         const cleanProf = cleanClinicalProfileText(line);
         paragraphs.push(`\\pard\\sa40\\sb0\\sl240\\slmult1\\i\\fs24 ${escapeRtf(cleanProf)}\\i0\\par`);
@@ -1473,8 +1494,8 @@ export function generateWordHtmlDoc(bodyHtml: string, title = 'Radiology Report'
     line-height: normal;
     color: #111827;
   }
-  h1 { font-size: 16pt; font-weight: bold; text-align: center; margin-bottom: 12pt; text-decoration: underline; }
-  h2 { font-size: 13pt; font-weight: bold; margin-top: 14pt; margin-bottom: 6pt; color: #1e40af; border-bottom: 1pt solid #cbd5e1; }
+  h1 { font-size: 12pt; font-weight: bold; text-align: center; margin-bottom: 12pt; text-decoration: underline; }
+  h2 { font-size: 12pt; font-weight: bold; margin-top: 14pt; margin-bottom: 6pt; color: #1e40af; border-bottom: 1pt solid #cbd5e1; }
   h3 { font-size: 12pt; font-weight: bold; margin-top: 12pt; margin-bottom: 4pt; }
   p { margin: 0; margin-top: 0; margin-bottom: 0; padding: 0; line-height: normal; mso-para-margin: 0; }
   strong { font-weight: bold; }
@@ -1564,7 +1585,7 @@ function parseMarkdownRuns(text: string): TextRun[] {
       );
     }
   }
-  return runs.length > 0 ? runs : [new TextRun({ text, font: 'Times New Roman', size: 22 })];
+  return runs.length > 0 ? runs : [new TextRun({ text, font: 'Times New Roman', size: 24 })];
 }
 
 /**
@@ -1589,7 +1610,7 @@ export async function generateDocxFromMarkdown(markdown: string, title = 'Expert
           new TextRun({
             text: cleanTitle,
             bold: true,
-            size: 32,
+            size: 24,
             font: 'Times New Roman',
             color: '0F172A',
           }),
@@ -1692,6 +1713,7 @@ export async function generateDocxFromMarkdown(markdown: string, title = 'Expert
   }
 
   const documentDoc = new Document({
+    styles: DOCX_TIMES_12PT_STYLES,
     sections: [
       {
         properties: {
@@ -1742,7 +1764,7 @@ export async function generateDocxFromHtml(html: string, title = 'Radiology Repo
           new TextRun({
             text: cleanTitle,
             bold: true,
-            size: 32,
+            size: 24,
             font: 'Times New Roman',
             color: '0F172A',
           }),
@@ -1861,7 +1883,7 @@ export async function generateDocxFromHtml(html: string, title = 'Radiology Repo
             new TextRun({
               text: rawText,
               bold: true,
-              size: 32,
+              size: 24,
               font: 'Times New Roman',
               color: '0F172A',
             }),
@@ -2018,6 +2040,7 @@ export async function generateDocxFromHtml(html: string, title = 'Radiology Repo
   }
 
   const documentDoc = new Document({
+    styles: DOCX_TIMES_12PT_STYLES,
     sections: [
       {
         properties: {
@@ -2074,7 +2097,7 @@ export async function generateDocxFromFindings(findings: string[], title = 'Radi
                 text: scanTitle,
                 bold: true,
                 underline: {},
-                size: 32,
+                size: 24,
                 font: 'Times New Roman',
                 color: '0F172A',
               }),
@@ -2119,7 +2142,7 @@ export async function generateDocxFromFindings(findings: string[], title = 'Radi
               text: examName,
               bold: true,
               underline: {},
-              size: 32,
+              size: 24,
               font: 'Times New Roman',
               color: '0F172A',
             }),
@@ -2235,7 +2258,7 @@ export async function generateDocxFromFindings(findings: string[], title = 'Radi
               text: cleanPatient,
               bold: true,
               font: 'Times New Roman',
-              size: 26,
+              size: 24,
               color: '1D4ED8',
             }),
           ],
@@ -2279,6 +2302,7 @@ export async function generateDocxFromFindings(findings: string[], title = 'Radi
   }
 
   const documentDoc = new Document({
+    styles: DOCX_TIMES_12PT_STYLES,
     sections: [
       {
         properties: {

@@ -17,7 +17,22 @@ import {
   splitMultiPatientFindings,
   joinMultiPatientFindings,
 } from '../services/templateHandling';
-import { findingsToRichHtml, generateRtfDocument, isReportTitle } from '../services/docxService';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  findingsToRichHtml,
+  findingsToStandardHtml,
+  generateRtfDocument,
+  generateWordHtmlDoc,
+  isReportTitle,
+  parseZip,
+} from '../services/docxService';
+import { normalizeDocxXmlPart } from '../services/docxAstService';
+import {
+  getSavedCustomInstructions,
+  syncSavedCustomInstructions,
+  isTemplateAttachmentPrompt,
+} from '../services/storageService';
 import { executeAutonomousPlan } from '../services/autonomousAgentService';
 import { resetApiKeyHealthState, setUserApiKeys } from '../services/apiKeyService';
 import { REPORT_TEMPLATES } from '../constants';
@@ -693,5 +708,114 @@ test('processAudio propagates winningModel when spoken template merge fails over
     resetApiKeyHealthState();
     (globalThis as any).window = prevWindow;
     globalThis.fetch = prevFetch;
+  }
+});
+
+test('templatesData.json and built-in templates contain zero branding and zero oversized (>24) heading XML sizes', async () => {
+  for (const tpl of REPORT_TEMPLATES) {
+    assert.equal(/branding/i.test(tpl.name), false, `Found in name of ${tpl.id}`);
+    assert.equal(/branding/i.test(tpl.content || ''), false, `Found in content of ${tpl.id}`);
+    assert.equal(/branding/i.test(tpl.skillPrompt || ''), false, `Found in skillPrompt of ${tpl.id}`);
+    assert.equal(
+      (tpl.lines || []).some((line) => /branding/i.test(line)),
+      false,
+      `Found in lines of ${tpl.id}`
+    );
+  }
+
+  const jsonPath = path.resolve(process.cwd(), 'public/templatesData.json');
+  const rawJson = JSON.parse(fs.readFileSync(jsonPath, 'utf-8')) as Array<Record<string, any>>;
+  assert.ok(rawJson.length > 0);
+
+  const decoder = new TextDecoder();
+  for (const tpl of rawJson) {
+    for (const key of ['title', 'content', 'skillPrompt', 'category', 'modality']) {
+      if (typeof tpl[key] === 'string') {
+        assert.equal(/branding/i.test(tpl[key]), false, `Found in ${tpl.id}.${key}`);
+      }
+    }
+    if (Array.isArray(tpl.lines)) {
+      for (const line of tpl.lines) {
+        assert.equal(/branding/i.test(String(line)), false, `Found in ${tpl.id}.lines`);
+      }
+    }
+    if (typeof tpl.docxBase64 === 'string' && tpl.docxBase64) {
+      const bytes = Uint8Array.from(Buffer.from(tpl.docxBase64, 'base64'));
+      const entries = await parseZip(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+      for (const [entryName, entry] of entries.entries()) {
+        if (!entryName.endsWith('.xml')) continue;
+        const xml = decoder.decode(entry.data);
+        assert.equal(/branding/i.test(xml), false, `Found in ${tpl.id} -> ${entryName}`);
+        if (entryName === 'word/document.xml' || entryName === 'word/styles.xml') {
+          const oversized = [...xml.matchAll(/<w:sz(?:Cs)?\b[^>]*\bw:val=["'](\d+)["']/gi)]
+            .map((m) => parseInt(m[1], 10))
+            .filter((val) => val > 24);
+          assert.deepEqual(oversized, [], `Oversized heading font (>24 half-pts) in ${tpl.id} -> ${entryName}`);
+        }
+      }
+    }
+  }
+});
+
+test('HTML, RTF, and DOCX AST heading formatters standardize headings to Times New Roman 12pt and sanitize legacy runs', () => {
+  const sampleFindings = [
+    'MRI BRAIN PLAIN',
+    '*Clinical Profile:* Headache.',
+    'Normal cerebral parenchyma.',
+    'IMPRESSION:###No acute intracranial abnormality.',
+  ];
+  const { html: standardHtml } = findingsToStandardHtml(sampleFindings);
+  assert.match(standardHtml, /font-size:\s*12pt/i);
+  assert.doesNotMatch(standardHtml, /font-size:\s*(13|14|16)pt/i);
+
+  const wordHtml = generateWordHtmlDoc(standardHtml, 'MRI BRAIN PLAIN');
+  assert.match(wordHtml, /h1\s*\{[^}]*font-size:\s*12pt/i);
+  assert.match(wordHtml, /h2\s*\{[^}]*font-size:\s*12pt/i);
+  assert.doesNotMatch(wordHtml, /h1\s*\{[^}]*font-size:\s*16pt/i);
+
+  const rtf = generateRtfDocument(standardHtml, 'MRI BRAIN PLAIN');
+  assert.match(rtf, /\\fs24 /);
+  assert.doesNotMatch(rtf, /\\fs28 /);
+
+  const dirtyXml =
+    '<w:p><w:r><w:rPr><w:rFonts w:asciiTheme="minorHAnsi" w:hAnsiTheme="minorHAnsi"/><w:sz w:val="32"/><w:szCs w:val="28"/></w:rPr><w:t>Stroke Code Proforma</w:t></w:r></w:p>';
+  const cleanedXml = normalizeDocxXmlPart(dirtyXml, true);
+  assert.equal(/branding/i.test(cleanedXml), false);
+  assert.match(cleanedXml, /<w:t>Stroke Code Proforma<\/w:t>/);
+  assert.match(cleanedXml, /<w:sz w:val="24"\/>/);
+  assert.match(cleanedXml, /<w:szCs w:val="24"\/>/);
+  assert.match(cleanedXml, /Times New Roman/);
+});
+
+test('custom instruction persistence saves freehand prompts across resets, skips template tags, and clears when emptied', () => {
+  const store = new Map<string, string>();
+  const prevWindow = (globalThis as any).window;
+  (globalThis as any).window = {
+    localStorage: {
+      getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
+      setItem: (k: string, v: string) => { store.set(k, String(v)); },
+      removeItem: (k: string) => { store.delete(k); },
+      get length() { return store.size; },
+      key: (i: number) => Array.from(store.keys())[i] ?? null,
+    },
+  };
+
+  try {
+    assert.equal(getSavedCustomInstructions(), '');
+
+    syncSavedCustomInstructions('Always list impression points concisely');
+    assert.equal(getSavedCustomInstructions(), 'Always list impression points concisely');
+
+    assert.equal(isTemplateAttachmentPrompt('[TEMPLATE_ID: 12] Use template'), true);
+    syncSavedCustomInstructions('[TEMPLATE_ID: 12] Use template');
+    assert.equal(getSavedCustomInstructions(), 'Always list impression points concisely');
+
+    syncSavedCustomInstructions('Updated rule: report sizes in mm');
+    assert.equal(getSavedCustomInstructions(), 'Updated rule: report sizes in mm');
+
+    syncSavedCustomInstructions('');
+    assert.equal(getSavedCustomInstructions(), '');
+  } finally {
+    (globalThis as any).window = prevWindow;
   }
 });

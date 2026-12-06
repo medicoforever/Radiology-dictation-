@@ -18,7 +18,7 @@ import {
     isUpiGatewayModelSupported,
     getUpiGatewayUnsupportedModelReason,
 } from '../services/upiGatewayService';
-import { safeLocalStorage } from '../services/storageService';
+import { safeLocalStorage, getSavedCustomInstructions, syncSavedCustomInstructions } from '../services/storageService';
 import { getIncompleteLiveAudioSessions, recoverLiveSessionAudioAsBlob, clearSessionAudioCache } from '../services/audioCacheService';
 import { triggerAudioDownload } from '../services/audioMerger';
 
@@ -60,7 +60,11 @@ const LiveDictation: React.FC<LiveDictationProps> = ({
     const billingStatus = useBillingAndGatewayStatus();
     const [liveGuardError, setLiveGuardError] = useState<string | null>(null);
     const [findings, setFindings] = useState<string[]>([]);
-    const [customPrompt, setCustomPrompt] = useState('');
+    const [customPrompt, setCustomPrompt] = useState(() => getSavedCustomInstructions());
+    const handleLiveCustomPromptChange = useCallback((nextPrompt: string) => {
+        setCustomPrompt(nextPrompt);
+        syncSavedCustomInstructions(nextPrompt);
+    }, []);
     const [customImages, setCustomImages] = useState<Array<{ data: string; mimeType: string }>>([]);
     const [customDocx, setCustomDocx] = useState<DocxTemplateData | null>(null);
     const [selectedModel, setSelectedModel] = useState<string>(() => {
@@ -424,7 +428,7 @@ const LiveDictation: React.FC<LiveDictationProps> = ({
                 <div className="w-full max-w-md mb-6">
                    <CustomPromptInput 
                         prompt={customPrompt} 
-                        onPromptChange={setCustomPrompt}
+                        onPromptChange={handleLiveCustomPromptChange}
                         images={customImages}
                         onImagesChange={setCustomImages}
                         customDocx={customDocx}
@@ -490,7 +494,7 @@ const LiveDictation: React.FC<LiveDictationProps> = ({
             onPauseLive={pauseSession}
             onResumeLive={resumeSession}
             customPrompt={customPrompt}
-            onCustomPromptChange={setCustomPrompt}
+            onCustomPromptChange={handleLiveCustomPromptChange}
             customImages={customImages}
             onCustomImagesChange={setCustomImages}
             customDocx={customDocx}

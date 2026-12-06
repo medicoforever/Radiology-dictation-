@@ -192,6 +192,47 @@ export async function buildDocumentAstFromDocx(docxBase64: string): Promise<{
   };
 }
 
+const LEGACY_HOSPITAL_BRANDING_REPLACEMENTS: Array<[RegExp, string]> = [
+  [/\s*-\s*Department of Radiodiganosis/gi, 'Department of Radiodiagnosis'],
+  [/\s*-\s*Department of Radiodiagnosis/gi, 'Department of Radiodiagnosis'],
+  [/\s+Stroke Code Proforma/gi, 'Stroke Code Proforma'],
+  [/CIN\s*:\s*A0000000000000000\s*/gi, ''],
+  [/E-mail\s*:\s*contact@examplehospital\.com\s*/gi, ''],
+  [/Website:\s*www\.examplehospital\.com\s*/gi, ''],
+  [/contact@examplehospital\.com/gi, ''],
+  [/www\.examplehospital\.com/gi, ''],
+  [/\bbranding\b\s*[-:]?\s*/gi, ''],
+];
+
+/**
+ * Strips any legacy branding text from XML runs and caps oversized
+ * heading/style font sizes (> 24 half-points = 12pt) to Times New Roman 12pt.
+ */
+export function normalizeDocxXmlPart(xml: string, normalizeFontSizes = false): string {
+  let out = xml.replace(/(<w:t\b[^>]*>)([^<]*)(<\/w:t>)/gi, (_full, open, text, close) => {
+    let cleaned = text;
+    for (const [pattern, replacement] of LEGACY_HOSPITAL_BRANDING_REPLACEMENTS) {
+      cleaned = cleaned.replace(pattern, replacement);
+    }
+    return `${open}${cleaned}${close}`;
+  });
+
+  if (normalizeFontSizes) {
+    out = out.replace(/(<w:sz(?:Cs)?\b[^>]*\bw:val=["'])(\d+)(["'][^>]*\/?>)/gi, (_full, prefix, rawVal, suffix) => {
+      const val = parseInt(rawVal, 10);
+      return Number.isFinite(val) && val > 24 ? `${prefix}24${suffix}` : `${prefix}${rawVal}${suffix}`;
+    });
+    out = out.replace(/<w:rFonts\b([^>]*?)\s*\/>/gi, (full, attrs) => {
+      if (/(majorHAnsi|minorHAnsi|Calibri|Cambria|Arial)/i.test(attrs)) {
+        return '<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/>';
+      }
+      return full;
+    });
+  }
+
+  return out;
+}
+
 /**
  * Applies targeted AST mutations surgically in-place to the XML DOM without altering any style properties.
  */
@@ -776,13 +817,18 @@ export async function applyAstMutationsToDocx(
 
   // 3. Serialize modified DOM back into DOCX zip
   const serializer = new XMLSerializer();
-  const modifiedDocXml = serializer.serializeToString(xmlDoc);
+  const modifiedDocXml = normalizeDocxXmlPart(serializer.serializeToString(xmlDoc), true);
 
   const updatedEntries = new Map<string, Uint8Array>();
   for (const [name, entry] of zipEntries) {
     if (name === 'word/document.xml') {
       const updatedBytes = new TextEncoder().encode(modifiedDocXml);
       updatedEntries.set(name, updatedBytes);
+    } else if (name === 'word/styles.xml' || /^word\/(header|footer)\d*\.xml$/i.test(name)) {
+      const rawXml = new TextDecoder().decode(entry.data);
+      const shouldNormalizeFonts = name === 'word/styles.xml';
+      const normalizedXml = normalizeDocxXmlPart(rawXml, shouldNormalizeFonts);
+      updatedEntries.set(name, new TextEncoder().encode(normalizedXml));
     } else {
       updatedEntries.set(name, entry.data);
     }

@@ -84,7 +84,7 @@ import MacrosAndDictionaryModal from './components/MacrosAndDictionaryModal';
 import { subscribeToMacroDictionary, syncMacrosWithGoogleDrive, expandMacrosInFindings } from './services/macroDictionaryService';
 import { FloatingNewDictationButton } from './components/FloatingNewDictationButton';
 import ErrorBoundary from './components/ErrorBoundary';
-import { safeLocalStorage, getTabId, markTabActive, isTabHeartbeatAlive, getSingleModeStorageKey, getSingleModeAudioKey, getSingleModeCompactedAudioKey, getBatchModeStorageKey } from './services/storageService';
+import { safeLocalStorage, getTabId, markTabActive, isTabHeartbeatAlive, getSingleModeStorageKey, getSingleModeAudioKey, getSingleModeCompactedAudioKey, getBatchModeStorageKey, getSavedCustomInstructions, syncSavedCustomInstructions } from './services/storageService';
 import {
   classifyBlobForPrefilter,
   filterAudioInputsForModel,
@@ -227,7 +227,11 @@ const App: React.FC = () => {
   });
   const selectedModelRef = useRef<string>(selectedModel);
   selectedModelRef.current = selectedModel;
-  const [customPrompt, setCustomPrompt] = useState<string>('');
+  const [customPrompt, setCustomPrompt] = useState<string>(() => getUpcomingTemplate()?.promptText || getSavedCustomInstructions());
+  const updateCustomPromptAndPersist = useCallback((nextPrompt: string) => {
+    setCustomPrompt(nextPrompt);
+    syncSavedCustomInstructions(nextPrompt);
+  }, []);
   const [customImages, setCustomImages] = useState<Array<{ data: string; mimeType: string }>>([]);
   const [customDocx, setCustomDocx] = useState<DocxTemplateData | null>(null);
   const [singleExtraFiles, setSingleExtraFiles] = useState<File[]>([]);
@@ -280,9 +284,10 @@ const App: React.FC = () => {
         setConcurrentCustomPrompt(config.promptText);
         setConcurrentCustomDocx(config.docxData || null);
       } else {
-        setCustomPrompt('');
+        const savedCustom = getSavedCustomInstructions();
+        setCustomPrompt(savedCustom);
         setCustomDocx(null);
-        setConcurrentCustomPrompt('');
+        setConcurrentCustomPrompt(savedCustom);
         setConcurrentCustomDocx(null);
       }
     });
@@ -608,7 +613,11 @@ const App: React.FC = () => {
     }
   }, [mode]);
 
-  const [concurrentCustomPrompt, setConcurrentCustomPrompt] = useState<string>(() => getUpcomingTemplate()?.promptText || '');
+  const [concurrentCustomPrompt, setConcurrentCustomPrompt] = useState<string>(() => getUpcomingTemplate()?.promptText || getSavedCustomInstructions());
+  const updateConcurrentCustomPromptAndPersist = useCallback((nextPrompt: string) => {
+    setConcurrentCustomPrompt(nextPrompt);
+    syncSavedCustomInstructions(nextPrompt);
+  }, []);
   const concurrentCustomPromptRef = useRef<string>(concurrentCustomPrompt);
   concurrentCustomPromptRef.current = concurrentCustomPrompt;
 
@@ -622,7 +631,7 @@ const App: React.FC = () => {
 
   const resetConcurrentCustomConfig = useCallback(() => {
     const up = getUpcomingTemplate();
-    setConcurrentCustomPrompt(up ? up.promptText : '');
+    setConcurrentCustomPrompt(up ? up.promptText : getSavedCustomInstructions());
     setConcurrentCustomDocx(up ? (up.docxData || null) : null);
     setConcurrentCustomImages([]);
   }, []);
@@ -2690,7 +2699,7 @@ const App: React.FC = () => {
       setCustomPrompt(currentUpcoming.promptText);
       setCustomDocx(currentUpcoming.docxData || null);
     } else {
-      setCustomPrompt('');
+      setCustomPrompt(getSavedCustomInstructions());
       setCustomDocx(null);
     }
     setCustomImages([]);
@@ -2882,7 +2891,7 @@ const App: React.FC = () => {
              )}
              <CustomPromptInput
                 prompt={customPrompt}
-                onPromptChange={setCustomPrompt}
+                onPromptChange={updateCustomPromptAndPersist}
                 images={customImages}
                 onImagesChange={setCustomImages}
                 customDocx={customDocx}
@@ -2901,7 +2910,7 @@ const App: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => {
-                    setCustomPrompt('');
+                    setCustomPrompt(getSavedCustomInstructions());
                     setCustomDocx(null);
                     setCustomImages([]);
                     clearUpcomingTemplate();
@@ -3340,7 +3349,7 @@ const App: React.FC = () => {
                         <CustomPromptInput
                           key={`concurrent-prompt-${activeConcurrentBatchesCount}-${queuedAudiosCount}`}
                           prompt={concurrentCustomPrompt}
-                          onPromptChange={setConcurrentCustomPrompt}
+                          onPromptChange={updateConcurrentCustomPromptAndPersist}
                           images={concurrentCustomImages}
                           onImagesChange={setConcurrentCustomImages}
                           customDocx={concurrentCustomDocx}
@@ -3359,7 +3368,7 @@ const App: React.FC = () => {
                             <button
                               type="button"
                               onClick={() => {
-                                setConcurrentCustomPrompt('');
+                                setConcurrentCustomPrompt(getSavedCustomInstructions());
                                 setConcurrentCustomDocx(null);
                                 setConcurrentCustomImages([]);
                               }}
@@ -3553,7 +3562,7 @@ const App: React.FC = () => {
             onContinueDictation={handleContinueDictation}
             onAudioBlobUpdate={handleAudioBlobUpdate}
             customPrompt={customPrompt}
-            onCustomPromptChange={setCustomPrompt}
+            onCustomPromptChange={updateCustomPromptAndPersist}
             customImages={customImages}
             onCustomImagesChange={setCustomImages}
             customDocx={customDocx}
@@ -3681,7 +3690,7 @@ const App: React.FC = () => {
                 </div>
                 <CustomPromptInput
                   prompt={concurrentCustomPrompt}
-                  onPromptChange={setConcurrentCustomPrompt}
+                  onPromptChange={updateConcurrentCustomPromptAndPersist}
                   images={concurrentCustomImages}
                   onImagesChange={setConcurrentCustomImages}
                   customDocx={concurrentCustomDocx}
@@ -3700,7 +3709,7 @@ const App: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => {
-                        setConcurrentCustomPrompt('');
+                        setConcurrentCustomPrompt(getSavedCustomInstructions());
                         setConcurrentCustomDocx(null);
                         setConcurrentCustomImages([]);
                       }}
@@ -4652,7 +4661,7 @@ const App: React.FC = () => {
               type="button"
               onClick={() => {
                 clearUpcomingTemplate();
-                setCustomPrompt('');
+                setCustomPrompt(getSavedCustomInstructions());
                 setCustomDocx(null);
               }}
               className="shrink-0 flex items-center gap-1 text-xs font-bold text-emerald-800 dark:text-emerald-200 bg-emerald-100 hover:bg-emerald-200 dark:bg-emerald-900/60 dark:hover:bg-emerald-800/80 px-2.5 py-1.5 rounded-lg border border-emerald-300 dark:border-emerald-700 transition-colors cursor-pointer"

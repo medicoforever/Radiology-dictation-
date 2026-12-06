@@ -429,3 +429,35 @@ export const safeLocalStorage = {
     }
   }
 };
+
+export const SAVED_CUSTOM_INSTRUCTIONS_KEY = 'raddoc_saved_custom_instructions';
+
+/**
+ * Returns true when a prompt string represents an auto-generated template attachment
+ * rather than user-authored freehand custom instructions.
+ */
+export function isTemplateAttachmentPrompt(prompt: string): boolean {
+  const trimmed = (prompt || '').trim();
+  return /^\[TEMPLATE_ID:/i.test(trimmed) || /^Use the attached DOCX report template \(/i.test(trimmed);
+}
+
+/**
+ * Reads the persisted custom instruction string so it survives reloads and new dictations
+ * until the user explicitly changes or empties the box.
+ */
+export function getSavedCustomInstructions(): string {
+  return safeLocalStorage.getRaw(SAVED_CUSTOM_INSTRUCTIONS_KEY, '');
+}
+
+/**
+ * Saves user-authored custom instructions to localStorage, or clears them when emptied.
+ */
+export function syncSavedCustomInstructions(prompt: string): void {
+  if (!prompt || !prompt.trim()) {
+    safeLocalStorage.removeItem(SAVED_CUSTOM_INSTRUCTIONS_KEY);
+    return;
+  }
+  if (!isTemplateAttachmentPrompt(prompt)) {
+    safeLocalStorage.setRaw(SAVED_CUSTOM_INSTRUCTIONS_KEY, prompt);
+  }
+}
