@@ -233,22 +233,23 @@ const App: React.FC = () => {
     syncSavedCustomInstructions(nextPrompt);
   }, []);
   const [customImages, setCustomImages] = useState<Array<{ data: string; mimeType: string }>>([]);
-  const [customDocx, setCustomDocx] = useState<DocxTemplateData | null>(null);
+  const [customDocx, setCustomDocx] = useState<DocxTemplateData | null>(() => getUpcomingTemplate()?.docxData || null);
   const [singleExtraFiles, setSingleExtraFiles] = useState<File[]>([]);
   const [upcomingTemplate, setUpcomingTemplateState] = useState<UpcomingTemplateConfig | null>(() => getUpcomingTemplate());
 
   const formatActiveTemplateLabel = (promptVal: string, docxVal: DocxTemplateData | null, upcomingVal: UpcomingTemplateConfig | null) => {
-    const matched = findBuiltinTemplates(promptVal);
-    const tagIds = extractTemplateTagIds(promptVal);
+    const tagSource = [docxVal?.templatePrompt, promptVal].filter(Boolean).join('\n');
+    const matched = findBuiltinTemplates(tagSource);
+    const tagIds = extractTemplateTagIds(tagSource);
     if (matched.length > 0 && tagIds.length <= matched.length) {
       return matched.map(t => t.name).join(' + ');
     }
-    const combinedMatch = promptVal.match(/Use combined report templates:\s*([^\n.]+)/i);
+    const combinedMatch = tagSource.match(/Use combined report templates:\s*([^\n.]+)/i);
     if (combinedMatch && combinedMatch[1]) {
       const quoted = [...combinedMatch[1].matchAll(/"([^"]+)"/g)].map(m => m[1].trim()).filter(Boolean);
       if (quoted.length > 0) return quoted.join(' + ');
     }
-    const singleMatch = promptVal.match(/Merged with template:\s*([^\n.]+?)(?:\.|\n|$)/i);
+    const singleMatch = tagSource.match(/Merged with template:\s*([^\n.]+?)(?:\.|\n|$)/i);
     if (singleMatch && singleMatch[1]) {
       return singleMatch[1].trim();
     }
@@ -273,21 +274,15 @@ const App: React.FC = () => {
     const initialUpcoming = getUpcomingTemplate();
     if (initialUpcoming) {
       setUpcomingTemplateState(initialUpcoming);
-      setCustomPrompt(prev => prev ? prev : initialUpcoming.promptText);
       setCustomDocx(prev => prev ? prev : (initialUpcoming.docxData || null));
     }
     const unsubscribe = subscribeToUpcomingTemplate((config) => {
       setUpcomingTemplateState(config);
       if (config) {
-        setCustomPrompt(config.promptText);
         setCustomDocx(config.docxData || null);
-        setConcurrentCustomPrompt(config.promptText);
         setConcurrentCustomDocx(config.docxData || null);
       } else {
-        const savedCustom = getSavedCustomInstructions();
-        setCustomPrompt(savedCustom);
         setCustomDocx(null);
-        setConcurrentCustomPrompt(savedCustom);
         setConcurrentCustomDocx(null);
       }
     });
@@ -613,7 +608,7 @@ const App: React.FC = () => {
     }
   }, [mode]);
 
-  const [concurrentCustomPrompt, setConcurrentCustomPrompt] = useState<string>(() => getUpcomingTemplate()?.promptText || getSavedCustomInstructions());
+  const [concurrentCustomPrompt, setConcurrentCustomPrompt] = useState<string>(() => getSavedCustomInstructions());
   const updateConcurrentCustomPromptAndPersist = useCallback((nextPrompt: string) => {
     setConcurrentCustomPrompt(nextPrompt);
     syncSavedCustomInstructions(nextPrompt);
@@ -631,7 +626,7 @@ const App: React.FC = () => {
 
   const resetConcurrentCustomConfig = useCallback(() => {
     const up = getUpcomingTemplate();
-    setConcurrentCustomPrompt(up ? up.promptText : getSavedCustomInstructions());
+    setConcurrentCustomPrompt(getSavedCustomInstructions());
     setConcurrentCustomDocx(up ? (up.docxData || null) : null);
     setConcurrentCustomImages([]);
   }, []);
@@ -1110,7 +1105,6 @@ const App: React.FC = () => {
   ) => {
     const modelForChat = winningModelOverride || (processedText as any).winningModel || selectedModelRef.current;
     if (processingRequestIdRef.current === reqId) {
-      if (promptToUse) setCustomPrompt(promptToUse);
       if (docxToUse !== undefined) setCustomDocx(docxToUse);
       if (imagesToUse && imagesToUse.length > 0) setCustomImages(imagesToUse);
     }
@@ -1376,7 +1370,7 @@ const App: React.FC = () => {
                 }
               },
               onSpokenTemplateResolved: (resolved: SpokenTemplateResolution) => {
-                itemPrompt = resolved.promptText;
+                itemPrompt = [resolved.promptText, item.customPrompt].filter(Boolean).join('\n\n');
                 itemDocx = resolved.docxData;
                 itemImages = mergeTemplateImages(item.customImages, resolved.images);
               },
@@ -2059,9 +2053,8 @@ const App: React.FC = () => {
                 },
                 onSpokenTemplateResolved: (resolved: SpokenTemplateResolution) => {
                   if (processingRequestIdRef.current !== reqId) return;
-                  livePrompt = resolved.promptText;
+                  livePrompt = [resolved.promptText, customPrompt].filter(Boolean).join('\n\n');
                   liveImages = mergeTemplateImages(customImages, resolved.images);
-                  setCustomPrompt(resolved.promptText);
                   setCustomDocx(resolved.docxData);
                   if (liveImages.length > 0) setCustomImages(liveImages);
                 },
@@ -2280,9 +2273,8 @@ const App: React.FC = () => {
           },
           onSpokenTemplateResolved: (resolved: SpokenTemplateResolution) => {
             if (currentAbortController.signal.aborted || processingRequestIdRef.current !== reqId) return;
-            reprocessPrompt = resolved.promptText;
+            reprocessPrompt = [resolved.promptText, customPrompt].filter(Boolean).join('\n\n');
             reprocessImages = mergeTemplateImages(customImages, resolved.images);
-            setCustomPrompt(resolved.promptText);
             setCustomDocx(resolved.docxData);
             if (reprocessImages.length > 0) setCustomImages(reprocessImages);
           },
@@ -2465,9 +2457,8 @@ const App: React.FC = () => {
           },
           onSpokenTemplateResolved: (resolved: SpokenTemplateResolution) => {
             hadSpokenTemplateOnContinue = true;
-            continuePrompt = resolved.promptText;
+            continuePrompt = [resolved.promptText, customPrompt].filter(Boolean).join('\n\n');
             continueImages = mergeTemplateImages(customImages, resolved.images);
-            setCustomPrompt(resolved.promptText);
             setCustomDocx(resolved.docxData);
             if (continueImages.length > 0) setCustomImages(continueImages);
           },
@@ -2695,13 +2686,8 @@ const App: React.FC = () => {
     setIsChatting(false);
     setMode('single');
     const currentUpcoming = getUpcomingTemplate();
-    if (currentUpcoming) {
-      setCustomPrompt(currentUpcoming.promptText);
-      setCustomDocx(currentUpcoming.docxData || null);
-    } else {
-      setCustomPrompt(getSavedCustomInstructions());
-      setCustomDocx(null);
-    }
+    setCustomPrompt(getSavedCustomInstructions());
+    setCustomDocx(currentUpcoming ? (currentUpcoming.docxData || null) : null);
     setCustomImages([]);
     resetConcurrentCustomConfig();
     setSingleExtraFiles([]);
@@ -2910,7 +2896,6 @@ const App: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => {
-                    setCustomPrompt(getSavedCustomInstructions());
                     setCustomDocx(null);
                     setCustomImages([]);
                     clearUpcomingTemplate();
@@ -3113,13 +3098,11 @@ const App: React.FC = () => {
                                   if (winningModel) resolvedRetryModel = winningModel;
                                 },
                                 onSpokenTemplateResolved: (resolved: SpokenTemplateResolution) => {
-                                  resolvedRetryPrompt = resolved.promptText;
+                                  resolvedRetryPrompt = [resolved.promptText, customPromptRef.current].filter(Boolean).join('\n\n');
                                   resolvedRetryDocx = resolved.docxData;
                                   resolvedRetryImages = mergeTemplateImages(resolvedRetryImages, resolved.images);
-                                  firstDictationCustomPromptRef.current = resolvedRetryPrompt;
                                   firstDictationCustomDocxRef.current = resolvedRetryDocx;
                                   firstDictationCustomImagesRef.current = resolvedRetryImages;
-                                  setCustomPrompt(resolvedRetryPrompt);
                                   setCustomDocx(resolvedRetryDocx);
                                   if (resolvedRetryImages.length > 0) setCustomImages(resolvedRetryImages);
                                 },
@@ -3368,7 +3351,6 @@ const App: React.FC = () => {
                             <button
                               type="button"
                               onClick={() => {
-                                setConcurrentCustomPrompt(getSavedCustomInstructions());
                                 setConcurrentCustomDocx(null);
                                 setConcurrentCustomImages([]);
                               }}
@@ -3709,7 +3691,6 @@ const App: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => {
-                        setConcurrentCustomPrompt(getSavedCustomInstructions());
                         setConcurrentCustomDocx(null);
                         setConcurrentCustomImages([]);
                       }}
@@ -3897,18 +3878,21 @@ const App: React.FC = () => {
     } else {
       setSingleExtraFiles([]);
     }
-    if (loadedPrompt) {
+    if (loadedPrompt && !loadedPrompt.startsWith('[TEMPLATE_ID:')) {
       setCustomPrompt(loadedPrompt);
-    } else if (templateUsed) {
-      const looksLikeIds = templateUsed.split(/[,;\s]+/).every(p => /^(?:c\d+|tpl_\d+|\d+)$/i.test(p.trim()));
-      setCustomPrompt(
-        looksLikeIds
-          ? `[TEMPLATE_ID: ${templateUsed}] Merged with template: ${templateUsed}`
-          : `Merged with template: ${templateUsed}`
-      );
     }
     if (loadedDocx) {
       setCustomDocx(loadedDocx);
+    } else if (templateUsed) {
+      const looksLikeIds = templateUsed.split(/[,;\s]+/).every(p => /^(?:c\d+|tpl_\d+|\d+)$/i.test(p.trim()));
+      setCustomDocx({
+        name: templateUsed,
+        size: 0,
+        extractedText: '',
+        templatePrompt: looksLikeIds
+          ? `[TEMPLATE_ID: ${templateUsed}] Merged with template: ${templateUsed}`
+          : `Merged with template: ${templateUsed}`,
+      });
     }
     setError(null);
     setDriveSaveResult({
@@ -4661,7 +4645,6 @@ const App: React.FC = () => {
               type="button"
               onClick={() => {
                 clearUpcomingTemplate();
-                setCustomPrompt(getSavedCustomInstructions());
                 setCustomDocx(null);
               }}
               className="shrink-0 flex items-center gap-1 text-xs font-bold text-emerald-800 dark:text-emerald-200 bg-emerald-100 hover:bg-emerald-200 dark:bg-emerald-900/60 dark:hover:bg-emerald-800/80 px-2.5 py-1.5 rounded-lg border border-emerald-300 dark:border-emerald-700 transition-colors cursor-pointer"

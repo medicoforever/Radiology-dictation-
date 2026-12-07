@@ -24,7 +24,24 @@ export interface DocxTemplateData {
   size: number;
   extractedText: string;
   extractedHtml?: string;
+  templatePrompt?: string;
+  templateIds?: string[];
+  templateMode?: 'single' | 'merge';
+  skillPrompt?: string;
+  isUserCustomTemplate?: boolean;
 }
+
+const readFileAsBase64 = (file: File): Promise<string> =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error || new Error('Failed to read DOCX bytes.'));
+    reader.readAsDataURL(file);
+  });
 
 const CustomPromptInput: React.FC<{
   prompt: string;
@@ -51,6 +68,8 @@ const CustomPromptInput: React.FC<{
   const [activeTab, setActiveTab] = useState<'saved' | 'create' | 'builtin'>('saved');
   const [templateName, setTemplateName] = useState('');
   const [templateText, setTemplateText] = useState('');
+  const [templateSkillPrompt, setTemplateSkillPrompt] = useState('');
+  const [editingCustomTemplateId, setEditingCustomTemplateId] = useState<string | null>(null);
   const [templateImages, setTemplateImages] = useState<Array<{ data: string; mimeType: string }>>([]);
   const [templateDocx, setTemplateDocx] = useState<DocxTemplateData | null>(null);
   const [isParsingDocx, setIsParsingDocx] = useState(false);
@@ -117,9 +136,10 @@ const CustomPromptInput: React.FC<{
     if (appliedTemplateName) {
       return appliedTemplateName;
     }
-    const promptTagIds = extractTemplateTagIds(prompt);
+    const tagSource = [customDocx?.templatePrompt, prompt].filter(Boolean).join('\n');
+    const promptTagIds = extractTemplateTagIds(tagSource);
     if (promptTagIds.length > 0) {
-      const matchedBuiltins = findBuiltinTemplates(prompt);
+      const matchedBuiltins = findBuiltinTemplates(tagSource);
       const resolvedNames = promptTagIds.map(tagId => {
         const cleanNorm = tagId.replace(/^builtin_/i, '').toLowerCase();
         const builtinMatch = matchedBuiltins.find(b => b.id.toLowerCase() === cleanNorm);
@@ -134,11 +154,11 @@ const CustomPromptInput: React.FC<{
         return resolvedNames.join(' + ');
       }
     }
-    const singlePromptMatch = prompt.match(/Merged with template:\s*([^\n.]+?)(?:\.|\n|$)/i);
+    const singlePromptMatch = tagSource.match(/Merged with template:\s*([^\n.]+?)(?:\.|\n|$)/i);
     if (singlePromptMatch && singlePromptMatch[1]) {
       return singlePromptMatch[1].trim();
     }
-    const matched = findBuiltinTemplates(prompt);
+    const matched = findBuiltinTemplates(tagSource);
     if (matched.length > 0) {
       return matched.map(t => t.name).join(' + ');
     }
@@ -152,17 +172,18 @@ const CustomPromptInput: React.FC<{
   }, [appliedTemplateName, activeUpcoming, prompt, customDocx, savedTemplates]);
 
   const isCombinedTemplateActive = useMemo(() => {
-    if (extractTemplateTagIds(prompt).length > 1) return true;
+    const tagSource = [customDocx?.templatePrompt, prompt].filter(Boolean).join('\n');
+    if (customDocx?.templateMode === 'merge') return true;
+    if (extractTemplateTagIds(tagSource).length > 1) return true;
     if ((customDocx?.extractedText?.match(/===\s*TEMPLATE:/gi)?.length ?? 0) > 1) return true;
     if (activeTemplateDisplayName && (activeTemplateDisplayName.includes('+') || activeTemplateDisplayName.toLowerCase().includes('combined'))) {
       return true;
     }
-    const matched = findBuiltinTemplates(prompt);
+    const matched = findBuiltinTemplates(tagSource);
     return matched.length > 1;
   }, [activeTemplateDisplayName, prompt, customDocx]);
 
   const handleClearActiveTemplates = () => {
-    onPromptChange('');
     if (onCustomDocxChange) {
       onCustomDocxChange(null);
     }
@@ -244,7 +265,6 @@ const CustomPromptInput: React.FC<{
   const handleSelectTemplate = async (template: ReportTemplate | ReportTemplate[]) => {
     const items = Array.isArray(template) ? template : [template];
     const bundle = await buildCombinedTemplateBundle(items);
-    onPromptChange(bundle.promptText);
 
     if (onCustomDocxChange) {
       onCustomDocxChange(bundle.docxData);
@@ -258,7 +278,7 @@ const CustomPromptInput: React.FC<{
 
     setAppliedTemplateName(
       items.length > 1
-        ? `Combined (${items.length}): ${bundle.name}`
+        ? `Merged (${items.length}): ${bundle.name}`
         : `Template: ${bundle.name}`
     );
     setIsModalOpen(false);
@@ -269,9 +289,13 @@ const CustomPromptInput: React.FC<{
     setIsParsingDocx(true);
     setDocxParseError(null);
     try {
-      const parsed = await parseDocx(file);
+      const [parsed, docxBase64] = await Promise.all([
+        parseDocx(file),
+        readFileAsBase64(file).catch(() => ''),
+      ]);
       const docxData: DocxTemplateData = {
         name: parsed.fileName,
+        ...(docxBase64 ? { data: docxBase64 } : {}),
         size: parsed.fileSize,
         extractedText: parsed.text,
         extractedHtml: parsed.html,
@@ -287,9 +311,11 @@ const CustomPromptInput: React.FC<{
         }
       } else {
         if (onCustomDocxChange) {
-          onCustomDocxChange(docxData);
+          onCustomDocxChange({
+            ...docxData,
+            templateMode: 'single',
+          });
         }
-        onPromptChange(`Use the attached DOCX report template (${parsed.fileName}). Integrate my dictation findings into this template layout and synthesize a new impression.`);
         setAppliedTemplateName(`DOCX ${parsed.fileName}`);
         setTimeout(() => setAppliedTemplateName(null), 4000);
       }
@@ -446,13 +472,26 @@ const CustomPromptInput: React.FC<{
 
     try {
       setTemplateSaveError(null);
-      const nextInfo = allotNextCustomTemplateId(savedTemplates);
+      const existing = editingCustomTemplateId
+        ? savedTemplates.find(t => t.id === editingCustomTemplateId)
+        : undefined;
+      const allotted = existing
+        ? {
+            id: existing.id,
+            templateId: existing.templateId || getTemplateDisplayId(existing),
+            templateNumber: existing.templateNumber,
+          }
+        : allotNextCustomTemplateId(savedTemplates);
+      const cleanedText = templateText.trim() || (templateDocx?.extractedText || '');
+      const cleanedSkill = templateSkillPrompt.trim() || undefined;
       await saveUserTemplate({
-        id: nextInfo.id,
-        templateId: nextInfo.templateId,
-        templateNumber: nextInfo.templateNumber,
+        id: allotted.id,
+        templateId: allotted.templateId,
+        templateNumber: allotted.templateNumber,
         name: templateName.trim(),
-        text: templateText.trim() || (templateDocx?.extractedText || ''),
+        text: cleanedText,
+        lines: cleanedText ? cleanedText.split('\n').map(l => l.trim()).filter(Boolean) : undefined,
+        skillPrompt: cleanedSkill,
         images: templateImages,
         docxFile: templateDocx || undefined,
       });
@@ -460,6 +499,8 @@ const CustomPromptInput: React.FC<{
       setTemplateSaveSuccess(true);
       setTemplateName('');
       setTemplateText('');
+      setTemplateSkillPrompt('');
+      setEditingCustomTemplateId(null);
       setTemplateImages([]);
       setTemplateDocx(null);
       
@@ -472,6 +513,27 @@ const CustomPromptInput: React.FC<{
     } catch (err) {
       setTemplateSaveError('Failed to save the template to your browser.');
     }
+  };
+
+  const handleStartEditCustomTemplate = (tmpl: UserTemplate) => {
+    setEditingCustomTemplateId(tmpl.id);
+    setTemplateName(tmpl.name || '');
+    setTemplateText(tmpl.text || tmpl.docxFile?.extractedText || (tmpl.lines ? tmpl.lines.join('\n') : ''));
+    setTemplateSkillPrompt(tmpl.skillPrompt || '');
+    setTemplateImages(tmpl.images || []);
+    setTemplateDocx(
+      tmpl.docxFile
+        ? {
+            name: tmpl.docxFile.name,
+            data: tmpl.docxFile.data,
+            size: tmpl.docxFile.size,
+            extractedText: tmpl.docxFile.extractedText || tmpl.text || '',
+            extractedHtml: tmpl.docxFile.extractedHtml,
+          }
+        : null
+    );
+    setTemplateSaveError(null);
+    setActiveTab('create');
   };
 
   const handleDeleteCustomTemplate = async (id: string) => {
@@ -491,27 +553,17 @@ const CustomPromptInput: React.FC<{
 
   const handleApplyCustomTemplate = async (template: UserTemplate, forUpcoming = false) => {
     const bundle = await buildCombinedTemplateBundle(template);
-    const hasCustomBody =
-      !template.isBuiltIn &&
-      !template.id.startsWith('builtin_') &&
-      typeof template.text === 'string' &&
-      template.text.trim().length > 0 &&
-      !bundle.promptText.includes(template.text.trim());
-    const promptText = hasCustomBody
-      ? `${bundle.promptText}\n${template.text.trim()}`
-      : bundle.promptText;
 
     if (forUpcoming) {
       await setUpcomingTemplate({
         ...template,
         docxBase64: bundle.docxData?.data,
         lines: bundle.lines,
-        text: promptText,
+        text: bundle.promptText,
+        skillPrompt: template.skillPrompt,
       });
       setActiveUpcoming(getUpcomingTemplate());
     }
-
-    onPromptChange(promptText);
 
     if (onImagesChange) {
       onImagesChange(bundle.images.length > 0 ? bundle.images : (template.images || []));
@@ -520,7 +572,7 @@ const CustomPromptInput: React.FC<{
       onCustomDocxChange(bundle.docxData);
     }
     if (onTemplateApplied) {
-      onTemplateApplied(promptText, bundle.docxData);
+      onTemplateApplied(bundle.promptText, bundle.docxData);
     }
     setAppliedTemplateName(forUpcoming ? `${template.name} (Active for Upcoming Reports)` : template.name);
     setTimeout(() => {
@@ -535,7 +587,7 @@ const CustomPromptInput: React.FC<{
         onClose={() => setIsModalOpen(false)}
         templates={REPORT_TEMPLATES}
         onSelectTemplate={handleSelectTemplate}
-        currentPrompt={prompt}
+        currentPrompt={customDocx?.templatePrompt || prompt}
       />
       <button
         onClick={() => setIsOpen(!isOpen)}
@@ -610,14 +662,19 @@ const CustomPromptInput: React.FC<{
                   {isCombinedTemplateActive && (
                     <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300 border border-blue-200 dark:border-blue-800 flex items-center gap-1">
                       <SparklesIcon className="w-3 h-3 text-blue-600 dark:text-blue-400" />
-                      Multi-Region Combined
+                      Merged Report
+                    </span>
+                  )}
+                  {customDocx?.skillPrompt && (
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                      🧠 Skill Rules Active
                     </span>
                   )}
                 </div>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                   {activeTemplateDisplayName 
-                    ? 'Dictated findings will be automatically routed into respective anatomical sections.'
-                    : 'Choose 1 or select multiple templates to combine and dictate multi-study reports.'}
+                    ? 'Template attached cleanly — your Custom Instructions box below remains separate and active.'
+                    : 'Choose 1 template or tick Merge on 2+ templates to combine them.'}
                 </p>
               </div>
             </div>
@@ -627,19 +684,19 @@ const CustomPromptInput: React.FC<{
                 type="button"
                 onClick={() => setIsModalOpen(true)}
                 className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold rounded-xl bg-blue-600 hover:bg-blue-700 active:scale-95 text-white transition-all shadow-sm cursor-pointer"
-                title="Select one or multiple templates to combine"
+                title="Select one template or merge two or more templates"
               >
                 <SparklesIcon className="w-3.5 h-3.5" />
-                <span>{activeTemplateDisplayName ? 'Change / Combine Templates' : 'Select Template(s)'}</span>
+                <span>{activeTemplateDisplayName ? 'Change / Merge Templates' : 'Select / Merge Templates'}</span>
               </button>
               {activeTemplateDisplayName && (
                 <button
                   type="button"
                   onClick={handleClearActiveTemplates}
                   className="text-xs text-slate-500 hover:text-red-600 dark:text-slate-400 dark:hover:text-red-400 font-semibold px-2 py-1.5 transition-colors cursor-pointer"
-                  title="Clear selected templates"
+                  title="Remove only the attached template (keeps Custom Instructions intact)"
                 >
-                  Clear
+                  Remove
                 </button>
               )}
             </div>
@@ -662,14 +719,26 @@ const CustomPromptInput: React.FC<{
           )}
 
           <div>
-            <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">
-              Active Instructions for AI
-            </label>
+            <div className="flex items-center justify-between gap-2 mb-1.5">
+              <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Custom Instructions (Separate from Templates — Persists Until Changed or Cleared)
+              </label>
+              {prompt.trim().length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onPromptChange('')}
+                  className="text-xs font-semibold text-red-600 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300 cursor-pointer shrink-0"
+                  title="Clear only your custom instructions (keeps any attached template)"
+                >
+                  Clear Instructions
+                </button>
+              )}
+            </div>
             <div className="relative">
               <textarea
                 value={prompt}
                 onChange={(e) => onPromptChange(e.target.value)}
-                placeholder="e.g., 'Always use metric units.' or 'Format findings for a chest CT report.'"
+                placeholder="e.g., 'Make all headings and fonts capital.' or 'Always report sizes in cm.' (Never overwritten by templates.)"
                 className="w-full p-3 pr-12 border border-slate-200 dark:border-slate-700 rounded-lg text-sm bg-slate-50 text-slate-900 placeholder-slate-400 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 focus:outline-none dark:bg-slate-950 dark:text-white dark:placeholder-slate-500 min-h-[80px]"
                 rows={3}
                 aria-label="Custom instructions for the AI model"
@@ -786,7 +855,7 @@ const CustomPromptInput: React.FC<{
                       : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
                   }`}
                 >
-                  + New Template
+                  {editingCustomTemplateId ? 'Edit Template' : '+ New Template'}
                 </button>
                 <button
                   type="button"
@@ -1016,14 +1085,24 @@ const CustomPromptInput: React.FC<{
                                   <span className="text-[10px]">🔒</span> Built-in
                                 </span>
                               ) : !isConfirming ? (
-                                <button
-                                  type="button"
-                                  onClick={() => setDeletingTemplateId(tmpl.id)}
-                                  className="text-slate-400 hover:text-red-500 p-0.5 rounded-md hover:bg-red-50 dark:hover:bg-red-950/20 transition-all flex-shrink-0"
-                                  title="Delete custom template permanently"
-                                >
-                                  <TrashIcon className="w-3.5 h-3.5" />
-                                </button>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleStartEditCustomTemplate(tmpl)}
+                                    className="text-[10px] font-bold text-blue-600 dark:text-blue-400 hover:underline px-1.5 py-0.5 rounded hover:bg-blue-50 dark:hover:bg-blue-950/30 transition-colors cursor-pointer"
+                                    title="Edit custom template and its skill rules"
+                                  >
+                                    Edit
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setDeletingTemplateId(tmpl.id)}
+                                    className="text-slate-400 hover:text-red-500 p-0.5 rounded-md hover:bg-red-50 dark:hover:bg-red-950/20 transition-all flex-shrink-0"
+                                    title="Delete custom template permanently"
+                                  >
+                                    <TrashIcon className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
                               ) : (
                                 <div className="flex items-center gap-1 text-[10px] bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/30 p-1 rounded-md">
                                   <span className="text-red-600 dark:text-red-400 font-bold px-0.5">Delete?</span>
@@ -1073,6 +1152,11 @@ const CustomPromptInput: React.FC<{
                               {tmpl.images && tmpl.images.length > 0 && (
                                 <span className="text-[9px] bg-blue-50 dark:bg-blue-950 text-blue-600 dark:text-blue-400 font-bold px-1.5 py-0.5 rounded border border-blue-100 dark:border-blue-900/40">
                                   📷 {tmpl.images.length} {tmpl.images.length === 1 ? 'screenshot' : 'screenshots'}
+                                </span>
+                              )}
+                              {tmpl.skillPrompt && tmpl.skillPrompt.trim() && (
+                                <span className="text-[9px] bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 font-bold px-1.5 py-0.5 rounded border border-emerald-200 dark:border-emerald-900/50">
+                                  🧠 Skill Rules
                                 </span>
                               )}
                               {!tmpl.isBuiltIn && (
@@ -1239,15 +1323,31 @@ const CustomPromptInput: React.FC<{
 
                 <div>
                   <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
-                    Template Text Guidelines or Draft (Optional)
+                    Template Report Draft / Section Layout (Optional)
                   </label>
                   <textarea
                     value={templateText}
                     onChange={(e) => setTemplateText(e.target.value)}
-                    placeholder="Paste report layout, structural instructions, or sample draft text here..."
+                    placeholder="Paste report headings and normal baseline lines here..."
                     className="w-full p-2 border border-slate-200 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:outline-none min-h-[60px]"
                     rows={2}
                   />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1">
+                    Template AI Skill / Clinical Rules (Optional — Activated Only for This Template)
+                  </label>
+                  <textarea
+                    value={templateSkillPrompt}
+                    onChange={(e) => setTemplateSkillPrompt(e.target.value)}
+                    placeholder="e.g., 'Always mention Tirads category and size in mm. Keep impression to 1 crisp line.'"
+                    className="w-full p-2 border border-slate-200 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:outline-none min-h-[54px]"
+                    rows={2}
+                  />
+                  <p className="mt-1 text-[10px] text-slate-400 dark:text-slate-500">
+                    Like built-in template skills, these directives stay dormant until this custom template is selected or invoked by voice ID.
+                  </p>
                 </div>
 
                 <div>
@@ -1320,6 +1420,8 @@ const CustomPromptInput: React.FC<{
                     onClick={() => {
                       setTemplateName('');
                       setTemplateText('');
+                      setTemplateSkillPrompt('');
+                      setEditingCustomTemplateId(null);
                       setTemplateImages([]);
                       setTemplateDocx(null);
                       setTemplateSaveError(null);
@@ -1334,7 +1436,7 @@ const CustomPromptInput: React.FC<{
                     onClick={handleSaveCustomTemplate}
                     className="text-xs font-bold py-1.5 px-4 rounded-lg bg-blue-600 text-white hover:bg-blue-700 shadow-md transition-all flex items-center gap-1.5"
                   >
-                    💾 Save Template Permanently
+                    💾 {editingCustomTemplateId ? 'Update Custom Template' : 'Save Template Permanently'}
                   </button>
                 </div>
               </div>

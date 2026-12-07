@@ -850,7 +850,6 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
     if (onCustomDocxChange) {
       onCustomDocxChange(bundle.docxData);
     }
-    onCustomPromptChange(bundle.promptText);
     if (onCustomImagesChange && bundle.images.length > 0) {
       onCustomImagesChange(combinedImgs);
     }
@@ -1818,7 +1817,6 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
             }
           },
           onSpokenTemplateResolved: (resolved) => {
-            onCustomPromptChange(resolved.promptText);
             onCustomDocxChange?.(resolved.docxData);
             if (onCustomImagesChange && resolved.images && resolved.images.length > 0) {
               onCustomImagesChange(resolved.images);
@@ -2631,7 +2629,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
         onClose={() => setIsTemplateModalOpen(false)}
         templates={REPORT_TEMPLATES}
         onSelectTemplate={handleSelectTemplateToMerge}
-        currentPrompt={customPrompt}
+        currentPrompt={customDocx?.templatePrompt || customPrompt}
       />
       {copier && copier.visible && (
         <SelectionCopier 

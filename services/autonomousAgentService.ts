@@ -232,8 +232,7 @@ YOUR CORE TASKS:
        - Built-in numeric IDs '1' through '300': convert spoken number words to numeric strings (e.g. "template id 1" -> "1", "template id forty two" -> "42", "template id two hundred" -> "200").
        - Supplemental aliases if explicitly spoken: "add_128" / "add underscore 128" -> "add_128".
        - Custom template IDs: "template id C1" / "see one" -> "C1".
-       - Multiple IDs on one patient: e.g. "template id 5 and 200" -> ["5", "200"].
-       - Per-patient isolation: If Patient 1 requests template ID 1 and Patient 2 requests template ID 200, set "templateIds": ["1"] on Patient 1 and "templateIds": ["200"] on Patient 2!
+       - Per-patient isolation & default separate reports: If the speaker says "add template id 1" and "add template id 200" (or dictates 2+ templates WITHOUT explicitly saying "merge" or "combine"), keep them as **SEPARATE patient entries** in "patients" ("templateIds": ["1"] on Patient 1, "templateIds": ["200"] on Patient 2). Only assign multiple templateIds to one patient when the speaker explicitly asks to merge/combine them for a single patient!
      * **Named Templates ("targetTemplateName")**: If a named template is requested (e.g., "CT Brain Trauma", "Chest X-Ray Normal", "MRI Lumbar Spine"), set "targetTemplateName" cleanly.
      * VAGUE PHRASES FORBIDDEN FOR IDs: Do NOT invent numeric "templateIds" unless explicit Template ID numbers, 'add_XXX', or 'C' codes were spoken.
    - Spoken Template & Heading Alterations: The doctor may dictate structural modifications to the template in the same breath as scan findings (e.g., "change the CT extremity heading in that template to CT right arm", "change title to CT SCAN OF RIGHT FOREARM", "rename pelvis heading to lower abdomen", "omit bladder section"). Capture these in "mergeDirectives" and ensure the target heading/title in the generated report reflects the modified heading.

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { processAudio } from '../services/geminiService';
+import { processAudio, resolveCustomInstructionsAndTemplate } from '../services/geminiService';
 import {
   findBuiltinTemplates,
   detectAndExtractTemplate,
@@ -817,5 +817,145 @@ test('custom instruction persistence saves freehand prompts across resets, skips
     assert.equal(getSavedCustomInstructions(), '');
   } finally {
     (globalThis as any).window = prevWindow;
+  }
+});
+
+test('separated custom instructions stay intact when template + skill rules attach via docxData', async () => {
+  const customWithSkill = {
+    id: 'cust_99',
+    templateId: 'C9',
+    name: 'My Thyroid Custom Template',
+    isCustom: true,
+    lines: ['USG NECK', 'Thyroid gland normal in size and echotexture.', 'IMPRESSION:###Normal thyroid.'],
+    images: [{ data: 'img_thyroid_b64', mimeType: 'image/png' }],
+    skillPrompt: 'Always state ACR TI-RADS category for any thyroid nodule.',
+  };
+
+  const bundle = await buildCombinedTemplateBundle(customWithSkill);
+  assert.ok(bundle.docxData);
+  assert.match(bundle.docxData!.templatePrompt || '', /\[TEMPLATE_ID: C9\]/);
+  assert.equal(bundle.docxData!.skillPrompt, 'Always state ACR TI-RADS category for any thyroid nodule.');
+  assert.equal(bundle.images.length, 1);
+
+  const userOnlyPrompt = 'make all fonts capital';
+  const detected = detectAndExtractTemplate(userOnlyPrompt, bundle.images, bundle.docxData);
+  assert.equal(detected.isTemplateMode, true);
+  assert.equal(detected.userInstructions, 'make all fonts capital');
+  assert.match(detected.templateContextPrompt, /Always state ACR TI-RADS category/);
+
+  const liveResolved = resolveCustomInstructionsAndTemplate(userOnlyPrompt, bundle.images, bundle.docxData);
+  assert.equal(liveResolved.hasTemplate, true);
+  assert.match(liveResolved.instructionsText, /make all fonts capital/);
+  assert.doesNotMatch(liveResolved.instructionsText, /\[TEMPLATE_ID:/);
+  assert.match(liveResolved.templateContext, /Always state ACR TI-RADS category/);
+});
+
+test('spoken add template id produces separate reports by default and only merges when merge/combine is spoken', () => {
+  const directNoId = extractSpokenTemplateDirective(['add template 15 mild hepatomegaly']);
+  assert.deepEqual(directNoId.templateIds, ['15']);
+  assert.equal(directNoId.wantsMerge, false);
+  assert.deepEqual(directNoId.cleanedFindings, ['mild hepatomegaly']);
+
+  const twoSeparate = [
+    '{add template id 1}',
+    'Normal CT brain.',
+    '{add template id 200}',
+    'Right lower lobe consolidation.',
+  ];
+  const sepDir = extractSpokenTemplateDirective(twoSeparate);
+  assert.equal(sepDir.wantsMerge, false);
+  assert.deepEqual(sepDir.templateIds, ['1', '200']);
+
+  const splitSegs = splitMultiPatientFindings(twoSeparate);
+  assert.equal(splitSegs.length, 2);
+  assert.deepEqual(splitSegs[0].templateIds, ['1']);
+  assert.deepEqual(splitSegs[1].templateIds, ['200']);
+
+  const explicitMerge = extractSpokenTemplateDirective([
+    '{merge template id 1, 200}',
+    'Normal brain and right lower zone consolidation.',
+  ]);
+  assert.equal(explicitMerge.wantsMerge, true);
+  assert.deepEqual(explicitMerge.templateIds, ['1', '200']);
+});
+
+test('processAudio splits 2+ spoken template IDs without explicit merge into separate reports while keeping custom instructions', async () => {
+  const prevWindow = (globalThis as any).window;
+  const prevFetch = globalThis.fetch;
+  const localMap = new Map<string, string>();
+  (globalThis as any).window = {
+    localStorage: {
+      getItem: (k: string) => localMap.get(k) ?? null,
+      setItem: (k: string, v: string) => { localMap.set(k, String(v)); },
+      removeItem: (k: string) => { localMap.delete(k); },
+    },
+  };
+
+  try {
+    resetApiKeyHealthState();
+    setUserApiKeys(['AIzaSySeparateDefaultTest01']);
+
+    const requestBodies: string[] = [];
+    let callIdx = 0;
+    globalThis.fetch = (async (_url: string, init?: any) => {
+      callIdx++;
+      requestBodies.push(String(init?.body || ''));
+      if (callIdx === 1) {
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        findings: ['{add template id 1, 200}', 'BOLD::No acute intracranial or thoracic abnormality.'],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      const isSecond = callIdx === 3;
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      findings: isSecond
+                        ? [REPORT_TEMPLATES[199].name, 'BOLD::LUNGS ARE CLEAR.', 'IMPRESSION:###NORMAL CHEST.']
+                        : [REPORT_TEMPLATES[0].name, 'BOLD::BRAIN PARENCHYMA IS NORMAL.', 'IMPRESSION:###NORMAL BRAIN.'],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }) as any;
+
+    const result = await processAudio(
+      new Blob([new Uint8Array([1, 2, 3])], { type: 'audio/ogg' }),
+      'gemini-3.8-flash',
+      'make all fonts capital'
+    );
+
+    assert.equal(result.patientReports?.length, 2);
+    assert.deepEqual(result.patientReports?.[0].templateIds, ['1']);
+    assert.deepEqual(result.patientReports?.[1].templateIds, ['200']);
+    assert.ok(requestBodies.slice(1).every((b) => b.includes('make all fonts capital')));
+  } finally {
+    resetApiKeyHealthState();
+    (globalThis as any).window = prevWindow;
+    globalThis.fetch = prevFetch;
   }
 });

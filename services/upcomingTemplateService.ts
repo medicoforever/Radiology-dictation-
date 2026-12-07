@@ -12,6 +12,7 @@ export interface UpcomingTemplateConfig {
   modality?: string;
   lines?: string[];
   content?: string;
+  skillPrompt?: string;
 }
 
 const UPCOMING_TEMPLATE_KEY = 'radiologyUpcomingTemplate';
@@ -67,11 +68,20 @@ export const setUpcomingTemplate = async (template: ReportTemplate | ReportTempl
       }
     }
 
+    const skillNotes = template
+      .map(t => (typeof t.skillPrompt === 'string' && t.skillPrompt.trim() ? `[TEMPLATE INSTRUCTIONS FOR "${t.name}"]: ${t.skillPrompt.trim()}` : ''))
+      .filter(Boolean);
+    const combinedSkill = skillNotes.join('\n\n') || undefined;
+
     const docxData: DocxTemplateData = {
       name: `${combinedName}.docx`,
       data: firstDocx,
       size: firstDocx ? Math.round(firstDocx.length * 0.75) : 0,
       extractedText: combinedExtractedText,
+      templatePrompt: combinedPrompt,
+      templateIds: cleanIds,
+      templateMode: 'merge',
+      ...(combinedSkill ? { skillPrompt: combinedSkill } : {}),
     };
 
     const config: UpcomingTemplateConfig = {
@@ -83,6 +93,7 @@ export const setUpcomingTemplate = async (template: ReportTemplate | ReportTempl
       modality: 'COMBINED',
       lines: template.flatMap(t => t.lines || []),
       content: combinedExtractedText,
+      ...(combinedSkill ? { skillPrompt: combinedSkill } : {}),
     };
 
     safeLocalStorage.setItem(UPCOMING_TEMPLATE_KEY, config);
@@ -117,11 +128,17 @@ export const setUpcomingTemplate = async (template: ReportTemplate | ReportTempl
     : `[TEMPLATE_ID: ${cleanId}] Use the normal "${template.name}" report template. Integrate my dictation and generate a new impression.`;
 
   const extractedText = template.lines ? template.lines.join('\n') : (template.docxFile?.extractedText || template.text || template.content || '');
+  const tagToken = normalizeTemplateTagId({ ...template, id: cleanId });
+  const singleSkill = typeof template.skillPrompt === 'string' && template.skillPrompt.trim() ? template.skillPrompt.trim() : undefined;
   const docxData: DocxTemplateData = {
     name: template.fileName || template.docxFile?.name || `${template.name}.docx`,
     data: docx || '',
     size: docx ? Math.round(docx.length * 0.75) : 0,
     extractedText,
+    templatePrompt: promptText,
+    templateIds: tagToken ? [tagToken] : undefined,
+    templateMode: 'single',
+    ...(singleSkill ? { skillPrompt: singleSkill } : {}),
   };
 
   const config: UpcomingTemplateConfig = {
@@ -133,6 +150,7 @@ export const setUpcomingTemplate = async (template: ReportTemplate | ReportTempl
     modality: template.modality,
     lines: template.lines,
     content: template.content,
+    ...(singleSkill ? { skillPrompt: singleSkill } : {}),
   };
 
   safeLocalStorage.setItem(UPCOMING_TEMPLATE_KEY, config);
@@ -397,22 +415,27 @@ export async function buildCombinedTemplateBundle(
   const combinedId = tagIds.join(',');
   const combinedName = names.join(' + ');
   const combinedExtractedText = sectionBlocks.filter(Boolean).join('\n\n').trim();
-  const skillSuffix = skillNotes.length > 0 ? `\n\n${skillNotes.join('\n')}` : '';
+  const combinedSkillPrompt = skillNotes.join('\n\n').trim();
+  const skillSuffix = combinedSkillPrompt ? `\n\n${combinedSkillPrompt}` : '';
 
   const promptText =
     items.length === 1
       ? `[TEMPLATE_ID: ${tagIds[0]}] Merged with template: ${names[0]}.${skillSuffix}`
       : `[TEMPLATE_ID: ${tagIds.join(', ')}] Use combined report templates: ${names.map(n => `"${n}"`).join(' and ')}. Merge dictated clinical findings logically into the combined sections of ALL ${items.length} templates in exact sequence without omitting any template or heading, and generate a synthesized impression.${skillSuffix}`;
 
-  const docxData: DocxTemplateData | null =
-    firstDocxBase64 || combinedExtractedText
-      ? {
-          name: items.length === 1 ? (firstDocxName || `${names[0]}.docx`) : `${combinedName}.docx`,
-          data: firstDocxBase64 || '',
-          size: totalDocxSize || combinedExtractedText.length,
-          extractedText: combinedExtractedText,
-        }
-      : null;
+  const docxData: DocxTemplateData = {
+    name: items.length === 1 ? (firstDocxName || `${names[0]}.docx`) : `${combinedName}.docx`,
+    data: firstDocxBase64 || '',
+    size: totalDocxSize || combinedExtractedText.length,
+    extractedText: combinedExtractedText,
+    templatePrompt: promptText,
+    templateIds: tagIds,
+    templateMode: items.length > 1 ? 'merge' : 'single',
+    ...(combinedSkillPrompt ? { skillPrompt: combinedSkillPrompt } : {}),
+    isUserCustomTemplate: items.some(
+      t => Boolean(t.isCustom) || (!t.isBuiltIn && !String(t.id || '').startsWith('builtin_') && !String(t.id || '').startsWith('tpl_'))
+    ),
+  };
 
   return {
     id: combinedId,

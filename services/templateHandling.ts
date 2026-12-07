@@ -46,7 +46,32 @@ export type CustomDocxInput = {
   extractedHtml?: string;
   data?: string;
   size?: number;
+  templatePrompt?: string;
+  templateIds?: string[];
+  templateMode?: 'single' | 'merge';
+  skillPrompt?: string;
+  isUserCustomTemplate?: boolean;
 } | null;
+
+/**
+ * Strips auto-generated template prompt tags and banners from a prompt string
+ * so only user-authored freehand custom instructions (e.g. "make all fonts capital") remain.
+ */
+export function stripTemplateTagsFromCustomInstructions(prompt?: string): string {
+  if (!prompt || !prompt.trim()) return '';
+  const cleanedLines = prompt
+    .replace(/\[(?:TEMPLATE_ID|TEMPLATE_IDS|TEMPLATES|TEMPLATE|ID):\s*[^\]]+\]/gi, ' ')
+    .replace(/^Use combined report templates:[^\n]*$/gim, '')
+    .replace(/^Merged with template:[^\n]*$/gim, '')
+    .replace(/^Use the normal "[^"]+" report template\.[^\n]*$/gim, '')
+    .replace(/^Use the attached DOCX report template \([^)]+\)\.[^\n]*$/gim, '')
+    .replace(/\[TEMPLATE INSTRUCTIONS FOR "[^"]+"\]:[^\n]*/gi, '')
+    .replace(/=== AUTHORITATIVE RADIOLOGY CONSULTANT SKILL:[\s\S]*$/i, '')
+    .split('\n')
+    .map(l => l.trim())
+    .filter(Boolean);
+  return cleanedLines.join('\n').trim();
+}
 
 export interface PatientReportSegment {
   id: string;
@@ -172,9 +197,12 @@ export function detectAndExtractTemplate(
 ): DetectedTemplateInfo {
   const docxText = ((customDocx?.text || customDocx?.extractedText || '')).trim();
   const docxHtml = customDocx?.html || customDocx?.extractedHtml;
+  const effectiveTemplateTagSource = [customDocx?.templatePrompt, customPrompt].filter(Boolean).join('\n').trim();
+  const pureUserInstructions = stripTemplateTagsFromCustomInstructions(customPrompt);
+  const customDocxSkill = (customDocx?.skillPrompt || '').trim();
 
-  const matchedBuiltins = findBuiltinTemplates(customPrompt);
-  const explicitTagIds = extractTemplateTagIds(customPrompt);
+  const matchedBuiltins = findBuiltinTemplates(effectiveTemplateTagSource);
+  const explicitTagIds = extractTemplateTagIds(effectiveTemplateTagSource);
   const parsedDocxSections = docxText
     ? docxText
         .split(/(?=^===\s*TEMPLATE:)/m)
@@ -197,7 +225,8 @@ export function detectAndExtractTemplate(
     matchedBuiltins.length > 1 ||
     explicitTagIds.length > 1 ||
     parsedDocxSections.length > 1 ||
-    /Use combined report templates:/i.test(customPrompt || '');
+    customDocx?.templateMode === 'merge' ||
+    /Use combined report templates:/i.test(effectiveTemplateTagSource);
 
   if (isExplicitCombined) {
     let combinedSections: Array<{ name: string; content: string; skillPrompt?: string }> = [];
@@ -210,7 +239,7 @@ export function detectAndExtractTemplate(
         skillPrompt: t.skillPrompt || '',
       }));
     } else {
-      const promptNames = parseCombinedNamesFromPrompt(customPrompt);
+      const promptNames = parseCombinedNamesFromPrompt(effectiveTemplateTagSource);
       const count = Math.max(promptNames.length, matchedBuiltins.length, explicitTagIds.length);
       for (let idx = 0; idx < count; idx++) {
         const name = promptNames[idx] || matchedBuiltins[idx]?.name || explicitTagIds[idx] || `Template ${idx + 1}`;
@@ -229,6 +258,8 @@ export function detectAndExtractTemplate(
     }
 
     const templateNames = combinedSections.map(s => s.name).join(' + ');
+    const hasEmbeddedSectionSkills = combinedSections.some(s => Boolean(s.skillPrompt && s.skillPrompt.trim()));
+    const extraCombinedSkill = !hasEmbeddedSectionSkills && customDocxSkill ? customDocxSkill : '';
     const templateContent =
       docxText.length > 0
         ? docxText
@@ -253,6 +284,7 @@ ${t.skillPrompt ? `AUTHORITATIVE CLINICAL SKILL & PHRASING DIRECTIVES:\n${t.skil
 `;
   })
   .join('\n')}
+${extraCombinedSkill ? `AUTHORITATIVE CLINICAL SKILL & PHRASING DIRECTIVES:\n${extraCombinedSkill}\n` : ''}
 ================================================================================
 CRITICAL MULTI-TEMPLATE COMBINATION & MERGE DIRECTIVES:
 1. UNIFIED COHESIVE REPORT: Combine these ${combinedSections.length} templates into a single, comprehensive, seamlessly integrated multi-study report.
@@ -275,7 +307,7 @@ CRITICAL MULTI-TEMPLATE COMBINATION & MERGE DIRECTIVES:
       templateName: templateNames,
       templateContent,
       templateHtml: docxHtml,
-      userInstructions: customPrompt?.trim() || '',
+      userInstructions: pureUserInstructions,
       templateContextPrompt,
     };
   }
@@ -286,6 +318,7 @@ CRITICAL MULTI-TEMPLATE COMBINATION & MERGE DIRECTIVES:
     const templateName = matchedBuiltin.name;
     const templateContent = docxText.length > 0 ? docxText : matchedBuiltin.content;
     const templateHtml = docxHtml;
+    const activeSkill = matchedBuiltin.skillPrompt || customDocxSkill;
     const templateContextPrompt = `
 ================================================================================
 ACTIVE RADIOLOGY NORMAL REPORT TEMPLATE: "${templateName}"
@@ -294,10 +327,10 @@ BASELINE TEMPLATE CONTENT:
 ${templateContent}
 """
 ${
-  matchedBuiltin.skillPrompt
+  activeSkill
     ? `
 AUTHORITATIVE CLINICAL SKILL & PHRASING DIRECTIVES:
-${matchedBuiltin.skillPrompt}
+${activeSkill}
 `
     : ''
 }
@@ -319,15 +352,15 @@ CRITICAL TEMPLATE MERGE DIRECTIVES:
       templateName,
       templateContent,
       templateHtml,
-      userInstructions: customPrompt?.trim() || '',
+      userInstructions: pureUserInstructions,
       templateContextPrompt,
     };
   }
 
-  // 1. DOCX Template
-  if (customDocx && docxText.length > 0) {
-    const templateContent = docxText;
-    const promptTemplateName = parseSingleTemplateNameFromPrompt(customPrompt);
+  // 1. DOCX Template (including user custom templates with text/DOCX/skillPrompt)
+  if (customDocx && (docxText.length > 0 || customDocx.templatePrompt || customDocxSkill)) {
+    const templateContent = docxText || customDocx.templatePrompt || '';
+    const promptTemplateName = parseSingleTemplateNameFromPrompt(effectiveTemplateTagSource);
     const templateName =
       promptTemplateName ||
       (customDocx.name ? customDocx.name.replace(/\.[^/.]+$/, '').replace(/^\d+[-_ ]*/, '') : 'Uploaded DOCX Template');
@@ -338,7 +371,10 @@ BASELINE TEMPLATE CONTENT:
 """
 ${templateContent}
 """
-
+${customDocxSkill ? `
+AUTHORITATIVE CLINICAL SKILL & PHRASING DIRECTIVES:
+${customDocxSkill}
+` : ''}
 CRITICAL TEMPLATE MERGE DIRECTIVES:
 1. BASELINE STRUCTURE: Use the full structure, headings, normal findings, and layout from this template as the baseline skeleton.
 2. NORMAL FINDINGS PRESERVATION: If the doctor dictates "normal", "all normal", "scan is normal", "unremarkable", or does not mention changes for any section/organ, PRESERVE and output the complete normal findings for that section verbatim WITHOUT the 'BOLD::' prefix.
@@ -354,15 +390,15 @@ CRITICAL TEMPLATE MERGE DIRECTIVES:
       templateName,
       templateContent,
       templateHtml: docxHtml,
-      userInstructions: customPrompt?.trim() || '',
+      userInstructions: pureUserInstructions,
       templateContextPrompt,
     };
   }
 
   // 2. Visual Template (Images)
   if (customImages && customImages.length > 0) {
-    const explicitPromptName = parseSingleTemplateNameFromPrompt(customPrompt);
-    const promptTextTrimmed = customPrompt?.trim() || '';
+    const explicitPromptName = parseSingleTemplateNameFromPrompt(effectiveTemplateTagSource) || (customDocx?.name ? customDocx.name.replace(/\.[^/.]+$/, '') : null);
+    const promptTextTrimmed = pureUserInstructions;
     return {
       isTemplateMode: true,
       templateType: 'image',
@@ -373,7 +409,7 @@ CRITICAL TEMPLATE MERGE DIRECTIVES:
 ================================================================================
 ACTIVE VISUAL TEMPLATE: The user has provided ${customImages.length} image(s) of a report template${explicitPromptName ? ` ("${explicitPromptName}")` : ''}.
 Use them as a strict visual guide for the layout, sections, and formatting of the final report.
-${promptTextTrimmed ? `ADDITIONAL TEMPLATE CONTEXT:\n${promptTextTrimmed}\n` : ''}
+${customDocxSkill ? `AUTHORITATIVE CLINICAL SKILL & PHRASING DIRECTIVES:\n${customDocxSkill}\n` : ''}${promptTextTrimmed ? `ADDITIONAL USER INSTRUCTIONS:\n${promptTextTrimmed}\n` : ''}
 Populate the template with findings from the dictation. Normal sections without abnormal dictations should be populated with standard normal template findings without BOLD::.
 Prefix dictated/abnormal lines with 'BOLD::'.
 ================================================================================
@@ -588,14 +624,16 @@ export function extractSpokenTemplateDirective(findings: string[]): {
   templateId: string | null;
   templateIds: string[];
   mode: 'add' | 'replace';
+  wantsMerge: boolean;
   cleanedFindings: string[];
 } {
   if (!findings || findings.length === 0) {
-    return { templateId: null, templateIds: [], mode: 'add', cleanedFindings: [] };
+    return { templateId: null, templateIds: [], mode: 'add', wantsMerge: false, cleanedFindings: [] };
   }
 
   const detectedIds: string[] = [];
   let mode: 'add' | 'replace' = 'add';
+  let wantsMerge = false;
   const cleaned: string[] = [];
 
   const listTailPattern =
@@ -608,10 +646,16 @@ export function extractSpokenTemplateDirective(findings: string[]): {
   const bracedTemplateRegex =
     /\{\s*((?:add|use|apply|insert|combine|switch(?:\s+to)?|change(?:\s+to)?|replace(?:\s+with)?|merge(?:\s+with)?)\s+)?template(?:s|\s+ids?|\s+numbers?|\s+no\.?)?\s*[:\s#-]*([a-zA-Z0-9_,\-&\+\s]+?)\s*\}\.?/gi;
   const bracedPrefixedIdRegex =
-    /\{\s*((?:use|apply|add|merge(?:\s+with)?)?\s*)?((?:(?:builtin_)?(?:tpl[\s_-]*)?add[\s_-]*\d+|tpl_\d+|c\d+)(?:\s*(?:,|;|&|\+|\band\b)\s*[a-zA-Z0-9_\s-]+)*)\s*\}\.?/gi;
+    /\{\s*((?:use|apply|add|merge(?:\s+with)?|combine(?:\s+with)?)?\s*)?((?:(?:builtin_)?(?:tpl[\s_-]*)?add[\s_-]*\d+|tpl_\d+|c\d+)(?:\s*(?:,|;|&|\+|\band\b)\s*[a-zA-Z0-9_\s-]+)*)\s*\}\.?/gi;
 
   const unbracedRegex = new RegExp(
     `(?:^|\\b)((?:add|use|apply|insert|combine|also\\s+(?:add|use)|switch(?:\\s+to)?|change(?:\\s+to)?|replace(?:\\s+with)?|merge(?:\\s+with)?)\\s+)?(?:template(?:s)?\\s+(?:ids?|numbers?|no\\.?)|combined\\s+templates?)\\s*[:\\s#-]*` +
+      listTailPattern +
+      `\\b\\.?`,
+    'gi'
+  );
+  const unbracedVerbDirectRegex = new RegExp(
+    `(?:^|\\b)((?:add|use|apply|insert|combine|also\\s+(?:add|use)|switch(?:\\s+to)?|change(?:\\s+to)?|replace(?:\\s+with)?|merge(?:\\s+with)?)\\s+)templates?\\s*[:\\s#-]*` +
       listTailPattern +
       `\\b\\.?`,
     'gi'
@@ -631,6 +675,7 @@ export function extractSpokenTemplateDirective(findings: string[]): {
     { regex: bracedTemplateRegex, rawTokenGroupIndex: 2 },
     { regex: bracedPrefixedIdRegex, rawTokenGroupIndex: 2 },
     { regex: unbracedRegex, rawTokenGroupIndex: 2 },
+    { regex: unbracedVerbDirectRegex, rawTokenGroupIndex: 2 },
     { regex: explicitPrefixedTagRegex, rawTokenGroupIndex: 99 },
   ];
 
@@ -639,7 +684,7 @@ export function extractSpokenTemplateDirective(findings: string[]): {
     const isBold = /^BOLD::/i.test(rawFinding);
     let working = rawFinding.replace(/^BOLD::/i, '').trim();
 
-    const rawMatches: Array<{ start: number; end: number; verb: string; idSegment: string }> = [];
+    const rawMatches: Array<{ start: number; end: number; verb: string; idSegment: string; full: string }> = [];
     for (const { regex, rawTokenGroupIndex } of candidateRegexes) {
       regex.lastIndex = 0;
       for (const m of working.matchAll(regex)) {
@@ -661,6 +706,7 @@ export function extractSpokenTemplateDirective(findings: string[]): {
           end: m.index + full.length,
           verb: (m[1] || '').toLowerCase(),
           idSegment,
+          full,
         });
       }
     }
@@ -677,6 +723,9 @@ export function extractSpokenTemplateDirective(findings: string[]): {
       for (const item of accepted) {
         if (/(?:switch|change|replace)/i.test(item.verb)) {
           mode = 'replace';
+        }
+        if (/\b(?:merge|merging|merged|combine|combining|combined)\b/i.test(item.verb || item.full)) {
+          wantsMerge = true;
         }
         const ids = splitSpokenIdList(item.idSegment);
         for (const id of ids) {
@@ -708,6 +757,7 @@ export function extractSpokenTemplateDirective(findings: string[]): {
     templateId: detectedIds[0] || null,
     templateIds: detectedIds,
     mode,
+    wantsMerge,
     cleanedFindings: cleaned,
   };
 }
@@ -855,6 +905,35 @@ export function splitMultiPatientFindings(findings: string[]): PatientReportSegm
       }
       if (splitChunks.length > 1) {
         chunks.splice(0, chunks.length, ...splitChunks);
+      }
+    } else {
+      // If 2+ separate spoken template directives (e.g. "{add template id 5} ... {add template id 12}")
+      // appear across distinct sections WITHOUT explicit "merge"/"combine", split into separate reports by default!
+      const fullDirective = extractSpokenTemplateDirective(lines);
+      if (!fullDirective.wantsMerge) {
+        const subChunks: RawChunk[] = [];
+        let curr: string[] = [];
+        let currHasDirective = false;
+        let currHasContent = false;
+        for (const line of lines) {
+          const lineDir = extractSpokenTemplateDirective([line]);
+          const lineHasDirective = lineDir.templateIds.length > 0;
+          const lineHasContent = lineDir.cleanedFindings.length > 0;
+          if (lineHasDirective && currHasDirective && currHasContent && curr.length > 0) {
+            subChunks.push({ lines: curr });
+            curr = [line];
+            currHasDirective = true;
+            currHasContent = lineHasContent;
+          } else {
+            curr.push(line);
+            if (lineHasDirective) currHasDirective = true;
+            if (lineHasContent) currHasContent = true;
+          }
+        }
+        if (curr.length > 0) subChunks.push({ lines: curr });
+        if (subChunks.length > 1) {
+          chunks.splice(0, chunks.length, ...subChunks);
+        }
       }
     }
   }

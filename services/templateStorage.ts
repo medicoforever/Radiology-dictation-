@@ -21,6 +21,7 @@ export interface UserTemplate {
   modality?: string;
   category?: string;
   lines?: string[];
+  skillPrompt?: string;
 }
 
 const DB_NAME = 'RadiologyDictationTemplatesDB';
@@ -325,6 +326,7 @@ export async function getUserTemplates(): Promise<UserTemplate[]> {
         modality: t.modality,
         category: t.category,
         lines: t.lines,
+        skillPrompt: t.skillPrompt,
       };
     });
 
@@ -450,6 +452,7 @@ export async function findTemplateByIdOrNumber(
   docxBase64?: string;
   fileName?: string;
   skillPrompt?: string;
+  images?: Array<{ data: string; mimeType: string }>;
   templateId?: string;
 } | null> {
   if (!idOrNum || !idOrNum.trim()) return null;
@@ -539,15 +542,27 @@ export async function findTemplateByIdOrNumber(
     });
 
     if (matchedCustom) {
+      const fallbackText =
+        matchedCustom.text ||
+        matchedCustom.docxFile?.extractedText ||
+        (matchedCustom.lines ? matchedCustom.lines.join('\n') : '');
+      const fallbackLines =
+        matchedCustom.lines && matchedCustom.lines.length > 0
+          ? matchedCustom.lines
+          : fallbackText
+            ? fallbackText.split('\n').map(l => l.trim()).filter(Boolean)
+            : [];
       return {
         id: matchedCustom.id,
         name: matchedCustom.name,
         category: matchedCustom.category || 'CUSTOM',
         modality: matchedCustom.modality,
-        lines: matchedCustom.lines || (matchedCustom.text ? matchedCustom.text.split('\n') : []),
-        content: matchedCustom.text || (matchedCustom.lines ? matchedCustom.lines.join('\n') : ''),
+        lines: fallbackLines,
+        content: fallbackText,
         docxBase64: matchedCustom.docxFile?.data,
         fileName: matchedCustom.docxFile?.name,
+        skillPrompt: matchedCustom.skillPrompt,
+        images: matchedCustom.images || [],
         templateId: matchedCustom.templateId || (matchedCustom.templateNumber ? `C${matchedCustom.templateNumber}` : 'C1')
       };
     }

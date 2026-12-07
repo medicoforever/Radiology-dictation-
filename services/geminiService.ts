@@ -89,6 +89,7 @@ import {
   findBuiltinTemplates,
   joinMultiPatientFindings,
   splitMultiPatientFindings,
+  stripTemplateTagsFromCustomInstructions,
 } from "./templateHandling";
 
 export {
@@ -2454,9 +2455,11 @@ async function resolveAndApplySpokenTemplates(
 
   const normalizeCompareId = (id: string): string => canonicalizeTemplateIdToken(id).toLowerCase();
 
-  const activeTagIds = extractTemplateTagIds(opts.customPrompt);
+  const activeTagSource = [opts.customDocx?.templatePrompt, opts.customPrompt].filter(Boolean).join('\n');
+  const activeTagIds = extractTemplateTagIds(activeTagSource);
   const activeSet = new Set(activeTagIds.map(normalizeCompareId));
   const spokenCompareIds = templateIds.map(normalizeCompareId);
+  const pureUserInstructions = stripTemplateTagsFromCustomInstructions(opts.customPrompt);
 
   // If the only emitted template IDs are already active in the prompt, just strip the echo token cleanly
   const hasNewSpokenId = spokenCompareIds.some(id => !activeSet.has(id));
@@ -2530,7 +2533,7 @@ async function resolveAndApplySpokenTemplates(
     templatesToBundle.length === 1 ? templatesToBundle[0] : templatesToBundle,
     opts.model,
     opts.audioBlobs,
-    bundle.promptText,
+    pureUserInstructions,
     bundle.docxData,
     opts.abortSignal,
     mergedImages,
@@ -2576,12 +2579,13 @@ function buildProcessAudioStaticParts(params: {
   }
 
   const macroContext = getMacroPromptContext();
+  const cleanUserInstructions = templateInfo.userInstructions || stripTemplateTagsFromCustomInstructions(customPrompt);
   const spokenTemplateReminder = templateInfo.isTemplateMode
-    ? `SPOKEN TEMPLATE ID ADDITION/SWITCH: If the radiologist explicitly speaks another Template ID in the audio (e.g., "add template id 15", "template id 200", "combine with template id C1", "switch to template id 42"), emit "{add template id [ID]}" (e.g. "{add template id 200}" or "{template id 1, 200}") at the very beginning of that patient's block (if 2+ patients, keep each patient's token strictly inside their own "--- PATIENT N REPORT ---" block). Do NOT emit unless explicit numeric (1-300), add_XXX, or C-code IDs were spoken.`
-    : '';
+    ? `SPOKEN TEMPLATE ID ADDITION/SWITCH: If the radiologist explicitly speaks another Template ID in the audio (e.g., "add template id 15", "template id 200", "add template id C1", "switch to template id 42"), emit "{add template id [ID]}" at the beginning of that patient's block. If 2+ templates are spoken for separate studies WITHOUT explicitly saying "merge" or "combine", separate them with "BOLD::--- PATIENT N REPORT ---" and put each "{add template id [ID]}" inside its own block. Only emit "{merge template id [ID1, ID2]}" if explicitly asked to merge/combine them.`
+    : `SPOKEN TEMPLATE SEPARATE-BY-DEFAULT RULE: If the user says "add template id [X]" for two or more templates/patients WITHOUT explicitly saying "merge" or "combine", output separate "BOLD::--- PATIENT N REPORT ---" blocks each with its own "{add template id [ID]}". Only output "{merge template id [ID1, ID2]}" when explicitly told to merge or combine.`;
   const prompt = [
-    customPrompt
-      ? `${basePrompt}\n\nCustom Instructions (Reminder):\n${customPrompt}`
+    cleanUserInstructions
+      ? `${basePrompt}\n\nCustom Instructions (HIGHEST PRIORITY — Always apply alongside any template):\n${cleanUserInstructions}`
       : basePrompt,
     macroContext,
     spokenTemplateReminder,
@@ -2773,7 +2777,7 @@ export const processAudio = async (
                   foundTemplates.length === 1 ? foundTemplates[0] : foundTemplates,
                   winningModel,
                   undefined,
-                  bundle.promptText,
+                  stripTemplateTagsFromCustomInstructions(customPrompt),
                   bundle.docxData,
                   abortSignal,
                   mergedImages,
@@ -2853,9 +2857,95 @@ export const processAudio = async (
       });
     }
 
-    // Single-patient path
+    // Single-patient path (or multi-template separate reports when 2+ spoken IDs lack explicit "merge")
     let resolvedTemplateName = templateInfo.templateName;
-    const { templateIds } = extractSpokenTemplateDirective(rawFindings);
+    const spokenSingleDir = extractSpokenTemplateDirective(rawFindings);
+    const { templateIds, wantsMerge, cleanedFindings: singleCleanedFindings } = spokenSingleDir;
+    const pureUserInstructions = stripTemplateTagsFromCustomInstructions(customPrompt);
+
+    if (templateIds.length >= 2 && !wantsMerge && !templateInfo.isTemplateMode) {
+      const resolvedSeparate = (
+        await Promise.all(templateIds.map((id) => findTemplateByIdOrNumber(id)))
+      ).filter((tpl): tpl is NonNullable<typeof tpl> => Boolean(tpl));
+      if (resolvedSeparate.length >= 2) {
+        const baseForEach =
+          options?.mergeBaseFindings && options.mergeBaseFindings.length > 0
+            ? [...options.mergeBaseFindings, ...(singleCleanedFindings.length > 0 ? singleCleanedFindings : rawFindings)]
+            : singleCleanedFindings.length > 0
+              ? singleCleanedFindings
+              : rawFindings;
+        let firstSpokenRes: SpokenTemplateResolution | null = null;
+        const separateSegments = await Promise.all(
+          resolvedSeparate.map(async (tpl, idx): Promise<PatientReportSegment> => {
+            const singleBundle = await buildCombinedTemplateBundle([tpl]);
+            const mergedImages = mergeTemplateImages(customImages, singleBundle.images);
+            if (!firstSpokenRes) {
+              firstSpokenRes = {
+                templateIds: [templateIds[idx]],
+                templateName: singleBundle.name,
+                promptText: singleBundle.promptText,
+                docxData: singleBundle.docxData,
+                images: mergedImages,
+              };
+            }
+            try {
+              const merged = await mergeDictatedFindingsWithTemplate(
+                baseForEach,
+                tpl,
+                winningModel,
+                undefined,
+                pureUserInstructions,
+                singleBundle.docxData,
+                abortSignal,
+                mergedImages,
+                {
+                  onRoutingUpdate: options?.onRoutingUpdate,
+                  onFlexProgress: options?.onFlexProgress,
+                  switchToInstantSignal: options?.switchToInstantSignal,
+                }
+              );
+              if (merged.winningModel && merged.winningModel !== winningModel) {
+                finalWinningModel = merged.winningModel;
+              }
+              const cleanSeg = extractSpokenTemplateDirective(merged).cleanedFindings;
+              return {
+                id: `patient_${idx + 1}`,
+                label: `Patient ${idx + 1}`,
+                templateIds: [templateIds[idx]],
+                templateName: singleBundle.name,
+                findings: cleanSeg.length > 0 ? cleanSeg : merged,
+              };
+            } catch (sepErr: any) {
+              if (sepErr?.name === 'AbortError' || abortSignal?.aborted) throw sepErr;
+              console.warn(`Separate template merge failed for template ${tpl.name}:`, sepErr);
+              return {
+                id: `patient_${idx + 1}`,
+                label: `Patient ${idx + 1}`,
+                templateIds: [templateIds[idx]],
+                templateName: singleBundle.name,
+                findings: baseForEach,
+              };
+            }
+          })
+        );
+        if (firstSpokenRes) {
+          try {
+            options?.onSpokenTemplateResolved?.(firstSpokenRes);
+          } catch (cbErr) {
+            console.warn('onSpokenTemplateResolved callback notice:', cbErr);
+          }
+        }
+        const joinedSeparate = joinMultiPatientFindings(separateSegments);
+        options?.onPatientReportsResolved?.(separateSegments);
+        options?.onModelResolved?.({ requestedModel: targetModel, winningModel: finalWinningModel });
+        return attachResultMetadata(joinedSeparate, {
+          patientReports: separateSegments,
+          winningModel: finalWinningModel,
+          requestedModel: targetModel,
+        });
+      }
+    }
+
     let finalFindings: string[];
     if (templateIds.length > 0) {
       try {
@@ -3342,9 +3432,10 @@ Carefully integrate these dictated findings into the "${templateName}" baseline 
     });
   }
 
-  if (customPrompt && customPrompt.trim()) {
+  const cleanMergeUserInstructions = stripTemplateTagsFromCustomInstructions(customPrompt);
+  if (cleanMergeUserInstructions) {
     parts.push({
-      text: `Additional User Instructions:\n${customPrompt.trim()}`
+      text: `Additional User Custom Instructions (HIGHEST PRIORITY — Always obey alongside template):\n${cleanMergeUserInstructions}`
     });
   }
 
@@ -3838,8 +3929,10 @@ ${JSON.stringify({ findings: currentFindings })}
   const templateInfo = detectAndExtractTemplate(customPrompt, customImages, customDocx);
   if (templateInfo.isTemplateMode && templateInfo.templateContextPrompt) {
     prompt += `\n\n${templateInfo.templateContextPrompt}`;
-  } else if (customPrompt) {
-    prompt += `\n\nAdditionally, follow these custom instructions when processing the request:\n${customPrompt}`;
+  }
+  const cleanModifyUserInstructions = templateInfo.userInstructions || stripTemplateTagsFromCustomInstructions(customPrompt);
+  if (cleanModifyUserInstructions) {
+    prompt += `\n\nAdditionally, strictly follow these user custom instructions (HIGHEST PRIORITY):\n${cleanModifyUserInstructions}`;
   }
 
   const macroContext = getMacroPromptContext();
@@ -5264,13 +5357,14 @@ export function resolveCustomInstructionsAndTemplate(
   templateType: 'docx' | 'image' | 'builtin' | 'custom_text' | 'none';
 } {
   const detected = detectAndExtractTemplate(customPrompt, customImages, customDocx);
+  const pureLiveUserInstructions = detected.userInstructions || stripTemplateTagsFromCustomInstructions(customPrompt);
 
-  const instructionsText = customPrompt && customPrompt.trim()
+  const instructionsText = pureLiveUserInstructions
     ? `
 ================================================================================
 CRITICAL USER CUSTOM INSTRUCTIONS (HIGHEST PRIORITY):
 """
-${customPrompt.trim()}
+${pureLiveUserInstructions}
 """
 MANDATORY PRECEDENCE:
 - You MUST strictly apply and obey all user custom instructions above!
@@ -5429,6 +5523,7 @@ STRICT RADIOLOGY TRANSCRIPTION & MEDICAL FORMATTING RULES:
 3. **Prefix Marker for Findings**: You MUST prefix every standard finding line with the special marker \`BOLD::\` (unless template normal findings or custom instructions specify otherwise).
 4. **Clinical Profile**: If clinical history/profile is dictated, format as single paragraph without asterisks, e.g. "Clinical Profile: C/o RTA with TBI (GCS- 15/15)." (do not prefix with BOLD:: and do NOT add any trailing or extra asterisks).
 5. **Impression Section**: If an impression is dictated, combine title and points separated by '###', starting with "IMPRESSION:###point 1###point 2" (do not prefix with BOLD::).
+   - **Spoken Template ID Directives**: If the doctor explicitly says "add template id [1-300 / C1+]" or "use template id [ID]", preserve "{add template id [ID]}" cleanly so final synthesis merges it. If 2+ templates are spoken WITHOUT saying "merge" or "combine", keep each in its own "BOLD::--- PATIENT N REPORT ---" block with "{add template id [ID]}". Only emit "{merge template id [ID1, ID2]}" when explicitly told to merge or combine them.
 6. **Obey Spoken Voice Commands, Sentence Deletions, Voice Undo & Dynamic Modifications**:
    - **VOICE UNDO, REVERT & RESTORE DELETION (CRITICAL)**:
      If the doctor speaks any undo or revert command in this audio segment, such as:
@@ -5730,8 +5825,67 @@ Output MUST be a JSON object with a single "findings" array of strings.`;
     );
     const parsedFindings = extractFindingsFromResponse(rawResponseText);
     if (parsedFindings && parsedFindings.length > 0) {
-      options?.onModelResolved?.({ requestedModel: targetModel, winningModel });
-      return attachResultMetadata(parsedFindings, { winningModel, requestedModel: targetModel });
+      const liveSpokenDir = extractSpokenTemplateDirective(parsedFindings);
+      let finalLiveFindings = parsedFindings;
+      let resolvedWinModel = winningModel;
+      if (liveSpokenDir.templateIds.length > 0) {
+        try {
+          const foundTemplates = (
+            await Promise.all(liveSpokenDir.templateIds.map((id) => findTemplateByIdOrNumber(id)))
+          ).filter((tpl): tpl is NonNullable<typeof tpl> => Boolean(tpl));
+          if (foundTemplates.length > 0) {
+            const cleanLiveFindings = liveSpokenDir.cleanedFindings.length > 0 ? liveSpokenDir.cleanedFindings : parsedFindings;
+            const cleanLiveInstructions = stripTemplateTagsFromCustomInstructions(customPrompt);
+            if (foundTemplates.length >= 2 && !liveSpokenDir.wantsMerge) {
+              const segs = await Promise.all(
+                foundTemplates.map(async (tpl, idx): Promise<PatientReportSegment> => {
+                  const singleBundle = await buildCombinedTemplateBundle([tpl]);
+                  const merged = await mergeDictatedFindingsWithTemplate(
+                    cleanLiveFindings,
+                    tpl,
+                    winningModel,
+                    undefined,
+                    cleanLiveInstructions,
+                    singleBundle.docxData,
+                    options?.abortSignal,
+                    mergeTemplateImages(customImages, singleBundle.images),
+                    options
+                  );
+                  if (merged.winningModel) resolvedWinModel = merged.winningModel;
+                  const cleanM = extractSpokenTemplateDirective(merged).cleanedFindings;
+                  return {
+                    id: `patient_${idx + 1}`,
+                    label: `Patient ${idx + 1}`,
+                    templateName: singleBundle.name,
+                    findings: cleanM.length > 0 ? cleanM : merged,
+                  };
+                })
+              );
+              finalLiveFindings = joinMultiPatientFindings(segs);
+            } else {
+              const bundle = await buildCombinedTemplateBundle(foundTemplates);
+              const merged = await mergeDictatedFindingsWithTemplate(
+                cleanLiveFindings,
+                foundTemplates.length === 1 ? foundTemplates[0] : foundTemplates,
+                winningModel,
+                undefined,
+                cleanLiveInstructions,
+                bundle.docxData,
+                options?.abortSignal,
+                mergeTemplateImages(customImages, bundle.images),
+                options
+              );
+              if (merged.winningModel) resolvedWinModel = merged.winningModel;
+              const cleanM = extractSpokenTemplateDirective(merged).cleanedFindings;
+              finalLiveFindings = cleanM.length > 0 ? cleanM : merged;
+            }
+          }
+        } catch (liveTplErr) {
+          console.warn('[Synthesize Live Report] Spoken template merge notice:', liveTplErr);
+        }
+      }
+      options?.onModelResolved?.({ requestedModel: targetModel, winningModel: resolvedWinModel });
+      return attachResultMetadata(finalLiveFindings, { winningModel: resolvedWinModel, requestedModel: targetModel });
     }
     return attachResultMetadata(rawFindings, { requestedModel: targetModel });
   } catch (err: any) {

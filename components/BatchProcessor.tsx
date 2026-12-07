@@ -411,10 +411,9 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
 
         const mergedImages = mergeTemplateImages(targetBatch.customImages, bundle.images);
 
-        // Update batch configuration with template & open RTF editor immediately
+        // Update batch configuration with template (keeping user customPrompt intact) & open RTF editor immediately
         setBatches(prev => prev.map(b => b.id === batchId ? {
             ...b,
-            customPrompt: bundle.promptText,
             customDocx: bundle.docxData,
             customImages: mergedImages,
         } : b));
@@ -434,7 +433,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                 templates,
                 requested,
                 targetBatch.audioBlobs,
-                bundle.promptText,
+                targetBatch.customPrompt || globalCustomPrompt,
                 bundle.docxData,
                 undefined,
                 mergedImages,
@@ -512,24 +511,21 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
         setUpcomingTemplateState(getUpcomingTemplate());
         const unsubscribe = subscribeToUpcomingTemplate((config) => {
             setUpcomingTemplateState(config);
+            setGlobalCustomDocx(config?.docxData || null);
             if (config) {
-                // Prepopulate idle/unprocessed batches that don't have custom edits yet
-                setBatches(prev => prev.map(b => (!b.findings && (!b.customPrompt || b.customPrompt === globalCustomPrompt)) ? {
+                setBatches(prev => prev.map(b => (!b.findings && !b.customDocx) ? {
                     ...b,
-                    customPrompt: config.promptText,
                     customDocx: config.docxData || null
                 } : b));
             } else {
-                // If cleared, revert batches that had the upcoming template back to globalCustomPrompt
-                setBatches(prev => prev.map(b => (!b.findings && b.customPrompt && b.customPrompt.startsWith('[TEMPLATE_ID:')) ? {
+                setBatches(prev => prev.map(b => (!b.findings && b.customDocx) ? {
                     ...b,
-                    customPrompt: globalCustomPrompt,
                     customDocx: null
                 } : b));
             }
         });
         return unsubscribe;
-    }, [globalCustomPrompt]);
+    }, []);
     const [isMakingSelection, setIsMakingSelection] = useState<boolean>(false);
 
     // State for 'Complex Impression Generation' per batch
@@ -696,7 +692,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                 findings: null,
                 status: 'complete',
                 selectedModel: selectedModel,
-                customPrompt: currentUpcoming ? currentUpcoming.promptText : globalCustomPrompt,
+                customPrompt: globalCustomPrompt,
                 customDocx: currentUpcoming ? (currentUpcoming.docxData || null) : globalCustomDocx,
                 customImages: [...globalCustomImages],
             }));
@@ -924,7 +920,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                 findings: null,
                 status: 'complete',
                 selectedModel: selectedModel,
-                customPrompt: currentUpcoming ? currentUpcoming.promptText : globalCustomPrompt,
+                customPrompt: globalCustomPrompt,
                 customDocx: currentUpcoming ? (currentUpcoming.docxData || null) : globalCustomDocx,
                 customImages: [...globalCustomImages],
             }));
@@ -1205,7 +1201,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
             status: 'idle',
             isChatting: false,
             selectedModel: selectedModel,
-            customPrompt: currentUpcoming ? currentUpcoming.promptText : globalCustomPrompt,
+            customPrompt: globalCustomPrompt,
             customDocx: currentUpcoming ? (currentUpcoming.docxData || null) : globalCustomDocx,
             customImages: [...globalCustomImages],
         };
@@ -1460,7 +1456,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                     findings: null,
                     status: 'complete',
                     selectedModel: selectedModel,
-                    customPrompt: currentUpcoming ? currentUpcoming.promptText : globalCustomPrompt,
+                    customPrompt: globalCustomPrompt,
                     customDocx: currentUpcoming ? (currentUpcoming.docxData || null) : globalCustomDocx,
                     customImages: [...globalCustomImages],
                 }));
@@ -1517,7 +1513,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                     findings: null,
                     status: 'complete',
                     selectedModel: selectedModel,
-                    customPrompt: currentUpcoming ? currentUpcoming.promptText : globalCustomPrompt,
+                    customPrompt: globalCustomPrompt,
                     customDocx: currentUpcoming ? (currentUpcoming.docxData || null) : globalCustomDocx,
                     customImages: [...globalCustomImages],
                 }));
@@ -1637,7 +1633,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
             setBatches(prev => prev.map(b => b.id === batch.id ? { ...b, prefilterStats, compactedAudioBlob } : b));
 
             const currentUpcoming = getUpcomingTemplate();
-            const effectivePrompt = batch.customPrompt || (currentUpcoming ? currentUpcoming.promptText : globalCustomPrompt);
+            const effectivePrompt = batch.customPrompt || globalCustomPrompt;
             const effectiveDocx = batch.customDocx || (currentUpcoming ? (currentUpcoming.docxData || null) : globalCustomDocx);
             let spokenPrompt = effectivePrompt;
             let spokenDocx = effectiveDocx;
@@ -1645,7 +1641,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
             let hadSpokenTemplate = false;
             const makeSpokenHandler = () => (resolved: SpokenTemplateResolution) => {
                 hadSpokenTemplate = true;
-                spokenPrompt = resolved.promptText;
+                spokenPrompt = [resolved.promptText, effectivePrompt].filter(Boolean).join('\n\n');
                 spokenDocx = resolved.docxData;
                 spokenImages = mergeTemplateImages(batch.customImages, resolved.images);
                 setBatchRtfViewIds(prev => ({ ...prev, [batch.id]: true }));
@@ -1707,7 +1703,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                 prefilterStats,
                 compactedAudioBlob,
                 ...(isValidSynced ? { selectedModel: resolvedModel } : {}),
-                ...(hadSpokenTemplate ? { customPrompt: spokenPrompt, customDocx: spokenDocx, customImages: spokenImages } : {}),
+                ...(hadSpokenTemplate ? { customDocx: spokenDocx, customImages: spokenImages } : {}),
             } : b));
             if (isValidSynced && resolvedModel !== requestedModel) {
                 handleBatchAutoSync(batch.id, resolvedModel, requestedModel);
@@ -1794,7 +1790,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                     id: b.id,
                     name: b.name,
                     modelInput,
-                    customPrompt: b.customPrompt || (currentUpcoming ? currentUpcoming.promptText : globalCustomPrompt),
+                    customPrompt: b.customPrompt || globalCustomPrompt,
                     customImages: b.customImages || null,
                     customDocx: b.customDocx || (currentUpcoming ? (currentUpcoming.docxData || null) : globalCustomDocx),
                 });
@@ -2030,7 +2026,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                     onSpokenTemplateResolved: (resolved: SpokenTemplateResolution) => {
                         if (abortController.signal.aborted || batchProcessingIdRef.current[batchId] !== currentReqId) return;
                         hadSpokenTemplate = true;
-                        spokenPrompt = resolved.promptText;
+                        spokenPrompt = [resolved.promptText, batch.customPrompt || globalCustomPrompt].filter(Boolean).join('\n\n');
                         spokenDocx = resolved.docxData;
                         spokenImages = mergeTemplateImages(batch.customImages, resolved.images);
                         setBatchRtfViewIds(prev => ({ ...prev, [batchId]: true }));
@@ -2061,7 +2057,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                     prefilterStats: nextPrefilterStats,
                     compactedAudioBlob: nextCompactedAudioBlob,
                     ...(isValidSynced ? { selectedModel: resolvedModel } : {}),
-                    ...(hadSpokenTemplate ? { customPrompt: spokenPrompt, customDocx: spokenDocx, customImages: spokenImages } : {}),
+                    ...(hadSpokenTemplate ? { customDocx: spokenDocx, customImages: spokenImages } : {}),
                 } : b);
                 saveBatchesToDrive(updated);
                 return updated;
@@ -2817,7 +2813,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                         },
                         onSpokenTemplateResolved: (resolved: SpokenTemplateResolution) => {
                             hadSpokenTemplate = true;
-                            spokenPrompt = resolved.promptText;
+                            spokenPrompt = [resolved.promptText, batch.customPrompt || globalCustomPrompt].filter(Boolean).join('\n\n');
                             spokenDocx = resolved.docxData;
                             spokenImages = mergeTemplateImages(batch.customImages, resolved.images);
                             setBatchRtfViewIds(prev => ({ ...prev, [batchId]: true }));
@@ -2846,7 +2842,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                         prefilterStats: useExperimentalAudioFilter
                             ? mergePrefilterStats(b.prefilterStats, continueStats)
                             : b.prefilterStats,
-                        ...(hadSpokenTemplate ? { customPrompt: spokenPrompt, customDocx: spokenDocx, customImages: spokenImages } : {}),
+                        ...(hadSpokenTemplate ? { customDocx: spokenDocx, customImages: spokenImages } : {}),
                     } : b);
                     saveBatchesToDrive(updated);
                     return updated;
@@ -2936,7 +2932,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                         },
                         onSpokenTemplateResolved: (resolved: SpokenTemplateResolution) => {
                             hadSpokenTemplate = true;
-                            spokenPrompt = resolved.promptText;
+                            spokenPrompt = [resolved.promptText, batchToModify.customPrompt || globalCustomPrompt].filter(Boolean).join('\n\n');
                             spokenDocx = resolved.docxData;
                             spokenImages = mergeTemplateImages(batchToModify.customImages, resolved.images);
                             setBatchRtfViewIds(prev => ({ ...prev, [batchId]: true }));
@@ -2960,7 +2956,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                     chatHistory: updatedChatHistory,
                     isChatting: false,
                     ...(isValidSynced ? { selectedModel: resolvedModel } : {}),
-                    ...(hadSpokenTemplate ? { customPrompt: spokenPrompt, customDocx: spokenDocx, customImages: spokenImages } : {}),
+                    ...(hadSpokenTemplate ? { customDocx: spokenDocx, customImages: spokenImages } : {}),
                  } : b));
                 if (isValidSynced && resolvedModel !== requested) {
                     handleBatchAutoSync(batchId, resolvedModel, requested);
@@ -3470,7 +3466,10 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                 onClose={() => setTemplateModalBatchId(null)}
                 templates={REPORT_TEMPLATES}
                 onSelectTemplate={handleSelectBatchTemplateToMerge}
-                currentPrompt={batches.find(b => b.id === templateModalBatchId)?.customPrompt || ''}
+                currentPrompt={(() => {
+                    const tb = batches.find(b => b.id === templateModalBatchId);
+                    return tb?.customDocx?.templatePrompt || tb?.customPrompt || '';
+                })()}
             />
             {copier && copier.visible && (
                 <SelectionCopier

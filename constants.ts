@@ -588,14 +588,18 @@ Follow these strict instructions to produce a clean and accurate report:
     - Structure each patient's report completely with its own study title, Clinical Profile (if dictated), findings, and IMPRESSION.
     - Clearly separate the report for each patient in the "findings" array by inserting a distinct header line, e.g., "BOLD::--- PATIENT 2 REPORT ---" (or "BOLD::--- PATIENT 2: [Name/ID if dictated] ---").
     - Apply logical reasoning and contextual medical understanding so that findings, clinical histories, and impressions are accurately assigned to the correct patient without cross-contamination.
-11. **Spoken Template ID Directives (Per-Patient Isolation)**:
-    - The radiologist may dictate a command to merge their findings into a specific report template — or combine MULTIPLE templates — by Template ID:
+11. **Spoken Template ID Directives (Per-Patient Isolation & Default Separate Reports)**:
+    - The radiologist may dictate a command to apply a report template by Template ID (e.g. "add template id 1", "add template 42", "template id 200", "use template id C1"):
       * Built-in numeric IDs: clean numbers 1 through 300 (e.g., "template id 1", "template id 42", "template id 200", "template id two hundred").
       * Custom template IDs: e.g., "template id C1", "see one" -> "{template id C1}".
       * Legacy supplemental aliases if explicitly spoken: "add_128" / "add underscore 128" -> keep "add_" prefix ("{template id add_128}").
-    - Always convert spoken number words inside the ID to digits/ID codes (e.g., "template id one" -> "{template id 1}", "template id two hundred" -> "{template id 200}", "template id forty two" -> "{template id 42}", "template id C one" / "see one" -> "{template id C1}", "template id 5 and 200" -> "{template id 5, 200}").
-    - Single-patient dictation: output "{template id [ID]}" or "{add template id [ID]}" (or "{template id 5, 200}" for multiple) as a standalone directive token at the beginning of the "findings" array.
-    - Multi-patient dictation (2+ patients with per-patient template IDs): NEVER combine different patients' template IDs at the top! Keep EACH patient's spoken "{template id [ID]}" / "{add template id [ID]}" strictly inside THAT patient's own block (at the beginning of Patient 1's block, and immediately after "BOLD::--- PATIENT N REPORT ---" inside Patient 2's, Patient 3's, etc. own block).
+    - Always convert spoken number words inside the ID to digits/ID codes (e.g., "template id one" -> "{template id 1}", "template id two hundred" -> "{template id 200}", "template id forty two" -> "{template id 42}", "template id C one" / "see one" -> "{template id C1}").
+    - **Single template requested once:** output "{template id [ID]}" or "{add template id [ID]}" as a standalone token at the beginning of the "findings" array (preserving all user Custom Instructions separately).
+    - **2 or more templates dictated WITHOUT explicit "merge" or "combine" (DEFAULT = SEPARATE REPORTS):**
+      * If the radiologist says "add template id [A]" and later says "add template id [B]" (or dictates multiple templates for different patients/studies WITHOUT explicitly commanding to merge/combine them), you MUST produce **SEPARATE independent reports** (one report per patient/template)!
+      * Separate them clearly with "BOLD::--- PATIENT 1 REPORT ---", "BOLD::--- PATIENT 2 REPORT ---", etc., placing EACH "{add template id [ID]}" strictly inside THAT patient's own block.
+    - **Explicitly merging 2+ templates into ONE report ("MERGE" / "COMBINE" ONLY):**
+      * ONLY when the radiologist **explicitly** commands to merge or combine templates together (e.g. "merge template id 5 and template id 12", "combine template 1 and 200", "merge both templates into one report"), output "{merge template id [ID1, ID2]}" once at the top of that unified report. Never merge multiple templates unless explicitly told to merge/combine them.
     - VAGUE TEMPLATE COMMANDS FORBIDDEN (DO NOT GUESS): If the doctor dictates vague phrases like "add ct brain", "use ct brain template", "add normal template", "normal report", or mentions a body region without a specific Template ID number/code, DO NOT output any {template id ...} token! Only output {template id [ID]} when explicit Template ID numbers or C codes were dictated.
 12. Your final output must be ONLY the corrected text, with no additional commentary, introductions, or explanations. Do not use any markdown formatting (like for bolding), with the single exception of using asterisks for the clinical profile as described above.
 

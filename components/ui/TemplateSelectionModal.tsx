@@ -131,6 +131,7 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({ isOpen,
             docxBase64: t.docxFile?.data,
             fileName: t.docxFile?.name,
             images: t.images || [],
+            skillPrompt: t.skillPrompt,
             isCustom: true,
           }));
         setCustomTemplates(userOnly);
@@ -420,7 +421,7 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({ isOpen,
               </h2>
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Select 1 template or click <strong className="text-blue-600 dark:text-blue-400">+ Add</strong> on multiple templates ({allAvailableTemplates.length} built-in &amp; custom) to combine them into a unified report.
+              Click any template to preview &amp; <strong>Use This Template</strong> — or tick <strong>Merge</strong> on 2+ templates ({allAvailableTemplates.length} built-in &amp; custom) to combine them into one report.
             </p>
           </div>
           <button 
@@ -665,8 +666,8 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({ isOpen,
                     <Sparkles className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
                     <span className="truncate">
                       {selectedTemplates.length === 1
-                        ? '1 Template Staged — click + Add on another to combine'
-                        : `Combined Selection (${selectedTemplates.length} templates)`}
+                        ? '1 Template Staged — tick Merge on a second template if you want to combine them'
+                        : `Merging ${selectedTemplates.length} Templates into 1 Combined Report`}
                     </span>
                   </div>
                   <button
@@ -674,7 +675,7 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({ isOpen,
                     onClick={() => setSelectedTemplates([])}
                     className="text-[11px] font-semibold text-slate-500 hover:text-red-600 dark:text-slate-400 dark:hover:text-red-400 cursor-pointer shrink-0"
                   >
-                    Clear all
+                    Clear selection
                   </button>
                 </div>
                 <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto pr-1">
@@ -779,28 +780,28 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({ isOpen,
                             : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/60'
                         }`}
                       >
-                        {/* Clear Add / Added (#N) button for multi-template combination */}
+                        {/* Clear Merge Toggle Checkbox / Badge */}
                         <button
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
                             toggleTemplateSelection(template);
                           }}
-                          className={`mt-0.5 px-2 py-1 rounded-lg border transition-all shrink-0 cursor-pointer text-[11px] font-bold flex items-center gap-1 ${
+                          className={`mt-0.5 px-2.5 py-1 rounded-lg border transition-all shrink-0 cursor-pointer text-[11px] font-bold flex items-center gap-1 ${
                             isMultiSelected
                               ? 'bg-blue-600 text-white border-blue-600 shadow-xs ring-2 ring-blue-300 dark:ring-blue-800'
-                              : 'bg-blue-50/80 hover:bg-blue-100 text-blue-700 dark:bg-slate-800 dark:hover:bg-blue-950 dark:text-blue-300 border-blue-200 dark:border-slate-600 hover:border-blue-400'
+                              : 'bg-slate-50 hover:bg-blue-50 text-slate-700 hover:text-blue-700 dark:bg-slate-800 dark:hover:bg-blue-950 dark:text-slate-300 border-slate-300 dark:border-slate-600 hover:border-blue-400'
                           }`}
-                          title={isMultiSelected ? `Remove ${template.name} from combined selection` : `Add ${template.name} to combine with other templates`}
-                          aria-label={isMultiSelected ? `Deselect ${template.name}` : `Add ${template.name} to combination`}
+                          title={isMultiSelected ? `Remove ${template.name} from merge` : `Select ${template.name} to merge with another template`}
+                          aria-label={isMultiSelected ? `Uncheck ${template.name} for merge` : `Select ${template.name} for merge`}
                         >
                           {isMultiSelected ? (
                             <>
                               <Check className="w-3 h-3" />
-                              <span>#{multiIndex + 1}</span>
+                              <span>Merge #{multiIndex + 1}</span>
                             </>
                           ) : (
-                            <span>+ Add</span>
+                            <span>☐ Merge</span>
                           )}
                         </button>
 
@@ -835,6 +836,11 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({ isOpen,
                                 {linesCount} lines
                               </span>
                             )}
+                            {template.skillPrompt && template.skillPrompt.trim() && (
+                              <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                                🧠 Skill
+                              </span>
+                            )}
                           </div>
                           <p className="font-bold text-sm text-slate-800 dark:text-slate-100 break-words whitespace-normal leading-snug flex items-center gap-1.5 flex-wrap">
                             <span>{template.name}</span>
@@ -860,10 +866,10 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({ isOpen,
                                 }
                               }}
                               className="flex items-center gap-1 px-2.5 py-1.5 bg-blue-600 hover:bg-blue-700 active:scale-95 text-white text-xs font-bold rounded-lg shadow-xs transition-all cursor-pointer"
-                              title={selectedTemplates.length >= 2 && isMultiSelected ? `Apply combined ${selectedTemplates.length} templates` : `Use ${template.name} only`}
+                              title={selectedTemplates.length >= 2 && isMultiSelected ? `Merge & apply ${selectedTemplates.length} selected templates` : `Use ${template.name}`}
                             >
                               <Check className="w-3.5 h-3.5" />
-                              <span>{selectedTemplates.length >= 2 && isMultiSelected ? `Combine (${selectedTemplates.length})` : selectedTemplates.length >= 1 ? 'Use Only' : 'Select'}</span>
+                              <span>{selectedTemplates.length >= 2 && isMultiSelected ? `Merge (${selectedTemplates.length})` : 'Use This'}</span>
                             </button>
                             <button
                               type="button"
@@ -1235,6 +1241,18 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({ isOpen,
                     </div>
                   </div>
 
+                  {/* Skill Rules Preview (if present on built-in or custom template) */}
+                  {selectedPreview.skillPrompt && selectedPreview.skillPrompt.trim() && (
+                    <div className="bg-emerald-50/70 dark:bg-emerald-950/30 p-3 rounded-xl border border-emerald-200 dark:border-emerald-800/70">
+                      <p className="font-bold text-emerald-800 dark:text-emerald-300 uppercase text-[10px] tracking-wider mb-1">
+                        🧠 Active Template Skill Rules (Auto-activated when this template is used):
+                      </p>
+                      <p className="text-emerald-950 dark:text-emerald-100 font-sans text-xs whitespace-pre-wrap leading-relaxed line-clamp-6">
+                        {selectedPreview.skillPrompt}
+                      </p>
+                    </div>
+                  )}
+
                   {/* Impression */}
                   <div className="bg-blue-50/60 dark:bg-blue-950/40 p-3.5 rounded-xl border border-blue-200 dark:border-blue-900/50">
                     <p className="font-bold text-blue-700 dark:text-blue-400 uppercase text-[10px] tracking-wider mb-1 flex items-center gap-1 font-sans">
@@ -1333,8 +1351,8 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({ isOpen,
                   </p>
                   <p className="text-[11px] text-blue-700 dark:text-blue-300 hidden sm:block">
                     {selectedTemplates.length === 1
-                      ? 'Click "+ Add" on any other template above to combine more regions'
-                      : 'Multi-template cohesive report combination (use ↑/↓ above to reorder)'}
+                      ? 'Tick "☐ Merge" on a second template above to combine into one report, or click Use Staged Template'
+                      : 'Selected templates will merge into 1 combined report (use ↑/↓ above to reorder)'}
                   </p>
                 </div>
               </div>
@@ -1366,7 +1384,7 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({ isOpen,
                 <span>
                   {selectedTemplates.length === 1
                     ? 'Use Staged Template'
-                    : `Combine & Apply (${selectedTemplates.length} Templates)`}
+                    : `Merge & Use (${selectedTemplates.length} Templates)`}
                 </span>
               </button>
 
