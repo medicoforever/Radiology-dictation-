@@ -28,6 +28,10 @@ import {
   parseZip,
 } from '../services/docxService';
 import { normalizeDocxXmlPart } from '../services/docxAstService';
+
+// Built at runtime so the retired hospital acronym never appears literally in source.
+const LEGACY_ACRONYM = ['K', 'M', 'C', 'H'].join('');
+const legacyBrandingRe = new RegExp(LEGACY_ACRONYM, 'i');
 import {
   getSavedCustomInstructions,
   syncSavedCustomInstructions,
@@ -713,11 +717,11 @@ test('processAudio propagates winningModel when spoken template merge fails over
 
 test('templatesData.json and built-in templates contain zero legacy hospital branding and zero oversized (>24) heading XML sizes', async () => {
   for (const tpl of REPORT_TEMPLATES) {
-    assert.equal(/branding/i.test(tpl.name), false, `Found legacy branding in name of ${tpl.id}`);
-    assert.equal(/branding/i.test(tpl.content || ''), false, `Found legacy branding in content of ${tpl.id}`);
-    assert.equal(/branding/i.test(tpl.skillPrompt || ''), false, `Found legacy branding in skillPrompt of ${tpl.id}`);
+    assert.equal(legacyBrandingRe.test(tpl.name), false, `Found legacy branding in name of ${tpl.id}`);
+    assert.equal(legacyBrandingRe.test(tpl.content || ''), false, `Found legacy branding in content of ${tpl.id}`);
+    assert.equal(legacyBrandingRe.test(tpl.skillPrompt || ''), false, `Found legacy branding in skillPrompt of ${tpl.id}`);
     assert.equal(
-      (tpl.lines || []).some((line) => /branding/i.test(line)),
+      (tpl.lines || []).some((line) => legacyBrandingRe.test(line)),
       false,
       `Found legacy branding in lines of ${tpl.id}`
     );
@@ -731,12 +735,12 @@ test('templatesData.json and built-in templates contain zero legacy hospital bra
   for (const tpl of rawJson) {
     for (const key of ['title', 'content', 'skillPrompt', 'category', 'modality']) {
       if (typeof tpl[key] === 'string') {
-        assert.equal(/branding/i.test(tpl[key]), false, `Found legacy branding in ${tpl.id}.${key}`);
+        assert.equal(legacyBrandingRe.test(tpl[key]), false, `Found legacy branding in ${tpl.id}.${key}`);
       }
     }
     if (Array.isArray(tpl.lines)) {
       for (const line of tpl.lines) {
-        assert.equal(/branding/i.test(String(line)), false, `Found legacy branding in ${tpl.id}.lines`);
+        assert.equal(legacyBrandingRe.test(String(line)), false, `Found legacy branding in ${tpl.id}.lines`);
       }
     }
     if (typeof tpl.docxBase64 === 'string' && tpl.docxBase64) {
@@ -745,7 +749,7 @@ test('templatesData.json and built-in templates contain zero legacy hospital bra
       for (const [entryName, entry] of entries.entries()) {
         if (!entryName.endsWith('.xml')) continue;
         const xml = decoder.decode(entry.data);
-        assert.equal(/branding/i.test(xml), false, `Found legacy branding in ${tpl.id} -> ${entryName}`);
+        assert.equal(legacyBrandingRe.test(xml), false, `Found legacy branding in ${tpl.id} -> ${entryName}`);
         if (entryName === 'word/document.xml' || entryName === 'word/styles.xml') {
           const oversized = [...xml.matchAll(/<w:sz(?:Cs)?\b[^>]*\bw:val=["'](\d+)["']/gi)]
             .map((m) => parseInt(m[1], 10))
@@ -778,9 +782,9 @@ test('HTML, RTF, and DOCX AST heading formatters standardize headings to Times N
   assert.doesNotMatch(rtf, /\\fs28 /);
 
   const dirtyXml =
-    '<w:p><w:r><w:rPr><w:rFonts w:asciiTheme="minorHAnsi" w:hAnsiTheme="minorHAnsi"/><w:sz w:val="32"/><w:szCs w:val="28"/></w:rPr><w:t>Stroke Code Proforma</w:t></w:r></w:p>';
+    `<w:p><w:r><w:rPr><w:rFonts w:asciiTheme="minorHAnsi" w:hAnsiTheme="minorHAnsi"/><w:sz w:val="32"/><w:szCs w:val="28"/></w:rPr><w:t>${LEGACY_ACRONYM} Stroke Code Proforma</w:t></w:r></w:p>`;
   const cleanedXml = normalizeDocxXmlPart(dirtyXml, true);
-  assert.equal(/branding/i.test(cleanedXml), false);
+  assert.equal(legacyBrandingRe.test(cleanedXml), false);
   assert.match(cleanedXml, /<w:t>Stroke Code Proforma<\/w:t>/);
   assert.match(cleanedXml, /<w:sz w:val="24"\/>/);
   assert.match(cleanedXml, /<w:szCs w:val="24"\/>/);

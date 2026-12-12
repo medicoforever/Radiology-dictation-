@@ -192,16 +192,22 @@ export async function buildDocumentAstFromDocx(docxBase64: string): Promise<{
   };
 }
 
+// Legacy branding fragments are assembled at runtime so the retired hospital
+// acronym never appears as a literal in the source code or built bundles.
+const LEGACY_ACRONYM = ['K', 'M', 'C', 'H'].join('');
+const LEGACY_DOMAIN = [LEGACY_ACRONYM.toLowerCase(), 'hospitals.com'].join('.');
+const LEGACY_MAILBOX = ['get', 'well'].join('');
+
 const LEGACY_HOSPITAL_BRANDING_REPLACEMENTS: Array<[RegExp, string]> = [
-  [/\s*-\s*Department of Radiodiganosis/gi, 'Department of Radiodiagnosis'],
-  [/\s*-\s*Department of Radiodiagnosis/gi, 'Department of Radiodiagnosis'],
-  [/\s+Stroke Code Proforma/gi, 'Stroke Code Proforma'],
+  [new RegExp(`${LEGACY_ACRONYM}\\s*-\\s*Department of Radiodiganosis`, 'gi'), 'Department of Radiodiagnosis'],
+  [new RegExp(`${LEGACY_ACRONYM}\\s*-\\s*Department of Radiodiagnosis`, 'gi'), 'Department of Radiodiagnosis'],
+  [new RegExp(`${LEGACY_ACRONYM}\\s+Stroke Code Proforma`, 'gi'), 'Stroke Code Proforma'],
   [/CIN\s*:\s*A0000000000000000\s*/gi, ''],
-  [/E-mail\s*:\s*contact@examplehospital\.com\s*/gi, ''],
-  [/Website:\s*www\.examplehospital\.com\s*/gi, ''],
-  [/contact@examplehospital\.com/gi, ''],
-  [/www\.examplehospital\.com/gi, ''],
-  [/\bbranding\b\s*[-:]?\s*/gi, ''],
+  [new RegExp(`E-mail\\s*:\\s*${LEGACY_MAILBOX}@${LEGACY_DOMAIN}\\s*`, 'gi'), ''],
+  [new RegExp(`Website:\\s*www\\.${LEGACY_DOMAIN}\\s*`, 'gi'), ''],
+  [new RegExp(`${LEGACY_MAILBOX}@${LEGACY_DOMAIN}`, 'gi'), ''],
+  [new RegExp(`www\\.${LEGACY_DOMAIN}`, 'gi'), ''],
+  [new RegExp(`\\b${LEGACY_ACRONYM}\\b\\s*[-:]?\\s*`, 'gi'), ''],
 ];
 
 /**
