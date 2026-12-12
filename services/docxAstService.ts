@@ -205,13 +205,13 @@ const LEGACY_HOSPITAL_BRANDING_REPLACEMENTS: Array<[RegExp, string]> = [
 ];
 
 /**
- * Strips any legacy branding text from XML runs and caps oversized
+ * Strips any legacy hospital branding text from XML runs and caps oversized
  * heading/style font sizes (> 24 half-points = 12pt) to Times New Roman 12pt.
  */
 export function normalizeDocxXmlPart(xml: string, normalizeFontSizes = false): string {
   let out = xml.replace(/(<w:t\b[^>]*>)([^<]*)(<\/w:t>)/gi, (_full, open, text, close) => {
     let cleaned = text;
-    for (const [pattern, replacement] of LEGACY_HOSPITAL_BRANDING_REPLACEMENTS) {
+      for (const [pattern, replacement] of LEGACY_HOSPITAL_BRANDING_REPLACEMENTS) {
       cleaned = cleaned.replace(pattern, replacement);
     }
     return `${open}${cleaned}${close}`;
