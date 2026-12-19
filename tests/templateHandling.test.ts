@@ -14,6 +14,14 @@ import {
   classifyLiveUtteranceWithDecision2,
 } from '../services/transcribeLiveService';
 import {
+  aggregateStyleDecisionStats,
+  buildTextAnalysisChunks,
+  redactPhiFromReportText,
+  splitMultiReportText,
+  stripHtmlToPlainText,
+  stripRtfToPlainText,
+} from '../services/styleLearningService';
+import {
   findBuiltinTemplates,
   detectAndExtractTemplate,
   extractSpokenTemplateDirective,
@@ -1243,4 +1251,68 @@ test('evaluateClinicalQaDecisions runs single-pass multimodal audio + report fai
   assert.equal(callCount, 2);
   assert.equal(fbRes?.assessment.audioFaithfulnessChecked, false);
   assert.equal(fbRes?.assessment.triggeredRules.length, 0);
+});
+
+test('styleLearningService: PHI redaction, multi-report splitting, RTF/HTML stripping, chunk packing, and Decision-2 stats aggregation', () => {
+  const rawMerged = [
+    'Patient Name: John Doe',
+    'MRN: 123456',
+    'Mobile: 9876543210',
+    'Email: doc@hospital.example',
+    'CT BRAIN PLAIN',
+    'No acute intracranial haemorrhage. Normal cerebral parenchyma.',
+    'IMPRESSION:',
+    '• Normal study.',
+    '--------------------',
+    'Patient Name: Jane Smith',
+    'UHID: 998877',
+    'MRI LUMBAR SPINE',
+    'Disc bulge measures 4 x 3 mm. No significant oedema.',
+    'IMPRESSION:',
+    '• Mild lumbar disc bulge.',
+  ].join('\n');
+
+  const redacted = redactPhiFromReportText(rawMerged);
+  assert.equal(redacted.includes('John Doe'), false);
+  assert.equal(redacted.includes('Jane Smith'), false);
+  assert.equal(redacted.includes('9876543210'), false);
+  assert.equal(redacted.includes('doc@hospital.example'), false);
+  assert.ok(redacted.includes('CT BRAIN PLAIN'));
+  assert.ok(redacted.includes('haemorrhage'));
+
+  const split = splitMultiReportText(redacted);
+  assert.equal(split.length, 2);
+  assert.ok(split[0].includes('CT BRAIN PLAIN'));
+  assert.ok(split[1].includes('MRI LUMBAR SPINE'));
+
+  const chunks = buildTextAnalysisChunks('mixed_upload', split, 200);
+  assert.equal(chunks.length, 2);
+  assert.equal(chunks.reduce((s, c) => s + c.reportCount, 0), 2);
+
+  assert.equal(stripRtfToPlainText('{\\rtf1\\ansi Liver is normal.\\par Spleen is normal.}'), 'Liver is normal.\nSpleen is normal.');
+  assert.equal(stripHtmlToPlainText('<p><b>LIVER:</b> Normal&nbsp;size.</p>'), 'LIVER: Normal size.');
+
+  const stats = aggregateStyleDecisionStats([
+    {
+      spelling_variant: { probabilities: { british: 0.92, american: 0.05, mixed: 0.03 } },
+      impression_format: { probabilities: { bulleted: 0.88, numbered: 0.06, paragraph: 0.04, mixed: 0.02 } },
+      impression_has_numbers: { noul: 0.12 },
+      headings_all_caps: { noul: 0.91 },
+      verbosity_level: { score: 1.4 },
+    },
+    {
+      spelling_variant: { probabilities: { british: 0.84, american: 0.1, mixed: 0.06 } },
+      impression_format: { probabilities: { bulleted: 0.8, numbered: 0.1, paragraph: 0.05, mixed: 0.05 } },
+      impression_has_numbers: { noul: 0.18 },
+      headings_all_caps: { noul: 0.85 },
+      verbosity_level: { score: 1.8 },
+    },
+  ]);
+
+  assert.equal(stats.batchesAnalyzed, 2);
+  assert.ok(stats.lines.some((l) => /BRITISH English spelling \(88%\)/.test(l)));
+  assert.ok(stats.lines.some((l) => /bulleted \(84%\)/.test(l)));
+  assert.ok(stats.lines.some((l) => /Avoid numbers\/measurements in Impression \(85%\)/.test(l)));
+  assert.ok(stats.lines.some((l) => /ALL CAPS headings\/titles \(88%\)/.test(l)));
+  assert.ok(stats.lines.some((l) => /Overall Verbosity: standard full-sentence \(score 1\.6\/3\)/.test(l)));
 });

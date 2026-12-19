@@ -8,6 +8,7 @@ import MicIcon from '../icons/MicIcon';
 import StopIcon from '../icons/StopIcon';
 import Spinner from './Spinner';
 import TemplateSelectionModal from './TemplateSelectionModal';
+import StyleLearningModal from './StyleLearningModal';
 import { REPORT_TEMPLATES, ReportTemplate } from '../../constants';
 import ImageIcon from '../icons/ImageIcon';
 import CloseIcon from '../icons/CloseIcon';
@@ -57,6 +58,7 @@ const CustomPromptInput: React.FC<{
 }> = ({ prompt, onPromptChange, className, images = [], onImagesChange, customDocx, onCustomDocxChange, isLiveMode = false, selectedModel, onTemplateApplied }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [isStyleModalOpen, setIsStyleModalOpen] = useState(false);
   const { isRecording, startRecording, stopRecording, error: recorderError } = useAudioRecorder('prompt_voice');
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [transcriptionError, setTranscriptionError] = useState<string | null>(null);
@@ -719,20 +721,31 @@ const CustomPromptInput: React.FC<{
           )}
 
           <div>
-            <div className="flex items-center justify-between gap-2 mb-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
               <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                 Custom Instructions (Separate from Templates — Persists Until Changed or Cleared)
               </label>
-              {prompt.trim().length > 0 && (
+              <div className="flex items-center gap-2.5 shrink-0">
                 <button
                   type="button"
-                  onClick={() => onPromptChange('')}
-                  className="text-xs font-semibold text-red-600 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300 cursor-pointer shrink-0"
-                  title="Clear only your custom instructions (keeps any attached template)"
+                  onClick={() => setIsStyleModalOpen(true)}
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-600 hover:text-indigo-700 dark:text-indigo-400 dark:hover:text-indigo-300 cursor-pointer"
+                  title="Temporarily upload old report files (PDF, DOCX, TXT, RTF, etc.) to generate personalized Custom Instructions on Free Tier"
                 >
-                  Clear Instructions
+                  <SparklesIcon className="w-3.5 h-3.5" />
+                  <span>Learn Style from Files</span>
                 </button>
-              )}
+                {prompt.trim().length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onPromptChange('')}
+                    className="text-xs font-semibold text-red-600 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300 cursor-pointer shrink-0"
+                    title="Clear only your custom instructions (keeps any attached template)"
+                  >
+                    Clear Instructions
+                  </button>
+                )}
+              </div>
             </div>
             <div className="relative">
               <textarea
@@ -1461,6 +1474,12 @@ const CustomPromptInput: React.FC<{
           </div>
         </div>
       )}
+      <StyleLearningModal
+        isOpen={isStyleModalOpen}
+        onClose={() => setIsStyleModalOpen(false)}
+        existingPrompt={prompt}
+        onApplyInstructions={onPromptChange}
+      />
     </div>
   );
 };
