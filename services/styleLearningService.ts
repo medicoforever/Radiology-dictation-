@@ -14,7 +14,19 @@ import {
 } from './apiKeyService';
 import { parseDocx } from './docxService';
 import { blobToBase64, callDecisionsApi } from './geminiService';
+import {
+  ALL_STYLE_TRAITS,
+  STYLE_TRAIT_CATEGORY_LABELS,
+  buildDecisionQuestionsForTraits,
+  selectApplicableStyleTraits,
+  type StyleStatSummary,
+  type StyleTraitCategory,
+  type StyleTraitSpec,
+  type StyleVectorEntry,
+} from './styleTraits';
 import { isUpiGatewayActive } from './upiGatewayService';
+
+export type { StyleStatSummary, StyleVectorEntry } from './styleTraits';
 
 export interface StyleLearningProgress {
   phase:
@@ -30,12 +42,6 @@ export interface StyleLearningProgress {
   filesProcessed: number;
   estimatedReports: number;
   activeModel?: string;
-}
-
-export interface StyleStatSummary {
-  batchesAnalyzed: number;
-  traits: Record<string, string>;
-  lines: string[];
 }
 
 export interface StyleLearningResult {
@@ -69,6 +75,8 @@ const MAX_TEXT_FILE_BYTES = 15 * 1024 * 1024; // 15 MB per plain text/RTF/HTML f
 const TEXT_CHUNK_TARGET_CHARS = 18000; // ~4.5k tokens — Free-Tier friendly TPM
 const DECISION_BATCH_MAX_CHARS = 45000; // ~11k tokens per Decision-2 call
 const MAX_DECISION_BATCHES = 8; // Covers huge corpora fast with $0 output tokens
+const MAX_DECISION_QUESTIONS_BEFORE_SPLIT = 200; // Split large applicable trait payloads safely
+const DECISION_QUESTION_SUB_BATCH_SIZE = 160; // Keeps each Free-Tier Decision-2 call TPM-friendly
 const MAX_GENERATIVE_CHUNKS_WARNING = 40;
 const INTER_CALL_DELAY_MS = 250;
 
@@ -389,227 +397,290 @@ async function ingestMixedFilesToChunks(
   };
 }
 
-const STYLE_DECISION_QUESTIONS: Record<string, any> = {
+const LEGACY_CHOICE_ALIASES: Record<string, Record<string, string>> = {
   spelling_variant: {
-    type: 'choice',
-    instructions: 'Which English spelling convention dominates these radiology reports?',
-    criteria: {
-      british: 'Predominantly British spelling (haemorrhage, oedema, calyceal, oesophagus, anaemia, favour, centre).',
-      american: 'Predominantly American spelling (hemorrhage, edema, caliceal, esophagus, anemia, favor, center).',
-      mixed: 'Mixed British and American spellings without a clear single convention.',
-    },
-  },
-  impression_format: {
-    type: 'choice',
-    instructions: 'How is the IMPRESSION / CONCLUSION section typically formatted?',
-    criteria: {
-      bulleted: 'Bulleted points (•, -, *).',
-      numbered: 'Numbered list (1., 2., 3.).',
-      paragraph: 'Prose sentences or short paragraphs without bullets or numbering.',
-      mixed: 'Mixed formatting across reports.',
-    },
-  },
-  impression_casing: {
-    type: 'choice',
-    instructions: 'What letter casing dominates the IMPRESSION / CONCLUSION text?',
-    criteria: {
-      all_caps: 'ALL UPPERCASE text.',
-      sentence_case: 'Standard sentence case.',
-      title_case: 'Title Case on most words.',
-      mixed: 'Inconsistent/mixed casing.',
-    },
-  },
-  impression_has_numbers: {
-    type: 'noul',
-    instructions: 'Do the IMPRESSION sections generally include numerical measurements/dimensions (mm, cm, %, HU)?',
-    criteria: {
-      true_description: 'Most impressions include numbers/measurements.',
-      false_description: 'Most impressions avoid numbers/measurements and keep measurements in body findings only.',
-    },
-  },
-  headings_all_caps: {
-    type: 'noul',
-    instructions: 'Are major section headings and study titles usually written in ALL UPPERCASE?',
-    criteria: {
-      true_description: 'Study titles and/or section headings are predominantly ALL CAPS.',
-      false_description: 'Headings use Title Case or sentence case.',
-    },
-  },
-  headings_have_colon: {
-    type: 'noul',
-    instructions: 'Do organ/section headings typically end with a colon (e.g., "LIVER:", "IMPRESSION:")?',
-    criteria: {
-      true_description: 'Most section/organ headings are followed by a colon.',
-      false_description: 'Most headings omit colons.',
-    },
+    british: 'uk',
+    american: 'us',
   },
   dimension_separator: {
-    type: 'choice',
-    instructions: 'How are multi-dimensional lesion/organ measurements separated?',
-    criteria: {
-      lowercase_x: 'Using letter x (e.g., 10 x 5 mm or 10x5 mm).',
-      unicode_times: 'Using multiplication sign × (e.g., 10 × 5 mm).',
-      word_by: 'Using the word "by" (e.g., 10 by 5 mm).',
-      mixed: 'No dominant single format or few measurements present.',
-    },
-  },
-  space_before_unit: {
-    type: 'noul',
-    instructions: 'Is there typically a space between numbers and units (e.g., "5 mm" instead of "5mm")?',
-    criteria: {
-      true_description: 'Numbers and units are separated by a space ("5 mm", "2.3 cm").',
-      false_description: 'Numbers and units are attached without a space ("5mm", "2.3cm").',
-    },
-  },
-  includes_clinical_profile: {
-    type: 'noul',
-    instructions: 'Do reports usually include a Clinical Profile / History / Indication section near the top?',
-    criteria: {
-      true_description: 'Clinical history/profile is routinely present.',
-      false_description: 'Reports skip clinical history or only rarely include it.',
-    },
-  },
-  includes_technique_section: {
-    type: 'noul',
-    instructions: 'Do reports routinely include a Technique / Protocol paragraph?',
-    criteria: {
-      true_description: 'Technique/sequences/contrast protocol lines are routinely included.',
-      false_description: 'Technique section is usually omitted.',
-    },
-  },
-  includes_followup_advice: {
-    type: 'noul',
-    instructions: 'Do reports commonly end with clinical correlation or follow-up/advice lines?',
-    criteria: {
-      true_description: 'Most reports include correlation/advice/follow-up recommendations.',
-      false_description: 'Most reports end directly after the diagnostic impression.',
-    },
-  },
-  verbosity_level: {
-    type: 'score',
-    instructions: 'Rate the overall writing verbosity/style density of these radiology reports.',
-    criteria: [
-      '0 - Ultra-terse telegraphic fragments (minimal words).',
-      '1 - Concise focused clinical reporting.',
-      '2 - Standard balanced full-sentence radiology prose.',
-      '3 - Highly detailed descriptive narrative style.',
-    ],
+    unicode_times: 'times_symbol',
+    word_by: 'by_word',
   },
 };
 
+const LEGACY_LINE_FORMATTERS: Record<
+  string,
+  {
+    choice?: (best: string, pct: number) => string;
+    noul?: (isYes: boolean, pct: number) => string;
+    score?: (avg: number, idx: number) => string;
+    traitKey?: string;
+  }
+> = {
+  spelling_variant: {
+    traitKey: 'spelling',
+    choice: (best, pct) => {
+      const display = best === 'uk' ? 'BRITISH' : best === 'us' ? 'AMERICAN' : best.toUpperCase();
+      return `- Spelling: ${display} English spelling (${pct}%)`;
+    },
+  },
+  impression_format: {
+    choice: (best, pct) => `- Impression Format: ${best} (${pct}%)`,
+  },
+  impression_casing: {
+    choice: (best, pct) => `- Impression Casing: ${best.replace(/_/g, ' ')} (${pct}%)`,
+  },
+  dimension_separator: {
+    choice: (best, pct) => `- Dimension Separator: ${best.replace(/_/g, ' ')} (${pct}%)`,
+  },
+  impression_has_numbers: {
+    noul: (isYes, pct) =>
+      isYes
+        ? `- Numbers/measurements in Impression (${pct}%)`
+        : `- Avoid numbers/measurements in Impression (${pct}%)`,
+  },
+  headings_all_caps: {
+    noul: (isYes, pct) =>
+      isYes ? `- ALL CAPS headings/titles (${pct}%)` : `- Title/Sentence case headings (${pct}%)`,
+  },
+  headings_have_colon: {
+    noul: (isYes, pct) =>
+      isYes ? `- Colons after headings (${pct}%)` : `- No colons after headings (${pct}%)`,
+  },
+  space_before_unit: {
+    noul: (isYes, pct) =>
+      isYes
+        ? `- Space before units (e.g. "5 mm") (${pct}%)`
+        : `- No space before units (e.g. "5mm") (${pct}%)`,
+  },
+  includes_clinical_profile: {
+    noul: (isYes, pct) =>
+      isYes
+        ? `- Includes Clinical Profile/History section (${pct}%)`
+        : `- Usually omits Clinical Profile (${pct}%)`,
+  },
+  includes_technique_section: {
+    noul: (isYes, pct) =>
+      isYes
+        ? `- Includes Technique/Protocol section (${pct}%)`
+        : `- Usually omits Technique section (${pct}%)`,
+  },
+  includes_followup_advice: {
+    noul: (isYes, pct) =>
+      isYes
+        ? `- Includes correlation/follow-up advice lines (${pct}%)`
+        : `- Rarely adds follow-up advice lines (${pct}%)`,
+  },
+  verbosity_level: {
+    traitKey: 'verbosity',
+    score: (avg, idx) => {
+      const labels = ['ultra-terse telegraphic', 'concise focused', 'standard full-sentence', 'detailed narrative'];
+      const clamped = Math.min(labels.length - 1, Math.max(0, idx));
+      return `- Overall Verbosity: ${labels[clamped]} (score ${avg.toFixed(1)}/3)`;
+    },
+  },
+};
+
+function roundProb(value: number): number {
+  return Math.round(value * 10000) / 10000;
+}
+
 /**
- * Pure aggregator averaging `gemini-decision-2` statistical trait probabilities across batches.
+ * Pure aggregator averaging `gemini-decision-2` statistical trait probabilities across ONLY
+ * the batches where each trait was actually evaluated, promoting only high-confidence rules.
  */
-export function aggregateStyleDecisionStats(batchAnswers: Array<Record<string, any>>): StyleStatSummary {
+export function aggregateStyleDecisionStats(
+  batchAnswers: Array<Record<string, any>>,
+  traitList: StyleTraitSpec[] = ALL_STYLE_TRAITS
+): StyleStatSummary {
+  const activeTraits = traitList || ALL_STYLE_TRAITS;
   if (!batchAnswers || batchAnswers.length === 0) {
-    return { batchesAnalyzed: 0, traits: {}, lines: [] };
+    return {
+      batchesAnalyzed: 0,
+      traits: {},
+      lines: [],
+      rawVector: {},
+      evaluatedTraitCount: 0,
+      totalTaxonomyTraits: activeTraits.length,
+      promotedRuleCount: 0,
+      promotedRulesByCategory: {},
+    };
   }
 
   const n = batchAnswers.length;
   const lines: string[] = [];
   const traits: Record<string, string> = {};
+  const rawVector: Record<string, StyleVectorEntry> = {};
+  const promotedRulesByCategory: Partial<Record<StyleTraitCategory, string[]>> = {};
+  let promotedRuleCount = 0;
 
-  const avgNoul = (key: string): number | null => {
-    const vals = batchAnswers
-      .map((a) => a?.[key]?.noul)
-      .filter((v): v is number => typeof v === 'number');
-    if (vals.length === 0) return null;
-    return vals.reduce((s, v) => s + v, 0) / vals.length;
+  const pushPromotedRule = (category: StyleTraitCategory, rule: string) => {
+    if (!promotedRulesByCategory[category]) {
+      promotedRulesByCategory[category] = [];
+    }
+    promotedRulesByCategory[category]!.push(rule);
+    promotedRuleCount += 1;
   };
 
-  const avgChoice = (key: string): { best: string; prob: number } | null => {
-    const sums: Record<string, number> = {};
-    let count = 0;
-    for (const a of batchAnswers) {
-      const probs = a?.[key]?.probabilities;
-      if (probs && typeof probs === 'object') {
-        for (const [k, v] of Object.entries(probs)) {
-          if (typeof v === 'number') sums[k] = (sums[k] || 0) + v;
+  for (const spec of activeTraits) {
+    const q = spec.question;
+    const legacyFmt = LEGACY_LINE_FORMATTERS[spec.id];
+
+    if (q.type === 'noul') {
+      const vals = batchAnswers
+        .map((a) => a?.[spec.id]?.noul)
+        .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+      if (vals.length === 0) continue;
+
+      const avg = Math.min(1, Math.max(0, vals.reduce((s, v) => s + v, 0) / vals.length));
+      const yesThresh = spec.yesThreshold ?? 0.78;
+      const noThresh = spec.noThreshold ?? 0.22;
+      let promotedRule: string | undefined;
+      let isYes = false;
+
+      if (avg >= yesThresh && spec.yesRule?.trim()) {
+        promotedRule = spec.yesRule.trim();
+        isYes = true;
+      } else if (avg <= noThresh && spec.noRule?.trim()) {
+        promotedRule = spec.noRule.trim();
+        isYes = false;
+      }
+
+      rawVector[spec.id] = {
+        id: spec.id,
+        category: spec.category,
+        label: spec.label,
+        type: 'noul',
+        batchesEvaluated: vals.length,
+        noul: roundProb(avg),
+        promoted: Boolean(promotedRule),
+        ...(promotedRule ? { promotedRule } : {}),
+      };
+
+      if (promotedRule) {
+        const pct = Math.round((isYes ? avg : 1 - avg) * 100);
+        pushPromotedRule(spec.category, promotedRule);
+        traits[legacyFmt?.traitKey || spec.id] = promotedRule;
+        lines.push(
+          legacyFmt?.noul ? legacyFmt.noul(isYes, pct) : `- [${spec.label}] ${promotedRule} (${pct}%)`
+        );
+      }
+      continue;
+    }
+
+    if (q.type === 'choice') {
+      const aliases = LEGACY_CHOICE_ALIASES[spec.id];
+      const sums: Record<string, number> = {};
+      let count = 0;
+      for (const a of batchAnswers) {
+        const ans = a?.[spec.id];
+        if (!ans || typeof ans !== 'object') continue;
+        const probs = ans.probabilities;
+        if (probs && typeof probs === 'object') {
+          let sawValid = false;
+          for (const [k, v] of Object.entries(probs)) {
+            if (typeof v === 'number' && Number.isFinite(v)) {
+              const canonicalKey = aliases?.[k] || k;
+              sums[canonicalKey] = (sums[canonicalKey] || 0) + v;
+              sawValid = true;
+            }
+          }
+          if (sawValid) count += 1;
+        } else if (typeof ans.choice === 'string' && ans.choice.trim()) {
+          const c = ans.choice.trim();
+          const canonicalKey = aliases?.[c] || c;
+          sums[canonicalKey] = (sums[canonicalKey] || 0) + 1;
+          count += 1;
         }
-        count++;
-      } else if (typeof a?.[key]?.choice === 'string') {
-        const c = a[key].choice;
-        sums[c] = (sums[c] || 0) + 1;
-        count++;
+      }
+      if (count === 0) continue;
+
+      const averagedProbs: Record<string, number> = {};
+      let best = '';
+      let bestProb = -1;
+      for (const [k, s] of Object.entries(sums)) {
+        const p = s / count;
+        averagedProbs[k] = roundProb(p);
+        if (p > bestProb) {
+          best = k;
+          bestProb = p;
+        }
+      }
+      if (!best) continue;
+
+      const choiceThresh = spec.choiceThreshold ?? 0.62;
+      const canonicalChoice = best;
+      const candidateRule = canonicalChoice !== 'mixed' ? spec.choiceRules?.[canonicalChoice]?.trim() : undefined;
+      const promotedRule = canonicalChoice !== 'mixed' && bestProb >= choiceThresh && candidateRule ? candidateRule : undefined;
+
+      rawVector[spec.id] = {
+        id: spec.id,
+        category: spec.category,
+        label: spec.label,
+        type: 'choice',
+        batchesEvaluated: count,
+        choice: canonicalChoice,
+        choiceProb: roundProb(bestProb),
+        probabilities: averagedProbs,
+        promoted: Boolean(promotedRule),
+        ...(promotedRule ? { promotedRule } : {}),
+      };
+
+      if (promotedRule) {
+        const pct = Math.round(bestProb * 100);
+        pushPromotedRule(spec.category, promotedRule);
+        traits[legacyFmt?.traitKey || spec.id] = promotedRule;
+        lines.push(
+          legacyFmt?.choice ? legacyFmt.choice(canonicalChoice, pct) : `- [${spec.label}] ${promotedRule} (${pct}%)`
+        );
+      }
+      continue;
+    }
+
+    if (q.type === 'score') {
+      const vals = batchAnswers
+        .map((a) => a?.[spec.id]?.score)
+        .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+      if (vals.length === 0) continue;
+
+      const maxIdx = Math.max(0, q.criteria.length - 1);
+      const avg = Math.min(maxIdx, Math.max(0, vals.reduce((s, v) => s + v, 0) / vals.length));
+      const idx = Math.round(avg);
+      const promotedRule = spec.scoreRules?.[idx]?.trim() || undefined;
+
+      rawVector[spec.id] = {
+        id: spec.id,
+        category: spec.category,
+        label: spec.label,
+        type: 'score',
+        batchesEvaluated: vals.length,
+        score: roundProb(avg),
+        promoted: Boolean(promotedRule),
+        ...(promotedRule ? { promotedRule } : {}),
+      };
+
+      if (promotedRule) {
+        pushPromotedRule(spec.category, promotedRule);
+        traits[legacyFmt?.traitKey || spec.id] = promotedRule;
+        lines.push(
+          legacyFmt?.score
+            ? legacyFmt.score(avg, idx)
+            : `- [${spec.label}] ${promotedRule} (score ${avg.toFixed(1)}/${maxIdx})`
+        );
       }
     }
-    if (count === 0) return null;
-    let best = '';
-    let bestSum = -1;
-    for (const [k, s] of Object.entries(sums)) {
-      if (s > bestSum) {
-        best = k;
-        bestSum = s;
-      }
-    }
-    return best ? { best, prob: bestSum / count } : null;
+  }
+
+  return {
+    batchesAnalyzed: n,
+    traits,
+    lines,
+    rawVector,
+    evaluatedTraitCount: Object.keys(rawVector).length,
+    totalTaxonomyTraits: activeTraits.length,
+    promotedRuleCount,
+    promotedRulesByCategory,
   };
-
-  const avgScore = (key: string): number | null => {
-    const vals = batchAnswers
-      .map((a) => a?.[key]?.score)
-      .filter((v): v is number => typeof v === 'number');
-    if (vals.length === 0) return null;
-    return vals.reduce((s, v) => s + v, 0) / vals.length;
-  };
-
-  const spell = avgChoice('spelling_variant');
-  if (spell && spell.prob >= 0.55 && spell.best !== 'mixed') {
-    const txt = `${spell.best.toUpperCase()} English spelling (${Math.round(spell.prob * 100)}%)`;
-    traits.spelling = txt;
-    lines.push(`- Spelling: ${txt}`);
-  }
-  const impFmt = avgChoice('impression_format');
-  if (impFmt && impFmt.prob >= 0.5) {
-    const txt = `${impFmt.best} (${Math.round(impFmt.prob * 100)}%)`;
-    traits.impression_format = txt;
-    lines.push(`- Impression Format: ${txt}`);
-  }
-  const impCase = avgChoice('impression_casing');
-  if (impCase && impCase.prob >= 0.5) {
-    const txt = `${impCase.best.replace('_', ' ')} (${Math.round(impCase.prob * 100)}%)`;
-    traits.impression_casing = txt;
-    lines.push(`- Impression Casing: ${txt}`);
-  }
-  const sep = avgChoice('dimension_separator');
-  if (sep && sep.prob >= 0.5 && sep.best !== 'mixed') {
-    const txt = `${sep.best.replace('_', ' ')} (${Math.round(sep.prob * 100)}%)`;
-    traits.dimension_separator = txt;
-    lines.push(`- Dimension Separator: ${txt}`);
-  }
-
-  const noulChecks: Array<[string, string, string]> = [
-    ['impression_has_numbers', 'Numbers/measurements in Impression', 'Avoid numbers/measurements in Impression'],
-    ['headings_all_caps', 'ALL CAPS headings/titles', 'Title/Sentence case headings'],
-    ['headings_have_colon', 'Colons after headings', 'No colons after headings'],
-    ['space_before_unit', 'Space before units (e.g. "5 mm")', 'No space before units (e.g. "5mm")'],
-    ['includes_clinical_profile', 'Includes Clinical Profile/History section', 'Usually omits Clinical Profile'],
-    ['includes_technique_section', 'Includes Technique/Protocol section', 'Usually omits Technique section'],
-    ['includes_followup_advice', 'Includes correlation/follow-up advice lines', 'Rarely adds follow-up advice lines'],
-  ];
-
-  for (const [key, yesLabel, noLabel] of noulChecks) {
-    const p = avgNoul(key);
-    if (p === null) continue;
-    if (p >= 0.65) {
-      lines.push(`- ${yesLabel} (${Math.round(p * 100)}%)`);
-      traits[key] = yesLabel;
-    } else if (p <= 0.35) {
-      lines.push(`- ${noLabel} (${Math.round((1 - p) * 100)}%)`);
-      traits[key] = noLabel;
-    }
-  }
-
-  const verb = avgScore('verbosity_level');
-  if (verb !== null) {
-    const labels = ['ultra-terse telegraphic', 'concise focused', 'standard full-sentence', 'detailed narrative'];
-    const idx = Math.min(3, Math.max(0, Math.round(verb)));
-    const txt = `${labels[idx]} (score ${verb.toFixed(1)}/3)`;
-    traits.verbosity = txt;
-    lines.push(`- Overall Verbosity: ${txt}`);
-  }
-
-  return { batchesAnalyzed: n, traits, lines };
 }
 
 async function generateTextWithFreeTierFallback(
@@ -682,7 +753,7 @@ STRICT RULES:
 const SYNTHESIZE_INSTRUCTIONS_PROMPT = `You are designing the IDEAL, ready-to-paste **Custom Instructions** for an AI radiology dictation assistant, based on analyzing a user's or department's old reports.
 
 You are given:
-1. Objective **Gemini Decision 2** statistical measurements across the uploaded reports (use these exact percentages to ground rules — e.g., when spelling/casing/format is strongly consistent).
+1. High-confidence **Gemini Decision 2** promoted imperative rules (grouped by style category across the 240-trait taxonomy) plus a concise quantitative statistical summary with exact percentages.
 2. Extracted style-observation notes from every uploaded file/chunk (mixed PDFs, Word DOCX, text files, etc.).
 
 INSTRUCTIONS:
@@ -763,29 +834,56 @@ export async function generateCustomInstructionsFromFiles(
 
       for (let i = 0; i < decisionBatches.length; i++) {
         if (abortSignal?.aborted) throw new DOMException('Aborted', 'AbortError');
-        onProgress?.({
-          phase: 'profiling_stats',
-          message: `Decision 2 statistical style scan (${i + 1}/${decisionBatches.length}) — $0 output tokens...`,
-          current: i + 1,
-          total: decisionBatches.length,
-          filesProcessed: ingested.filesProcessed,
-          estimatedReports: ingested.estimatedReports,
-          activeModel: 'gemini-decision-2',
-        });
-        try {
-          const data = await callDecisionsApi(
-            decisionBatches[i],
-            STYLE_DECISION_QUESTIONS,
-            abortSignal
-          );
-          const ans = data?.answers || data?.decisions;
-          if (ans && typeof ans === 'object') {
-            decisionAnswers.push(ans);
-            usedModels.add('gemini-decision-2');
+        const batchText = decisionBatches[i];
+        const applicableTraits = selectApplicableStyleTraits(batchText);
+        if (applicableTraits.length === 0) continue;
+
+        const traitSubBatches: StyleTraitSpec[][] = [];
+        if (applicableTraits.length > MAX_DECISION_QUESTIONS_BEFORE_SPLIT) {
+          for (let off = 0; off < applicableTraits.length; off += DECISION_QUESTION_SUB_BATCH_SIZE) {
+            traitSubBatches.push(applicableTraits.slice(off, off + DECISION_QUESTION_SUB_BATCH_SIZE));
           }
-        } catch (dErr: any) {
-          if (dErr?.name === 'AbortError' || abortSignal?.aborted) throw dErr;
-          console.warn('[StyleLearning] Decision-2 batch skipped safely:', dErr?.message || dErr);
+        } else {
+          traitSubBatches.push(applicableTraits);
+        }
+
+        const mergedBatchAnswers: Record<string, any> = {};
+        for (let subIdx = 0; subIdx < traitSubBatches.length; subIdx++) {
+          if (abortSignal?.aborted) throw new DOMException('Aborted', 'AbortError');
+          const subTraits = traitSubBatches[subIdx];
+          const subLabel =
+            traitSubBatches.length > 1 ? `, part ${subIdx + 1}/${traitSubBatches.length}` : '';
+          onProgress?.({
+            phase: 'profiling_stats',
+            message: `Decision 2 statistical style scan (${i + 1}/${decisionBatches.length}${subLabel}, ${applicableTraits.length}/${ALL_STYLE_TRAITS.length} traits) — $0 output tokens...`,
+            current: i + 1,
+            total: decisionBatches.length,
+            filesProcessed: ingested.filesProcessed,
+            estimatedReports: ingested.estimatedReports,
+            activeModel: 'gemini-decision-2',
+          });
+          try {
+            const data = await callDecisionsApi(
+              batchText,
+              buildDecisionQuestionsForTraits(subTraits),
+              abortSignal
+            );
+            const ans = data?.answers || data?.decisions;
+            if (ans && typeof ans === 'object') {
+              Object.assign(mergedBatchAnswers, ans);
+              usedModels.add('gemini-decision-2');
+            }
+          } catch (dErr: any) {
+            if (dErr?.name === 'AbortError' || abortSignal?.aborted) throw dErr;
+            console.warn('[StyleLearning] Decision-2 batch skipped safely:', dErr?.message || dErr);
+          }
+          if (subIdx < traitSubBatches.length - 1) {
+            await new Promise((r) => setTimeout(r, 150));
+          }
+        }
+
+        if (Object.keys(mergedBatchAnswers).length > 0) {
+          decisionAnswers.push(mergedBatchAnswers);
         }
         if (i < decisionBatches.length - 1) {
           await new Promise((r) => setTimeout(r, 150));
@@ -884,10 +982,27 @@ export async function generateCustomInstructionsFromFiles(
       estimatedReports: ingested.estimatedReports,
     });
 
+    const promotedSections = (Object.keys(STYLE_TRAIT_CATEGORY_LABELS) as StyleTraitCategory[])
+      .map((cat) => {
+        const rules = statsSummary.promotedRulesByCategory[cat];
+        if (!rules || rules.length === 0) return '';
+        return `#### ${STYLE_TRAIT_CATEGORY_LABELS[cat]} (${rules.length})\n${rules.map((r) => `- ${r}`).join('\n')}`;
+      })
+      .filter(Boolean)
+      .join('\n\n');
+
     const statsBlock =
       statsSummary.lines.length > 0
-        ? statsSummary.lines.join('\n')
-        : '(Binary-only PDF/image upload or no quantitative Decision-2 batches completed — rely on extracted observation notes below.)';
+        ? [
+            `Vector coverage: ${statsSummary.evaluatedTraitCount}/${statsSummary.totalTaxonomyTraits} taxonomy traits evaluated, ${statsSummary.promotedRuleCount} strong style rules promoted across ${statsSummary.batchesAnalyzed} text batch(es).`,
+            promotedSections ? `\n### Promoted High-Confidence Rules by Category\n${promotedSections}` : '',
+            `\n### Concise Statistical Summary\n${statsSummary.lines.join('\n')}`,
+          ]
+            .filter(Boolean)
+            .join('\n')
+        : statsSummary.evaluatedTraitCount > 0
+          ? `Vector coverage: ${statsSummary.evaluatedTraitCount}/${statsSummary.totalTaxonomyTraits} taxonomy traits evaluated across ${statsSummary.batchesAnalyzed} text batch(es), 0 crossed high-confidence promotion thresholds — rely on extracted observation notes below.`
+          : '(Binary-only PDF/image upload or no quantitative Decision-2 batches completed — rely on extracted observation notes below.)';
 
     const finalRes = await generateTextWithFreeTierFallback(
       [

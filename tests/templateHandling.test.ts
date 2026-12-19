@@ -22,6 +22,14 @@ import {
   stripRtfToPlainText,
 } from '../services/styleLearningService';
 import {
+  ALL_STYLE_TRAITS,
+  buildDecisionQuestionsForTraits,
+  getStyleTraitMap,
+  selectApplicableStyleTraits,
+  type StyleTraitCategory,
+  type StyleTraitSpec,
+} from '../services/styleTraits';
+import {
   findBuiltinTemplates,
   detectAndExtractTemplate,
   extractSpokenTemplateDirective,
@@ -1315,4 +1323,176 @@ test('styleLearningService: PHI redaction, multi-report splitting, RTF/HTML stri
   assert.ok(stats.lines.some((l) => /Avoid numbers\/measurements in Impression \(85%\)/.test(l)));
   assert.ok(stats.lines.some((l) => /ALL CAPS headings\/titles \(88%\)/.test(l)));
   assert.ok(stats.lines.some((l) => /Overall Verbosity: standard full-sentence \(score 1\.6\/3\)/.test(l)));
+  assert.equal(stats.totalTaxonomyTraits, 240);
+  assert.equal(stats.evaluatedTraitCount, 5);
+  assert.equal(stats.promotedRuleCount, 5);
+});
+
+test('styleTraits taxonomy: 240 valid unique traits, zero branding, valid RegExp/rules, and strict Decisions API projection', () => {
+  assert.equal(ALL_STYLE_TRAITS.length, 240);
+  const traitMap = getStyleTraitMap();
+  assert.equal(traitMap.size, 240);
+
+  const validCategories = new Set<StyleTraitCategory>([
+    'spelling_language',
+    'typography_structure',
+    'measurements_units',
+    'lexicon_hedging',
+    'negatives_normal_phrasing',
+    'impression_recommendations',
+    'grading_classifications',
+    'modality_specific',
+  ]);
+  const seenIds = new Set<string>();
+
+  for (const trait of ALL_STYLE_TRAITS) {
+    assert.equal(seenIds.has(trait.id), false, `Duplicate trait ID: ${trait.id}`);
+    seenIds.add(trait.id);
+    assert.equal(validCategories.has(trait.category), true, `Invalid category on ${trait.id}: ${trait.category}`);
+    assert.equal(legacyBrandingRe.test(JSON.stringify(trait)), false, `Legacy branding in trait ${trait.id}`);
+    assert.ok(trait.label.trim().length > 0, `Empty label on ${trait.id}`);
+
+    if (trait.applicabilityPattern !== undefined) {
+      assert.ok(trait.applicabilityPattern.trim().length > 0, `Empty applicabilityPattern on ${trait.id}`);
+      assert.doesNotThrow(
+        () => new RegExp(trait.applicabilityPattern!, 'i'),
+        `Invalid applicabilityPattern RegExp on ${trait.id}: ${trait.applicabilityPattern}`
+      );
+    }
+
+    const q = trait.question;
+    assert.ok(q.instructions.trim().length > 0, `Empty instructions on ${trait.id}`);
+    if (q.type === 'noul') {
+      assert.deepEqual(Object.keys(q.criteria).sort(), ['false_description', 'true_description'], `Bad noul criteria keys on ${trait.id}`);
+      assert.ok(q.criteria.true_description.trim().length > 0, `Empty true_description on ${trait.id}`);
+      assert.ok(q.criteria.false_description.trim().length > 0, `Empty false_description on ${trait.id}`);
+    } else if (q.type === 'choice') {
+      const keys = Object.keys(q.criteria);
+      assert.ok(keys.length >= 2 && keys.length <= 6, `Choice criteria key count out of range on ${trait.id}: ${keys.length}`);
+      for (const k of keys) {
+        assert.ok(q.criteria[k].trim().length > 0, `Empty choice criterion ${k} on ${trait.id}`);
+      }
+      if (trait.choiceRules) {
+        for (const ruleKey of Object.keys(trait.choiceRules)) {
+          assert.ok(keys.includes(ruleKey), `choiceRules key "${ruleKey}" missing from criteria on ${trait.id}`);
+        }
+      }
+    } else if (q.type === 'score') {
+      assert.ok(Array.isArray(q.criteria) && q.criteria.length >= 3 && q.criteria.length <= 5, `Score criteria length out of range on ${trait.id}`);
+      for (const c of q.criteria) {
+        assert.ok(c.trim().length > 0, `Empty score criterion on ${trait.id}`);
+      }
+      if (trait.scoreRules) {
+        assert.equal(trait.scoreRules.length, q.criteria.length, `scoreRules length mismatch on ${trait.id}`);
+      }
+    } else {
+      assert.fail(`Unexpected question type on ${trait.id}`);
+    }
+  }
+
+  const projected = buildDecisionQuestionsForTraits(ALL_STYLE_TRAITS.slice(0, 5));
+  assert.equal(Object.keys(projected).length, 5);
+  for (const [, entry] of Object.entries(projected)) {
+    assert.deepEqual(Object.keys(entry).sort(), ['criteria', 'instructions', 'type']);
+  }
+});
+
+test('selectApplicableStyleTraits includes global traits and isolates modality-specific grading traits', () => {
+  const globalCount = ALL_STYLE_TRAITS.filter((t) => !t.applicabilityPattern).length;
+  assert.ok(globalCount > 0);
+  const emptySelected = selectApplicableStyleTraits('');
+  assert.equal(emptySelected.length, globalCount);
+
+  const ctBrainText = 'CT BRAIN PLAIN\nNo acute intracranial haemorrhage. Ventricles are normal. Midline shift absent.\nIMPRESSION: Normal study.';
+  const ctBrainSelected = selectApplicableStyleTraits(ctBrainText);
+  const ctBrainIds = new Set(ctBrainSelected.map((t) => t.id));
+  for (const trait of ALL_STYLE_TRAITS) {
+    if (!trait.applicabilityPattern) {
+      assert.ok(ctBrainIds.has(trait.id), `Global trait missing on CT Brain: ${trait.id}`);
+    }
+  }
+  const ctBrainLeaks = ctBrainSelected.filter((t) => /bosniak|pfirrmann|bi-rads|birads|ti-rads|tirads|pi-rads|pirads|li-rads|lirads/i.test(`${t.id} ${t.label}`));
+  assert.deepEqual(ctBrainLeaks.map((t) => t.id), []);
+
+  const renalText = 'CECT ABDOMEN AND PELVIS\nRight renal simple cortical cyst with thin septa evaluated per Bosniak classification.\nIMPRESSION: Bosniak II cyst.';
+  const renalSelected = selectApplicableStyleTraits(renalText);
+  assert.ok(renalSelected.some((t) => /bosniak/i.test(`${t.id} ${t.label}`)));
+  assert.equal(renalSelected.some((t) => /pfirrmann|bi-rads|birads/i.test(`${t.id} ${t.label}`)), false);
+
+  const spineText = 'MRI LUMBAR SPINE\nL4-L5 intervertebral disc desiccation and bulge impinging on thecal sac.\nIMPRESSION: Degenerative disc disease.';
+  const spineSelected = selectApplicableStyleTraits(spineText);
+  assert.ok(spineSelected.some((t) => /pfirrmann/i.test(`${t.id} ${t.label}`)));
+  assert.equal(spineSelected.some((t) => /bosniak|bi-rads|birads/i.test(`${t.id} ${t.label}`)), false);
+
+  const mammoText = 'BILATERAL MAMMOGRAPHY\nScattered fibroglandular breast density. No suspicious microcalcifications.\nIMPRESSION: BI-RADS 2 benign.';
+  const mammoSelected = selectApplicableStyleTraits(mammoText);
+  assert.ok(mammoSelected.some((t) => /bi-rads|birads/i.test(`${t.id} ${t.label}`)));
+  assert.equal(mammoSelected.some((t) => /bosniak|pfirrmann/i.test(`${t.id} ${t.label}`)), false);
+});
+
+test('aggregateStyleDecisionStats averages only evaluated batches and promotes only high-confidence rules', () => {
+  const gradingNoul = ALL_STYLE_TRAITS.find(
+    (t) => t.category === 'grading_classifications' && t.question.type === 'noul' && Boolean(t.yesRule)
+  );
+  assert.ok(gradingNoul, 'Expected at least one grading noul trait with yesRule');
+
+  const summary = aggregateStyleDecisionStats([
+    {
+      headings_all_caps: { noul: 0.90 },
+      headings_have_colon: { noul: 0.52 },
+      spelling_variant: { probabilities: { british: 0.08, american: 0.07, mixed: 0.85 } },
+      dimension_separator: { probabilities: { lowercase_x: 0.50, unicode_times: 0.45, word_by: 0.03, mixed: 0.02 } },
+      [gradingNoul.id]: { noul: 0.92 },
+    },
+    {
+      headings_all_caps: { noul: 0.86 },
+      headings_have_colon: { noul: 0.48 },
+      spelling_variant: { probabilities: { british: 0.05, american: 0.05, mixed: 0.90 } },
+      dimension_separator: { probabilities: { lowercase_x: 0.52, unicode_times: 0.42, word_by: 0.04, mixed: 0.02 } },
+    },
+  ]);
+
+  assert.equal(summary.batchesAnalyzed, 2);
+  assert.equal(summary.totalTaxonomyTraits, 240);
+  assert.equal(summary.evaluatedTraitCount, 5);
+  assert.equal(summary.promotedRuleCount, 2);
+
+  assert.equal(summary.rawVector.headings_all_caps.batchesEvaluated, 2);
+  assert.equal(summary.rawVector.headings_all_caps.noul, 0.88);
+  assert.equal(summary.rawVector.headings_all_caps.promoted, true);
+
+  // Weak/uncertain (~0.50) and mixed/low-confidence choice traits remain in rawVector but are NOT promoted
+  assert.equal(summary.rawVector.headings_have_colon.noul, 0.5);
+  assert.equal(summary.rawVector.headings_have_colon.promoted, false);
+  assert.equal(summary.rawVector.spelling_variant.choice, 'mixed');
+  assert.equal(summary.rawVector.spelling_variant.promoted, false);
+  assert.equal(summary.rawVector.dimension_separator.promoted, false);
+  assert.equal(summary.lines.some((l) => /colon|spelling|separator/i.test(l)), false);
+
+  // Sparse modality/grading trait evaluated in only 1 batch is NOT diluted by batch 2
+  assert.equal(summary.rawVector[gradingNoul.id].batchesEvaluated, 1);
+  assert.equal(summary.rawVector[gradingNoul.id].noul, 0.92);
+  assert.equal(summary.rawVector[gradingNoul.id].promoted, true);
+  assert.ok(summary.promotedRulesByCategory.grading_classifications?.includes(gradingNoul.yesRule!));
+
+  // Custom traitList supports custom thresholds cleanly
+  const customTraits: StyleTraitSpec[] = [
+    {
+      id: 'custom_noul',
+      category: 'typography_structure',
+      label: 'Custom Noul',
+      yesThreshold: 0.95,
+      yesRule: 'Always apply custom rule.',
+      noRule: 'Never apply custom rule.',
+      question: {
+        type: 'noul',
+        instructions: 'Custom check.',
+        criteria: { true_description: 'Yes', false_description: 'No' },
+      },
+    },
+  ];
+  const customStats = aggregateStyleDecisionStats([{ custom_noul: { noul: 0.85 } }], customTraits);
+  assert.equal(customStats.totalTaxonomyTraits, 1);
+  assert.equal(customStats.promotedRuleCount, 0);
+  assert.equal(customStats.rawVector.custom_noul.promoted, false);
 });

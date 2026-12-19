@@ -244,6 +244,12 @@ const StyleLearningModal: React.FC<StyleLearningModalProps> = ({
                   <strong>{result.notesSynthesized}</strong> extraction chunk(s),{' '}
                   <strong>{result.batchesAnalyzed}</strong> Decision-2 stat batch(es)).
                 </p>
+                {result.statsSummary.totalTaxonomyTraits > 0 && (
+                  <p className="text-[11px] text-indigo-700 dark:text-indigo-300 font-medium">
+                    Decision-2 vector: <strong>{result.statsSummary.evaluatedTraitCount}</strong>/<strong>{result.statsSummary.totalTaxonomyTraits}</strong> traits evaluated,{' '}
+                    <strong>{result.statsSummary.promotedRuleCount}</strong> strong style rule{result.statsSummary.promotedRuleCount === 1 ? '' : 's'} promoted.
+                  </p>
+                )}
                 {result.statsSummary.lines.length > 0 && (
                   <details className="pt-1">
                     <summary className="cursor-pointer font-semibold text-indigo-700 dark:text-indigo-300">
