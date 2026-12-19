@@ -4590,7 +4590,11 @@ export type ClinicalQaRuleId =
   | 'has_laterality_contradiction'
   | 'has_normal_vs_abnormal_contradiction'
   | 'impression_contradicts_or_omits_finding'
-  | 'impression_contains_numbers';
+  | 'impression_contains_numbers'
+  | 'audio_finding_dropped'
+  | 'audio_term_flip'
+  | 'audio_laterality_flip'
+  | 'audio_unspoken_addition';
 
 export type CriticalUrgencyLevel = 'routine' | 'prompt_follow_up' | 'urgent' | 'critical_stat';
 
@@ -4623,6 +4627,7 @@ export interface ClinicalQaAssessment {
   };
   invokedDetailedGenerator: boolean;
   skippedDetailedReason?: string;
+  audioFaithfulnessChecked?: boolean;
   usage?: {
     totalInputTokens?: number;
     totalOutputTokens?: number;
@@ -4640,7 +4645,23 @@ const QA_RULE_LABELS: Record<ClinicalQaRuleId, string> = {
   has_normal_vs_abnormal_contradiction: 'Normal vs. Abnormal',
   impression_contradicts_or_omits_finding: 'Impression Sync',
   impression_contains_numbers: 'No Numbers in Impression',
+  audio_finding_dropped: 'No Dropped Findings (vs Audio)',
+  audio_term_flip: 'Key Term Match (vs Audio)',
+  audio_laterality_flip: 'Side Match (vs Audio)',
+  audio_unspoken_addition: 'No Unspoken Additions (vs Audio)',
 };
+
+const AUDIO_FAITHFULNESS_MAX_BYTES = 12 * 1024 * 1024;
+const AUDIO_FAITHFULNESS_THRESHOLD = 0.72;
+
+function normalizeDecisionAudioMimeType(rawMime?: string): string {
+  const base = String(rawMime || '').split(';')[0].trim().toLowerCase();
+  if (!base || base === 'application/octet-stream') return 'audio/ogg';
+  if (base === 'audio/x-wav' || base === 'audio/wave') return 'audio/wav';
+  if (base === 'audio/x-m4a' || base === 'audio/m4a') return 'audio/mp4';
+  if (base === 'audio/mp3') return 'audio/mpeg';
+  return base;
+}
 
 const COMPLETENESS_LEVEL_LABELS = ['Incomplete', 'Minimal', 'Adequate', 'Complete'];
 
@@ -4708,7 +4729,7 @@ function getArgMaxLevelIndex(probabilities?: Record<string, number>): number {
 }
 
 export async function callDecisionsApi(
-  input: string,
+  input: string | Array<Record<string, any>>,
   questions: Record<string, any>,
   abortSignal?: AbortSignal
 ): Promise<any> {
@@ -4753,10 +4774,17 @@ export async function callDecisionsApi(
 
 /**
  * Evaluates a completed radiology report in a single zero-output-token pass via Gemini Decision 2.
+ * When `options.audioBlob` is provided (single audio <= 12 MB), sends BOTH audio + report text
+ * in one multimodal Decisions pass to check dropped findings, modifier flips (hyper/hypo),
+ * laterality flips, and unspoken additions.
  */
 export async function evaluateClinicalQaDecisions(
   findings: string[],
-  abortSignal?: AbortSignal
+  abortSignal?: AbortSignal,
+  options?: {
+    audioBlob?: Blob | Blob[] | null;
+    decisionCaller?: (input: string | Array<Record<string, any>>, questions: Record<string, any>, abortSignal?: AbortSignal) => Promise<any>;
+  }
 ): Promise<{ assessment: ClinicalQaAssessment; impressionIndex: number } | null> {
   if (!findings || isPlaceholderReport(findings)) {
     return null;
@@ -4765,7 +4793,7 @@ export async function evaluateClinicalQaDecisions(
   const { text: formattedReport, impressionIndex } = formatFindingsForDecisionQa(findings);
   const startTime = Date.now();
 
-  const questions = {
+  const textQuestions: Record<string, any> = {
     has_laterality_contradiction: {
       type: 'noul',
       instructions:
@@ -4834,27 +4862,137 @@ export async function evaluateClinicalQaDecisions(
     },
   };
 
-  const data = await callDecisionsApi(formattedReport, questions, abortSignal);
-  const answers = data?.answers || {};
+  const audioFaithfulnessQuestions: Record<string, any> = {
+    audio_finding_dropped: {
+      type: 'noul',
+      instructions:
+        'Compare the spoken dictation audio against the FINALIZED RADIOLOGY REPORT text. Did the report omit or drop a clinically significant finding, diagnosis, or key measurement that was clearly dictated in the audio (ignoring side-talk, non-clinical phone calls, and false starts)?',
+      criteria: {
+        true_description:
+          'One or more clinically meaningful findings, diagnoses, or measurements clearly spoken in the audio are missing from the report.',
+        false_description:
+          'All clinically meaningful dictated findings are captured accurately in the report.',
+      },
+    },
+    audio_term_flip: {
+      type: 'noul',
+      instructions:
+        'Compare the spoken dictation audio against the FINALIZED RADIOLOGY REPORT text. Did the report flip a critical radiology modifier compared to what was spoken (for example, hyperdense vs hypodense, hyperintense vs hypointense, acute vs chronic, mild vs severe, present vs absent/no)?',
+      criteria: {
+        true_description:
+          'A key clinical modifier or negation in the report directly contradicts or flips what was dictated in the audio.',
+        false_description:
+          'Modifiers, densities/intensities, acuity, grades, and negations match what was dictated.',
+      },
+    },
+    audio_laterality_flip: {
+      type: 'noul',
+      instructions:
+        'Compare the spoken dictation audio against the FINALIZED RADIOLOGY REPORT text. Did the report assign a different side (right vs left vs bilateral) than what was clearly dictated in the audio?',
+      criteria: {
+        true_description:
+          'A finding dictated on one side (e.g., right) is written on the opposite side (e.g., left) or mismatched with bilateral.',
+        false_description:
+          'All laterality assignments in the report match the dictated audio.',
+      },
+    },
+    audio_unspoken_addition: {
+      type: 'noul',
+      instructions:
+        'Compare the spoken dictation audio against the FINALIZED RADIOLOGY REPORT text. Ignoring normal template lines or obvious grammar polish, did the report invent or add a significant positive/abnormal finding or diagnosis that was NOT spoken in the audio?',
+      criteria: {
+        true_description:
+          'The report introduces a substantial abnormal finding or diagnosis not present in the dictation audio.',
+        false_description:
+          'No fabricated abnormal findings or unspoken diagnoses were added beyond the dictated audio.',
+      },
+    },
+  };
+
+  // Optional single-pass multimodal audio + text faithfulness payload
+  let audioInputPart: { type: 'audio'; data: string; mime_type: string } | null = null;
+  const candidateAudio = Array.isArray(options?.audioBlob)
+    ? (options.audioBlob.length === 1 ? options.audioBlob[0] : null)
+    : options?.audioBlob || null;
+
+  if (
+    candidateAudio &&
+    typeof candidateAudio.size === 'number' &&
+    candidateAudio.size > 0 &&
+    candidateAudio.size <= AUDIO_FAITHFULNESS_MAX_BYTES &&
+    (!candidateAudio.type || /^audio\//i.test(candidateAudio.type))
+  ) {
+    try {
+      const b64 = await blobToBase64(candidateAudio);
+      if (b64) {
+        audioInputPart = {
+          type: 'audio',
+          data: b64,
+          mime_type: normalizeDecisionAudioMimeType(candidateAudio.type),
+        };
+      }
+    } catch {
+      audioInputPart = null;
+    }
+  }
+
+  const caller = options?.decisionCaller || callDecisionsApi;
+  let audioFaithfulnessChecked = false;
+  let data: any;
+
+  if (audioInputPart) {
+    try {
+      data = await caller(
+        [
+          { type: 'text', text: `FINALIZED RADIOLOGY REPORT:\n${formattedReport}` },
+          audioInputPart,
+        ],
+        { ...textQuestions, ...audioFaithfulnessQuestions },
+        abortSignal
+      );
+      audioFaithfulnessChecked = true;
+    } catch (mmErr: any) {
+      if (mmErr?.name === 'AbortError' || abortSignal?.aborted) {
+        throw mmErr;
+      }
+      // Graceful fallback to text-only Decisions check if audio codec/size is rejected
+      console.warn('[Clinical QA] Multimodal audio faithfulness check unavailable, falling back to text-only Decision 2:', mmErr);
+      data = await caller(formattedReport, textQuestions, abortSignal);
+      audioFaithfulnessChecked = false;
+    }
+  } else {
+    data = await caller(formattedReport, textQuestions, abortSignal);
+  }
+
+  const answers = data?.answers || data?.decisions || {};
   const elapsedMs = Date.now() - startTime;
 
-  const ruleIds: ClinicalQaRuleId[] = [
+  const baseRuleIds: ClinicalQaRuleId[] = [
     'has_laterality_contradiction',
     'has_normal_vs_abnormal_contradiction',
     'impression_contradicts_or_omits_finding',
     'impression_contains_numbers',
   ];
+  const audioRuleIds: ClinicalQaRuleId[] = audioFaithfulnessChecked
+    ? [
+        'audio_finding_dropped',
+        'audio_term_flip',
+        'audio_laterality_flip',
+        'audio_unspoken_addition',
+      ]
+    : [];
 
-  const rules: ClinicalQaRuleResult[] = ruleIds.map((id) => {
+  const rules: ClinicalQaRuleResult[] = [...baseRuleIds, ...audioRuleIds].map((id) => {
     const ans = answers[id];
     const prob = typeof ans?.noul === 'number' ? ans.noul : 0;
     const conf = typeof ans?.confidence === 'number' ? ans.confidence : Math.max(prob, 1 - prob);
+    const threshold = id.startsWith('audio_') ? AUDIO_FAITHFULNESS_THRESHOLD : QA_NOUL_THRESHOLD;
     return {
       id,
       label: QA_RULE_LABELS[id],
       probability: prob,
       confidence: conf,
-      triggered: prob >= QA_NOUL_THRESHOLD,
+      triggered: prob >= threshold,
     };
   });
 
@@ -4903,6 +5041,7 @@ export async function evaluateClinicalQaDecisions(
       probabilities: completenessProbs,
     },
     invokedDetailedGenerator: false,
+    audioFaithfulnessChecked,
     usage: data?.usage
       ? {
           totalInputTokens: data.usage.total_input_tokens,
@@ -5203,7 +5342,8 @@ export async function suggestTemplatesWithDecision2(
 export const runClinicalQaErrorCheck = async (
   findings: string[],
   model: string,
-  abortSignal?: AbortSignal
+  abortSignal?: AbortSignal,
+  audioBlob?: Blob | Blob[] | null
 ): Promise<AutomaticErrorCheckResult> => {
   if (!findings || isPlaceholderReport(findings)) {
     return { errors: [], qaAssessment: null };
@@ -5225,7 +5365,9 @@ export const runClinicalQaErrorCheck = async (
   }
 
   try {
-    const decisionResult = await evaluateClinicalQaDecisions(findings, abortSignal);
+    const decisionResult = await evaluateClinicalQaDecisions(findings, abortSignal, {
+      audioBlob,
+    });
     if (!decisionResult) {
       return { errors: [], qaAssessment: null };
     }
@@ -5254,12 +5396,21 @@ export const runClinicalQaErrorCheck = async (
       const impressionRule = assessment.triggeredRules.find(
         (r) => r.id === 'impression_contains_numbers' || r.id === 'impression_contradicts_or_omits_finding'
       );
-      const primaryRule = impressionRule || assessment.triggeredRules[0];
-      const targetIndex = impressionRule && impressionIndex >= 0 ? impressionIndex : 0;
+      const audioRule = assessment.triggeredRules.find((r) => r.id.startsWith('audio_'));
+      const primaryRule = audioRule || impressionRule || assessment.triggeredRules[0];
+      const targetIndex = !audioRule && impressionRule && impressionIndex >= 0 ? impressionIndex : 0;
       const fallbackDesc =
         primaryRule.id === 'impression_contains_numbers'
           ? `QA Alert (${Math.round(primaryRule.probability * 100)}%): Impression appears to contain numerical values or measurements (violating the "no numbers in impression" rule).`
-          : `QA Alert (${Math.round(primaryRule.probability * 100)}%): Potential ${primaryRule.label.toLowerCase()} issue flagged for review.`;
+          : primaryRule.id === 'audio_term_flip'
+            ? `Audio Faithfulness Alert (${Math.round(primaryRule.probability * 100)}%): A key term/modifier (e.g. hyperdense/hypodense, acute/chronic, present/absent) may differ from the dictation audio.`
+            : primaryRule.id === 'audio_laterality_flip'
+              ? `Audio Faithfulness Alert (${Math.round(primaryRule.probability * 100)}%): Side/laterality (right/left/bilateral) may differ from the dictation audio.`
+              : primaryRule.id === 'audio_finding_dropped'
+                ? `Audio Faithfulness Alert (${Math.round(primaryRule.probability * 100)}%): A dictated finding or measurement may have been omitted from the report.`
+                : primaryRule.id === 'audio_unspoken_addition'
+                  ? `Audio Faithfulness Alert (${Math.round(primaryRule.probability * 100)}%): An abnormal finding may appear in the report that was not clearly dictated.`
+                  : `QA Alert (${Math.round(primaryRule.probability * 100)}%): Potential ${primaryRule.label.toLowerCase()} issue flagged for review.`;
 
       return {
         errors: [

@@ -1043,7 +1043,12 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                         prev.map(b => b.id === batch.id ? { ...b, errorCheckStatus: 'checking', identifiedErrors: [], qaAssessment: null, qaFindingsHash: undefined } : b)
                     );
 
-                    runClinicalQaErrorCheck(batch.findings!, batch.selectedModel)
+                    runClinicalQaErrorCheck(
+                        batch.findings!,
+                        batch.selectedModel,
+                        undefined,
+                        batch.compactedAudioBlob || (batch.audioBlobs.length === 1 ? batch.audioBlobs[0] : null)
+                    )
                         .then(({ errors, qaAssessment }) => {
                             if (processedFindingsRef.current.get(batch.id) !== findingsKey) return;
                             setBatches(prev =>

@@ -946,7 +946,8 @@ const App: React.FC = () => {
                 const { errors, qaAssessment: assessment } = await runClinicalQaErrorCheck(
                   findings,
                   selectedModel,
-                  abortController.signal
+                  abortController.signal,
+                  compactedAudioBlob || audioBlob
                 );
                 if (!abortController.signal.aborted) {
                   setIdentifiedErrors(errors);

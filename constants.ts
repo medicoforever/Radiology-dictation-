@@ -25,13 +25,13 @@ export const ROUTING_POLICY_LABELS: Record<
     optionLabel: 'Auto Switch (Use Any Backup When Busy)',
     shortBadge: 'Auto Backup Safe',
     plainDescription:
-      'Starts on your chosen AI Model. If busy or at daily limit, automatically tries Gemini 4 Hydrogen & 3.8 Flash, then fast backup models (Robotics, 3.6 Flash, 3 Flash Preview).',
+      'Starts on your chosen AI Model. If busy or at daily limit, automatically tries Gemini 4 Hydrogen, Gemini Helium & 3.8 Flash, then fast backup models (Robotics, 3.6 Flash, 3 Flash Preview).',
   },
   top_only: {
-    optionLabel: 'Chosen Model + Best 2 Backups (4 Hydrogen & 3.8 Flash)',
-    shortBadge: 'Best 2 Backups Only',
+    optionLabel: 'Chosen Model + Best 3 Backups (4 Hydrogen, Helium & 3.8 Flash)',
+    shortBadge: 'Best 3 Backups Only',
     plainDescription:
-      'Tries your chosen AI Model first, then backs up ONLY to Gemini 4 Hydrogen and Gemini 3.8 Flash when busy. Never drops to older backup models.',
+      'Tries your chosen AI Model first, then backs up ONLY to Gemini 4 Hydrogen, Gemini Helium, and Gemini 3.8 Flash when busy. Never drops to older backup models.',
   },
   selected_only: {
     optionLabel: 'Never Switch (Stay on Chosen Model Only)',

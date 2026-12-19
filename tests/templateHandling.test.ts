@@ -5,6 +5,7 @@ import {
   resolveCustomInstructionsAndTemplate,
   preRankTemplateCandidates,
   suggestTemplatesWithDecision2,
+  evaluateClinicalQaDecisions,
 } from '../services/geminiService';
 import {
   GEMINI_TRANSCRIBE_LIVE_MODEL_ID,
@@ -1164,4 +1165,82 @@ test('Augnito-style Gemini Transcribe Live 1 engine: TEXT-only setup, formatting
   );
   assert.equal(failOpen.action, 'append');
   assert.equal(failOpen.usedDecision2, false);
+});
+
+test('evaluateClinicalQaDecisions runs single-pass multimodal audio + report faithfulness checks and falls back safely', async () => {
+  const sampleAudio = new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'audio/ogg; codecs=opus' });
+  let capturedInput: any = null;
+  let capturedQuestions: any = null;
+
+  const mmRes = await evaluateClinicalQaDecisions(
+    [
+      'CT Brain Plain',
+      'BOLD::Hypodense extra-axial bleed in right frontal region.',
+      'IMPRESSION:###Right frontal bleed.',
+    ],
+    undefined,
+    {
+      audioBlob: sampleAudio,
+      decisionCaller: async (input, questions) => {
+        capturedInput = input;
+        capturedQuestions = questions;
+        return {
+          answers: {
+            has_laterality_contradiction: { noul: 0.02, confidence: 0.98 },
+            has_normal_vs_abnormal_contradiction: { noul: 0.01, confidence: 0.99 },
+            impression_contradicts_or_omits_finding: { noul: 0.05, confidence: 0.95 },
+            impression_contains_numbers: { noul: 0.01, confidence: 0.99 },
+            audio_finding_dropped: { noul: 0.08, confidence: 0.92 },
+            audio_term_flip: { noul: 0.94, confidence: 0.94 },
+            audio_laterality_flip: { noul: 0.03, confidence: 0.97 },
+            audio_unspoken_addition: { noul: 0.04, confidence: 0.96 },
+            critical_finding_urgency: { score: 2.5, confidence: 0.85, probabilities: { '3': 0.6 } },
+            report_completeness: { score: 2.8, confidence: 0.9, probabilities: { '3': 0.8 } },
+          },
+        };
+      },
+    }
+  );
+
+  assert.ok(Array.isArray(capturedInput));
+  assert.equal(capturedInput[0].type, 'text');
+  assert.equal(capturedInput[1].type, 'audio');
+  assert.equal(capturedInput[1].mime_type, 'audio/ogg');
+  assert.ok(capturedQuestions.audio_finding_dropped);
+  assert.ok(capturedQuestions.audio_term_flip);
+  assert.ok(capturedQuestions.audio_laterality_flip);
+  assert.ok(capturedQuestions.audio_unspoken_addition);
+  assert.equal(mmRes?.assessment.audioFaithfulnessChecked, true);
+  assert.equal(mmRes?.assessment.triggeredRules.length, 1);
+  assert.equal(mmRes?.assessment.triggeredRules[0].id, 'audio_term_flip');
+
+  // Falls back cleanly to text-only if multimodal call fails
+  let callCount = 0;
+  const fbRes = await evaluateClinicalQaDecisions(
+    ['CT Brain Plain', 'BOLD::Normal brain parenchyma.'],
+    undefined,
+    {
+      audioBlob: sampleAudio,
+      decisionCaller: async (input) => {
+        callCount++;
+        if (Array.isArray(input)) {
+          throw new Error('HTTP 400 unsupported audio');
+        }
+        return {
+          answers: {
+            has_laterality_contradiction: { noul: 0.01, confidence: 0.99 },
+            has_normal_vs_abnormal_contradiction: { noul: 0.01, confidence: 0.99 },
+            impression_contradicts_or_omits_finding: { noul: 0.01, confidence: 0.99 },
+            impression_contains_numbers: { noul: 0.01, confidence: 0.99 },
+            critical_finding_urgency: { score: 0, confidence: 0.95, probabilities: { '0': 0.95 } },
+            report_completeness: { score: 2, confidence: 0.9, probabilities: { '2': 0.9 } },
+          },
+        };
+      },
+    }
+  );
+
+  assert.equal(callCount, 2);
+  assert.equal(fbRes?.assessment.audioFaithfulnessChecked, false);
+  assert.equal(fbRes?.assessment.triggeredRules.length, 0);
 });

@@ -187,7 +187,7 @@ test('exact 7-model invariant, Flex/Batch capability helpers, and 2-min INR cost
   assert.equal(ROUTING_POLICY_LABELS.top_and_medium.optionLabel, 'Auto Switch (Use Any Backup When Busy)');
   assert.equal(
     ROUTING_POLICY_LABELS.top_only.optionLabel,
-    'Chosen Model + Best 2 Backups (4 Hydrogen & 3.8 Flash)'
+    'Chosen Model + Best 3 Backups (4 Hydrogen, Helium & 3.8 Flash)'
   );
   assert.equal(ROUTING_POLICY_LABELS.selected_only.optionLabel, 'Never Switch (Stay on Chosen Model Only)');
 
