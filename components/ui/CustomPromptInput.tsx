@@ -730,7 +730,7 @@ const CustomPromptInput: React.FC<{
                   type="button"
                   onClick={() => setIsStyleModalOpen(true)}
                   className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-600 hover:text-indigo-700 dark:text-indigo-400 dark:hover:text-indigo-300 cursor-pointer"
-                  title="Temporarily upload old report files (PDF, DOCX, TXT, RTF, etc.) to generate personalized Custom Instructions on Free Tier"
+                  title="Scan old reports with Free-Tier Decision 2 (0 output tokens) + exact regex counts to build a copy-paste prompt for Gemini / GPT / Codex / Claude / Antigravity"
                 >
                   <SparklesIcon className="w-3.5 h-3.5" />
                   <span>Learn Style from Files</span>

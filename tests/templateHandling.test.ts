@@ -20,6 +20,9 @@ import {
   splitMultiReportText,
   stripHtmlToPlainText,
   stripRtfToPlainText,
+  computeExactStyleCounts,
+  detectStyleConflicts,
+  buildFrontierHandoffPrompt,
 } from '../services/styleLearningService';
 import {
   ALL_STYLE_TRAITS,
@@ -1326,6 +1329,84 @@ test('styleLearningService: PHI redaction, multi-report splitting, RTF/HTML stri
   assert.equal(stats.totalTaxonomyTraits, 240);
   assert.equal(stats.evaluatedTraitCount, 5);
   assert.equal(stats.promotedRuleCount, 5);
+});
+
+test('Decision-2 Frontier Prompt Builder: exact regex counts, conflict detection, and handoff prompt header', () => {
+  const sample = [
+    'CT BRAIN PLAIN',
+    'CLINICAL PROFILE: Headache.',
+    'Brain parenchyma is visualized well. No evidence of haemorrhage.',
+    'Cerebellum is visualized. Ventricles visualized. Lesion measures 2.4 x 1.2 cm.',
+    'IMPRESSION:',
+    'No significant abnormality detected.',
+  ].join('\n');
+
+  const exact = computeExactStyleCounts(sample);
+  assert.equal(exact.orthography.izeVerbs, 3);
+  assert.equal(exact.orthography.iseVerbs, 0);
+  assert.equal(exact.lexicon.visualized, 3);
+  assert.equal(exact.orthography.britishDiphthongs, 1);
+  assert.equal(exact.measurements.dimLowercaseXSpaced, 1);
+  assert.equal(exact.measurements.unitSpaced, 1);
+  assert.equal(exact.structure.impressionHeaders, 1);
+  assert.equal(exact.lexicon.noEvidenceOf, 1);
+
+  const mockStats = {
+    batchesAnalyzed: 1,
+    traits: {},
+    lines: ['- [Verb suffix (-ise vs -ize)] Use -ise/-ised/-isation verb endings. (76%)'],
+    rawVector: {
+      ise_ize_verb_suffix: {
+        id: 'ise_ize_verb_suffix',
+        category: 'spelling_language' as const,
+        label: 'Verb suffix (-ise vs -ize)',
+        type: 'choice' as const,
+        batchesEvaluated: 1,
+        promoted: true,
+        choice: 'ise',
+        choiceProb: 0.76,
+      },
+      tone_check: {
+        id: 'tone_check',
+        category: 'lexicon_hedging' as const,
+        label: 'Tone balance',
+        type: 'noul' as const,
+        batchesEvaluated: 1,
+        promoted: false,
+        noul: 0.51,
+      },
+    },
+    evaluatedTraitCount: 2,
+    totalTaxonomyTraits: 240,
+    promotedRuleCount: 1,
+    promotedRulesByCategory: {
+      spelling_language: ['Use -ise/-ised/-isation verb endings.'],
+    },
+  };
+
+  const conflicts = detectStyleConflicts(exact, mockStats);
+  assert.equal(conflicts.length, 1);
+  assert.match(conflicts[0], /Verb suffix mismatch/i);
+
+  const prompt = buildFrontierHandoffPrompt({
+    fileNames: ['ct_brain_old.pdf', 'mri_spine_old.docx'],
+    filesProcessed: 2,
+    filesSkipped: [],
+    estimatedReports: 42,
+    exactCounts: exact,
+    statsSummary: mockStats,
+    conflicts,
+    hasBinaryOnlyFiles: true,
+  });
+
+  assert.match(prompt, /Copy and paste this \*\*entire exact prompt\*\*/i);
+  assert.match(prompt, /ALSO upload \/ attach the exact same old report file\(s\)/i);
+  assert.match(prompt, /Antigravity/i);
+  assert.match(prompt, /Claude Code/i);
+  assert.match(prompt, /Codex/i);
+  assert.match(prompt, /CONFLICT:/);
+  assert.match(prompt, /`-ize` verbs: 3 vs `-ise` verbs: 0/);
+  assert.match(prompt, /Notable Borderline \/ Mixed Traits/);
 });
 
 test('styleTraits taxonomy: 240 valid unique traits, zero branding, valid RegExp/rules, and strict Decisions API projection', () => {

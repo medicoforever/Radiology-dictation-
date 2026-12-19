@@ -28,7 +28,8 @@ const StyleLearningModal: React.FC<StyleLearningModalProps> = ({
   const [progress, setProgress] = useState<StyleLearningProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<StyleLearningResult | null>(null);
-  const [draftInstructions, setDraftInstructions] = useState('');
+  const [draftPrompt, setDraftPrompt] = useState('');
+  const [copiedPrompt, setCopiedPrompt] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -41,7 +42,8 @@ const StyleLearningModal: React.FC<StyleLearningModalProps> = ({
       setProgress(null);
       setError(null);
       setResult(null);
-      setDraftInstructions('');
+      setDraftPrompt('');
+      setCopiedPrompt(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
   }, [isOpen]);
@@ -54,7 +56,8 @@ const StyleLearningModal: React.FC<StyleLearningModalProps> = ({
       setSelectedFiles(list);
       setError(null);
       setResult(null);
-      setDraftInstructions('');
+      setDraftPrompt('');
+      setCopiedPrompt(false);
     }
   };
 
@@ -69,7 +72,8 @@ const StyleLearningModal: React.FC<StyleLearningModalProps> = ({
     setIsRunning(true);
     setError(null);
     setResult(null);
-    setDraftInstructions('');
+    setDraftPrompt('');
+    setCopiedPrompt(false);
     setProgress({
       phase: 'parsing',
       message: 'Starting temporary in-memory scan...',
@@ -86,12 +90,12 @@ const StyleLearningModal: React.FC<StyleLearningModalProps> = ({
         onProgress: setProgress,
       });
       setResult(res);
-      setDraftInstructions(res.instructions);
+      setDraftPrompt(res.instructions);
     } catch (err: any) {
       if (err?.name === 'AbortError' || ctrl.signal.aborted) {
         setError('Cancelled. Temporary files cleared from memory.');
       } else {
-        setError(err?.message || 'Failed to generate Custom Instructions from files.');
+        setError(err?.message || 'Failed to run Decision-2 scan.');
       }
     } finally {
       // Wipe temporary file references immediately after generation or cancellation!
@@ -106,16 +110,42 @@ const StyleLearningModal: React.FC<StyleLearningModalProps> = ({
     abortRef.current?.abort();
   };
 
-  const handleReplace = () => {
-    if (!draftInstructions.trim()) return;
-    onApplyInstructions(draftInstructions.trim());
-    onClose();
+  const handleCopyPrompt = async () => {
+    if (!draftPrompt.trim()) return;
+    try {
+      await navigator.clipboard.writeText(draftPrompt);
+      setCopiedPrompt(true);
+      setTimeout(() => setCopiedPrompt(false), 2500);
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = draftPrompt;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      setCopiedPrompt(true);
+      setTimeout(() => setCopiedPrompt(false), 2500);
+    }
   };
 
-  const handleAppend = () => {
-    if (!draftInstructions.trim()) return;
+  const handleDownloadPrompt = () => {
+    if (!draftPrompt.trim()) return;
+    const blob = new Blob([draftPrompt], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `radiology-style-frontier-prompt-${new Date().toISOString().slice(0, 10)}.md`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleUseRulesDirectly = () => {
+    if (!result?.promotedRulesOnly?.trim()) return;
     const base = existingPrompt.trim();
-    onApplyInstructions(base ? `${base}\n\n${draftInstructions.trim()}` : draftInstructions.trim());
+    const rules = result.promotedRulesOnly.trim();
+    onApplyInstructions(base ? `${base}\n\n${rules}` : rules);
     onClose();
   };
 
@@ -132,16 +162,16 @@ const StyleLearningModal: React.FC<StyleLearningModalProps> = ({
         if (e.target === e.currentTarget && !isRunning) onClose();
       }}
     >
-      <div className="w-full max-w-2xl max-h-[90vh] flex flex-col rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl overflow-hidden">
+      <div className="w-full max-w-3xl max-h-[90vh] flex flex-col rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl overflow-hidden">
         {/* Header */}
         <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-slate-200 dark:border-slate-800 bg-gradient-to-r from-indigo-50/70 to-emerald-50/60 dark:from-indigo-950/40 dark:to-emerald-950/30">
           <div>
             <h3 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
               <SparklesIcon className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
-              <span>Generate Custom Instructions from Old Reports</span>
+              <span>Decision-2 Style Analyzer → Frontier AI Prompt Builder</span>
             </h3>
             <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
-              Upload any mix of old reports (PDF, DOCX, TXT, RTF, HTML, images — 1 report or hundreds merged per file).
+              Fast, zero-output-token scan of any mixed old reports (PDF, DOCX, TXT, RTF, HTML, images) to build a master prompt for Gemini / GPT / Codex / Claude / Claude Code / Antigravity.
             </p>
           </div>
           <button
@@ -160,10 +190,10 @@ const StyleLearningModal: React.FC<StyleLearningModalProps> = ({
           {/* Privacy & Free-Tier Guarantee */}
           <div className="p-3 rounded-xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50 dark:bg-emerald-950/30 text-xs text-emerald-900 dark:text-emerald-200 space-y-1">
             <p className="font-bold">
-              Free Tier Only (₹0) • Temporary Scan — Files Are Never Saved
+              Free Tier Only (₹0) • Decision 2 + Exact Regex Only (Zero Hydrogen/Helium Calls)
             </p>
             <p className="leading-relaxed">
-              Combines <strong>Gemini Decision 2</strong> (statistical style profiling at 0 output tokens) with your Free-Tier Gemini models (Hydrogen / Helium / 3.8 Flash). Common PHI header lines (patient name, MRN, UHID, phone, DOB) are redacted locally before sending, and all uploaded files are wiped from memory immediately after generating.
+              Scans <strong>240 curated radiology style traits</strong> at <strong>0 output tokens</strong> plus exact deterministic text counts (catching conflicts automatically). Files are never saved — all temporary bytes are wiped from memory immediately after building the prompt.
             </p>
           </div>
 
@@ -182,7 +212,7 @@ const StyleLearningModal: React.FC<StyleLearningModalProps> = ({
               {selectedFiles.length > 0 && (
                 <div className="text-xs text-slate-600 dark:text-slate-400 flex flex-wrap items-center justify-between gap-2 px-1">
                   <span>
-                    Selected <strong>{selectedFiles.length}</strong> file{selectedFiles.length === 1 ? '' : 's'} ({(totalBytes / (1024 * 1024)).toFixed(2)} MB) — ready for temporary scan.
+                    Selected <strong>{selectedFiles.length}</strong> file{selectedFiles.length === 1 ? '' : 's'} ({(totalBytes / (1024 * 1024)).toFixed(2)} MB) — ready for Decision-2 scan.
                   </span>
                   {!isRunning && (
                     <button
@@ -232,33 +262,32 @@ const StyleLearningModal: React.FC<StyleLearningModalProps> = ({
             </div>
           )}
 
-          {/* Result Preview & Edit */}
+          {/* Result Preview & Copy Instructions */}
           {result && (
             <div className="space-y-3">
-              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-700 dark:text-slate-300 space-y-1.5">
+              <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/35 border border-amber-300 dark:border-amber-700/70 text-xs text-amber-950 dark:text-amber-100 space-y-1">
+                <p className="font-bold">
+                  Next Step: Copy this prompt AND upload the exact same {result.filesProcessed} file(s) to Gemini / GPT / Codex / Claude / Claude Code / Antigravity
+                </p>
+                <p className="text-[11px] leading-relaxed">
+                  That frontier AI/agent will verify every count below, extract exact per-modality templates &amp; charts, and return clean copy-paste-ready Custom Instructions for this app.
+                </p>
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-700 dark:text-slate-300 space-y-1">
                 <p className="font-bold text-slate-900 dark:text-white">
                   Scan Complete — Temporary Files Erased from Memory
                 </p>
                 <p>
-                  Analyzed <strong>{result.filesProcessed}</strong> file(s) (~<strong>{result.estimatedReports}</strong> report segment(s),{' '}
-                  <strong>{result.notesSynthesized}</strong> extraction chunk(s),{' '}
-                  <strong>{result.batchesAnalyzed}</strong> Decision-2 stat batch(es)).
+                  Analyzed <strong>{result.filesProcessed}</strong> file(s) (~<strong>{result.estimatedReports}</strong> report segment(s)).
                 </p>
-                {result.statsSummary.totalTaxonomyTraits > 0 && (
-                  <p className="text-[11px] text-indigo-700 dark:text-indigo-300 font-medium">
-                    Decision-2 vector: <strong>{result.statsSummary.evaluatedTraitCount}</strong>/<strong>{result.statsSummary.totalTaxonomyTraits}</strong> traits evaluated,{' '}
-                    <strong>{result.statsSummary.promotedRuleCount}</strong> strong style rule{result.statsSummary.promotedRuleCount === 1 ? '' : 's'} promoted.
+                <p className="text-[11px] text-indigo-700 dark:text-indigo-300 font-medium">
+                  Decision-2 vector: {result.statsSummary.evaluatedTraitCount}/{result.statsSummary.totalTaxonomyTraits} traits evaluated, {result.statsSummary.promotedRuleCount} strong style rules promoted across {result.batchesAnalyzed} batch(es).
+                </p>
+                {result.conflicts.length > 0 && (
+                  <p className="text-[11px] text-amber-700 dark:text-amber-400 font-semibold">
+                    Flagged {result.conflicts.length} conflict(s) between exact text counts &amp; Decision-2 priors (highlighted inside the prompt).
                   </p>
-                )}
-                {result.statsSummary.lines.length > 0 && (
-                  <details className="pt-1">
-                    <summary className="cursor-pointer font-semibold text-indigo-700 dark:text-indigo-300">
-                      View Decision-2 quantitative style stats ({result.statsSummary.lines.length})
-                    </summary>
-                    <pre className="mt-1.5 whitespace-pre-wrap text-[11px] text-slate-600 dark:text-slate-400 font-sans">
-                      {result.statsSummary.lines.join('\n')}
-                    </pre>
-                  </details>
                 )}
                 {result.filesSkipped.length > 0 && (
                   <p className="text-amber-700 dark:text-amber-400 text-[11px]">
@@ -270,13 +299,13 @@ const StyleLearningModal: React.FC<StyleLearningModalProps> = ({
 
               <div>
                 <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                  Generated Custom Instructions (Review &amp; edit freely — no length limit):
+                  Master Frontier AI / Agent Prompt (Copy &amp; paste with the same file(s)):
                 </label>
                 <textarea
-                  value={draftInstructions}
-                  onChange={(e) => setDraftInstructions(e.target.value)}
-                  rows={12}
-                  className="w-full p-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs sm:text-sm text-slate-900 dark:text-slate-100 leading-relaxed focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  value={draftPrompt}
+                  onChange={(e) => setDraftPrompt(e.target.value)}
+                  rows={13}
+                  className="w-full p-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono text-slate-900 dark:text-slate-100 leading-relaxed focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 />
               </div>
             </div>
@@ -299,27 +328,36 @@ const StyleLearningModal: React.FC<StyleLearningModalProps> = ({
                 type="button"
                 onClick={() => {
                   setResult(null);
-                  setDraftInstructions('');
+                  setDraftPrompt('');
+                  setCopiedPrompt(false);
                 }}
                 className="px-3.5 py-2 rounded-lg text-xs font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800 cursor-pointer"
               >
                 Scan New Files
               </button>
-              {existingPrompt.trim().length > 0 && (
+              {result.promotedRulesOnly && (
                 <button
                   type="button"
-                  onClick={handleAppend}
-                  className="px-4 py-2 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer"
+                  onClick={handleUseRulesDirectly}
+                  className="px-3.5 py-2 rounded-lg text-xs font-semibold border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-800 cursor-pointer"
+                  title="Append only the promoted Decision-2 rules directly without using an external frontier AI"
                 >
-                  Append to Existing
+                  Use Raw Rules Directly
                 </button>
               )}
               <button
                 type="button"
-                onClick={handleReplace}
+                onClick={handleDownloadPrompt}
+                className="px-3.5 py-2 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer"
+              >
+                Download .md
+              </button>
+              <button
+                type="button"
+                onClick={handleCopyPrompt}
                 className="px-4 py-2 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer"
               >
-                {existingPrompt.trim().length > 0 ? 'Replace Custom Instructions' : 'Save to Custom Instructions'}
+                {copiedPrompt ? '✓ Copied Prompt!' : 'Copy Prompt for Frontier AI'}
               </button>
             </>
           ) : (
@@ -337,7 +375,7 @@ const StyleLearningModal: React.FC<StyleLearningModalProps> = ({
                 disabled={selectedFiles.length === 0}
                 className="px-4 py-2 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-400 dark:disabled:bg-slate-700 text-white cursor-pointer disabled:cursor-not-allowed"
               >
-                Analyze &amp; Generate Instructions (Free Tier)
+                Build Frontier AI Prompt (Decision 2)
               </button>
             </>
           )}

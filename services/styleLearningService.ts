@@ -1,17 +1,4 @@
-import {
-  DEFAULT_SELECTED_MODEL,
-  getFreeTierModelFallbackChain,
-  getModelDisplayLabel,
-  getOptimalThinkingLevel,
-} from '../constants';
-import {
-  executeWithApiKeyFailover,
-  getModelFallbackPolicy,
-  isDailyQuotaExhaustedError,
-  isModelTemporarilyUnavailable,
-  isPaidDirectActive,
-  markModelTemporarilyUnavailable,
-} from './apiKeyService';
+import { isPaidDirectActive } from './apiKeyService';
 import { parseDocx } from './docxService';
 import { blobToBase64, callDecisionsApi } from './geminiService';
 import {
@@ -45,7 +32,13 @@ export interface StyleLearningProgress {
 }
 
 export interface StyleLearningResult {
+  /** Ready-to-copy Master Prompt containing exact regex counts + full Decision-2 vector for Frontier AI/Agent analysis. */
   instructions: string;
+  /** Compact promoted Decision-2 rules only (optional quick copy if user doesn't want to use a frontier AI). */
+  promotedRulesOnly: string;
+  exactCounts: ExactStyleCounts;
+  conflicts: string[];
+  fileNames: string[];
   filesProcessed: number;
   filesSkipped: string[];
   estimatedReports: number;
@@ -53,6 +46,66 @@ export interface StyleLearningResult {
   notesSynthesized: number;
   statsSummary: StyleStatSummary;
   usedModels: string[];
+}
+
+export interface ExactStyleCounts {
+  totalChars: number;
+  orthography: {
+    iseVerbs: number;
+    izeVerbs: number;
+    britishDiphthongs: number;
+    americanNoDiphthong: number;
+    grey: number;
+    gray: number;
+    colour: number;
+    color: number;
+    calyxCalyceal: number;
+    calixCaliceal: number;
+    disc: number;
+    disk: number;
+  };
+  measurements: {
+    dimLowercaseXSpaced: number;
+    dimLowercaseXTight: number;
+    dimUnicodeTimes: number;
+    dimWordBy: number;
+    unitSpaced: number;
+    unitTight: number;
+    volUpperMl: number;
+    volLowerMl: number;
+    volCc: number;
+  };
+  structure: {
+    impressionHeaders: number;
+    conclusionHeaders: number;
+    opinionHeaders: number;
+    clinicalProfile: number;
+    techniqueSection: number;
+    headingsWithColon: number;
+    headingsWithoutColon: number;
+    bulletLines: number;
+    numberedLines: number;
+  };
+  lexicon: {
+    noEvidenceOf: number;
+    noSignificant: number;
+    noObvious: number;
+    noDefinite: number;
+    normalWord: number;
+    unremarkable: number;
+    appearsNormal: number;
+    seen: number;
+    noted: number;
+    visualized: number;
+    visualised: number;
+    demonstrated: number;
+    appreciated: number;
+    likely: number;
+    suggestiveOf: number;
+    consistentWith: number;
+    featuresFavor: number;
+    clinicalCorrelation: number;
+  };
 }
 
 type IngestedChunk =
@@ -74,11 +127,11 @@ const MAX_BINARY_FILE_BYTES = 12 * 1024 * 1024; // 12 MB safe inline limit per P
 const MAX_TEXT_FILE_BYTES = 15 * 1024 * 1024; // 15 MB per plain text/RTF/HTML file
 const TEXT_CHUNK_TARGET_CHARS = 18000; // ~4.5k tokens — Free-Tier friendly TPM
 const DECISION_BATCH_MAX_CHARS = 45000; // ~11k tokens per Decision-2 call
-const MAX_DECISION_BATCHES = 8; // Covers huge corpora fast with $0 output tokens
+const MAX_DECISION_BATCHES = 12; // Covers large corpora fast with $0 output tokens
+const MAX_BINARY_DECISION_FILES = 12; // Multimodal PDF/image inline Decision-2 scan cap
 const MAX_DECISION_QUESTIONS_BEFORE_SPLIT = 200; // Split large applicable trait payloads safely
 const DECISION_QUESTION_SUB_BATCH_SIZE = 160; // Keeps each Free-Tier Decision-2 call TPM-friendly
-const MAX_GENERATIVE_CHUNKS_WARNING = 40;
-const INTER_CALL_DELAY_MS = 250;
+const MAX_GENERATIVE_CHUNKS_WARNING = 60;
 
 /**
  * Redacts obvious patient/hospital identifiers locally in RAM before sending any text to Gemini.
@@ -683,98 +736,271 @@ export function aggregateStyleDecisionStats(
   };
 }
 
-async function generateTextWithFreeTierFallback(
-  parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }>,
-  abortSignal?: AbortSignal
-): Promise<{ text: string; activeModel: string }> {
-  const policy = getModelFallbackPolicy();
-  const chain = getFreeTierModelFallbackChain(DEFAULT_SELECTED_MODEL, policy);
+/**
+ * Deterministic zero-token, zero-latency ground-truth counter over extracted report text.
+ * Eliminates LLM prior errors (e.g., mistaking 27x "visualized" for British "-ise").
+ */
+export function computeExactStyleCounts(text: string): ExactStyleCounts {
+  const safe = String(text || '');
+  const count = (re: RegExp) => (safe.match(re) || []).length;
 
-  let lastErr: any = null;
-  for (const modelName of chain) {
-    if (abortSignal?.aborted) throw new DOMException('Aborted', 'AbortError');
-    if (isModelTemporarilyUnavailable(modelName)) continue;
+  return {
+    totalChars: safe.length,
+    orthography: {
+      iseVerbs: count(/\b(?:visualis|localis|characteris|generalis|analys|recognis|minimis|optimis|organis|utilis|stabilis|vasculari?s)(?:ed|ing|es|e|ation)\b/gi),
+      izeVerbs: count(/\b(?:visualiz|localiz|characteriz|generaliz|analyz|recogniz|minimiz|optimiz|organiz|utiliz|stabiliz|vasculariz)(?:ed|ing|es|e|ation)\b/gi),
+      britishDiphthongs: count(/\b(?:haemorrhag\w*|oedema\w*|oesophag\w*|caecum|caecal|anaemi\w*|foet(?:us|al)|paediatric|leukaemi\w*|diarrhoea)\b/gi),
+      americanNoDiphthong: count(/\b(?:hemorrhag\w*|edema\w*|esophag\w*|cecum|cecal|anemi\w*|pediatric|leukemi\w*|diarrhea)\b/gi),
+      grey: count(/\bgrey\b/gi),
+      gray: count(/\bgray\b/gi),
+      colour: count(/\bcolour\w*\b/gi),
+      color: count(/\bcolor\w*\b/gi),
+      calyxCalyceal: count(/\bcaly(?:x|ces|ceal)\b/gi),
+      calixCaliceal: count(/\bcali(?:x|ces|ceal)\b/gi),
+      disc: count(/\bdiscs?\b/gi),
+      disk: count(/\bdisks?\b/gi),
+    },
+    measurements: {
+      dimLowercaseXSpaced: count(/\d+(?:\.\d+)?\s+x\s+\d+(?:\.\d+)?/g),
+      dimLowercaseXTight: count(/\d+(?:\.\d+)?x\d+(?:\.\d+)?/gi),
+      dimUnicodeTimes: count(/\d+(?:\.\d+)?\s*×\s*\d+(?:\.\d+)?/g),
+      dimWordBy: count(/\d+(?:\.\d+)?\s+by\s+\d+(?:\.\d+)?/gi),
+      unitSpaced: count(/\d+(?:\.\d+)?\s+(?:mm|cm|mL|ml|cc|HU|kPa)\b/g),
+      unitTight: count(/\d+(?:\.\d+)?(?:mm|cm|mL|ml|cc|HU|kPa)\b/g),
+      volUpperMl: count(/\d+(?:\.\d+)?\s*mL\b/g),
+      volLowerMl: count(/\d+(?:\.\d+)?\s*ml\b/g),
+      volCc: count(/\d+(?:\.\d+)?\s*cc\b/gi),
+    },
+    structure: {
+      impressionHeaders: count(/\bIMPRESSION\s*:/gi),
+      conclusionHeaders: count(/\bCONCLUSION\s*:/gi),
+      opinionHeaders: count(/\bOPINION\s*:/gi),
+      clinicalProfile: count(/\bclinical\s+(?:profile|history|indication|details)\b/gi),
+      techniqueSection: count(/\b(?:technique|protocol|sequences)\s*:/gi),
+      headingsWithColon: count(/^[A-Z][A-Z0-9\s/&(),.-]{2,35}:/gm),
+      headingsWithoutColon: count(/^[A-Z][A-Z0-9\s/&(),.-]{3,35}$/gm),
+      bulletLines: count(/^[ \t]*[•\-*]\s+/gm),
+      numberedLines: count(/^[ \t]*\d+[.)]\s+/gm),
+    },
+    lexicon: {
+      noEvidenceOf: count(/\bno evidence of\b/gi),
+      noSignificant: count(/\bno significant\b/gi),
+      noObvious: count(/\bno obvious\b/gi),
+      noDefinite: count(/\bno definite\b/gi),
+      normalWord: count(/\bnormal\b/gi),
+      unremarkable: count(/\bunremarkable\b/gi),
+      appearsNormal: count(/\bappears?\s+normal\b/gi),
+      seen: count(/\bseen\b/gi),
+      noted: count(/\bnoted\b/gi),
+      visualized: count(/\bvisualized\b/gi),
+      visualised: count(/\bvisualised\b/gi),
+      demonstrated: count(/\bdemonstrated\b/gi),
+      appreciated: count(/\bappreciated\b/gi),
+      likely: count(/\blikely\b/gi),
+      suggestiveOf: count(/\bsuggestive of\b/gi),
+      consistentWith: count(/\bconsistent with\b/gi),
+      featuresFavor: count(/\bfeatures?\s+favou?r/gi),
+      clinicalCorrelation: count(/\bclinical\s+correlation\b/gi),
+    },
+  };
+}
 
-    try {
-      const thinkingLevel = getOptimalThinkingLevel(modelName, 'reasoning');
-      const resultText = await executeWithApiKeyFailover(
-        async (client) => {
-          const response = await client.models.generateContent({
-            model: modelName,
-            contents: [{ role: 'user', parts }],
-            config: {
-              temperature: 0.15,
-              thinkingConfig: { thinkingLevel } as any,
-            },
-          });
-          const text = (response as any)?.text || (response as any)?.candidates?.[0]?.content?.parts?.map((p: any) => p?.text || '').join('') || '';
-          if (!String(text).trim()) {
-            throw new Error(`Empty response from ${modelName}`);
-          }
-          return String(text).trim();
-        },
-        {
-          selectedModel: modelName,
-          abortSignal,
-          failFastOnModelUnavailable: true,
-        }
+/**
+ * Flags mismatches where deterministic exact regex counts contradict Decision-2 priors
+ * so the frontier AI/agent verifies directly against the attached files.
+ */
+export function detectStyleConflicts(
+  exact: ExactStyleCounts,
+  stats: StyleStatSummary
+): string[] {
+  const conflicts: string[] = [];
+
+  const verbSuffix = stats.rawVector?.ise_ize_verb_suffix;
+  if (verbSuffix?.promoted) {
+    if (verbSuffix.choice === 'ise' && exact.orthography.izeVerbs >= 3 && exact.orthography.izeVerbs > exact.orthography.iseVerbs * 2) {
+      conflicts.push(
+        `Verb suffix mismatch: Decision 2 favored "-ise" (${Math.round((verbSuffix.choiceProb ?? 0) * 100)}%), but exact text count shows "-ize": ${exact.orthography.izeVerbs} vs "-ise": ${exact.orthography.iseVerbs} ("visualized": ${exact.lexicon.visualized} vs "visualised": ${exact.lexicon.visualised}). Trust the attached files.`
       );
-
-      return { text: resultText, activeModel: modelName };
-    } catch (err: any) {
-      if (err?.name === 'AbortError' || abortSignal?.aborted) throw err;
-      lastErr = err;
-      if (!isDailyQuotaExhaustedError(err) && (err?.status === 503 || /503|overloaded|unavailable/i.test(String(err?.message || '')))) {
-        markModelTemporarilyUnavailable(modelName);
-      }
+    } else if (verbSuffix.choice === 'ize' && exact.orthography.iseVerbs >= 3 && exact.orthography.iseVerbs > exact.orthography.izeVerbs * 2) {
+      conflicts.push(
+        `Verb suffix mismatch: Decision 2 favored "-ize" (${Math.round((verbSuffix.choiceProb ?? 0) * 100)}%), but exact text count shows "-ise": ${exact.orthography.iseVerbs} vs "-ize": ${exact.orthography.izeVerbs}. Trust the attached files.`
+      );
     }
   }
 
-  throw lastErr || new Error('All free-tier models were busy or unavailable.');
+  const greySpell = stats.rawVector?.gray_vs_grey_matter;
+  if (greySpell?.promoted) {
+    if (greySpell.choice === 'grey' && exact.orthography.gray > exact.orthography.grey * 2 && exact.orthography.gray >= 2) {
+      conflicts.push(`"grey" vs "gray" mismatch: Decision 2 favored "grey", exact count is "gray": ${exact.orthography.gray} vs "grey": ${exact.orthography.grey}.`);
+    } else if (greySpell.choice === 'gray' && exact.orthography.grey > exact.orthography.gray * 2 && exact.orthography.grey >= 2) {
+      conflicts.push(`"grey" vs "gray" mismatch: Decision 2 favored "gray", exact count is "grey": ${exact.orthography.grey} vs "gray": ${exact.orthography.gray}.`);
+    }
+  }
+
+  const percVerb = stats.rawVector?.perception_verb_preference;
+  if (percVerb?.promoted) {
+    const topVerb = percVerb.choice;
+    if (topVerb === 'noted' && exact.lexicon.seen > exact.lexicon.noted * 1.5 && exact.lexicon.seen >= 5) {
+      conflicts.push(`Perception verb mix: Decision 2 picked "noted", exact count shows "seen": ${exact.lexicon.seen} vs "noted": ${exact.lexicon.noted}. Verify per modality.`);
+    } else if (topVerb === 'seen' && exact.lexicon.noted > exact.lexicon.seen * 1.5 && exact.lexicon.noted >= 5) {
+      conflicts.push(`Perception verb mix: Decision 2 picked "seen", exact count shows "noted": ${exact.lexicon.noted} vs "seen": ${exact.lexicon.seen}. Verify per modality.`);
+    }
+  }
+
+  const volUnit = stats.rawVector?.volume_unit_preference;
+  if (volUnit?.promoted && volUnit.choice === 'ml_lowercase' && exact.measurements.volUpperMl > exact.measurements.volLowerMl) {
+    conflicts.push(`Volume unit mismatch: Decision 2 favored "ml", exact count shows "mL": ${exact.measurements.volUpperMl} vs "ml": ${exact.measurements.volLowerMl}.`);
+  }
+
+  return conflicts;
 }
 
-const EXTRACT_STYLE_NOTES_PROMPT = `You are a senior radiology workflow analyst.
-Analyze ALL radiology reports inside the provided content (there may be 1 report or many merged reports of any modality).
+function formatExactCountsSection(exact: ExactStyleCounts): string {
+  const o = exact.orthography;
+  const m = exact.measurements;
+  const s = exact.structure;
+  const l = exact.lexicon;
 
-STRICT RULES:
-1. Extract ONLY reusable personal or institutional REPORTING STYLE, FORMATTING, STRUCTURE, PHRASING, and CONVENTIONS.
-2. NEVER include patient names, patient IDs, ages, dates, phone numbers, hospital names/addresses/copyright footers, or one-off patient diseases.
-3. Capture concrete, specific patterns you actually observe — be thorough and exact:
-   - Exact heading names, order, capitalization, punctuation (colons/periods), and study title conventions
-   - Clinical Profile / History / Technique / Comparison / Findings / Impression / Advice structure
-   - Impression style (bullets/numbering/prose, casing, numbers vs no numbers, typical sentence templates, differentials, recommendations/correlation phrasing)
-   - Preferred normal negative phrasings (exact wording patterns reused across normal organs)
-   - Preferred pathology phrasing, hedging terms ("suggestive of", "likely", "features favor", etc.), grading/classification systems
-   - Measurement formatting (units, spaces, "x" vs "×" vs "by", rounding, decimals), abbreviations, British vs American spelling
-   - Modality-specific conventions (CT vs MRI vs USG vs X-Ray vs Doppler etc.) if multiple modalities appear
-   - Any subtle signature habit, closing line, or consistent organizational preference
-4. Output concise, dense, factual bullet notes grouped by category. Do NOT invent rules not supported by the text.`;
-
-const SYNTHESIZE_INSTRUCTIONS_PROMPT = `You are designing the IDEAL, ready-to-paste **Custom Instructions** for an AI radiology dictation assistant, based on analyzing a user's or department's old reports.
-
-You are given:
-1. High-confidence **Gemini Decision 2** promoted imperative rules (grouped by style category across the 240-trait taxonomy) plus a concise quantitative statistical summary with exact percentages.
-2. Extracted style-observation notes from every uploaded file/chunk (mixed PDFs, Word DOCX, text files, etc.).
-
-INSTRUCTIONS:
-- Write clear, direct, imperative **Custom Instructions** that an AI transcription model can obey unambiguously on every future dictation.
-- Organize cleanly with clear section headings (only include sections supported by actual observed patterns):
-  1. Global Language, Spelling & Tone
-  2. Report Structure, Titles & Headings
-  3. Measurements, Units & Abbreviations
-  4. Standard Normal / Negative Phrasing
-  5. Pathology, Hedging & Grading Conventions
-  6. Impression & Recommendations Rules
-  7. Modality-Specific Style Preferences (if multiple modalities were seen)
-  8. Strict Avoidances / Institutional Habits
-- **NO arbitrary 1-page limit!** Make it concise if the uploaded files only show a few rules, or richly detailed / multi-page if the uploaded documents genuinely contain extensive modality-specific and phrasing conventions.
-- Do NOT include patient names, PHI, hospital names, copyright footers, dates, or specific patient pathologies.
-- Output ONLY the clean Custom Instructions text (no preamble like "Sure! Here are your instructions").`;
+  return [
+    `- **Orthography (exact text matches):** \`-ize\` verbs: ${o.izeVerbs} vs \`-ise\` verbs: ${o.iseVerbs} | \`visualized\`: ${l.visualized} vs \`visualised\`: ${l.visualised} | British diphthongs (haemorrhage/oedema/caecum/etc.): ${o.britishDiphthongs} vs American (hemorrhage/edema/cecum/etc.): ${o.americanNoDiphthong} | \`gray\`: ${o.gray} vs \`grey\`: ${o.grey} | \`color\`: ${o.color} vs \`colour\`: ${o.colour} | \`calyx/calyceal\`: ${o.calyxCalyceal} vs \`calix/caliceal\`: ${o.calixCaliceal} | \`disc\`: ${o.disc} vs \`disk\`: ${o.disk}`,
+    `- **Measurements & Units:** \`N x N\` (spaced): ${m.dimLowercaseXSpaced} | \`NxN\` (tight): ${m.dimLowercaseXTight} | \`N × N\`: ${m.dimUnicodeTimes} | \`N by N\`: ${m.dimWordBy} | Spaced units (\`5 mm\`): ${m.unitSpaced} vs tight (\`5mm\`): ${m.unitTight} | \`mL\`: ${m.volUpperMl} vs \`ml\`: ${m.volLowerMl} vs \`cc\`: ${m.volCc}`,
+    `- **Structure & Formatting:** \`IMPRESSION:\`: ${s.impressionHeaders} | \`CONCLUSION:\`: ${s.conclusionHeaders} | \`OPINION:\`: ${s.opinionHeaders} | \`Clinical Profile/History/Indication\`: ${s.clinicalProfile} | \`Technique/Protocol\`: ${s.techniqueSection} | ALL-CAPS headings w/ colon: ${s.headingsWithColon} vs w/o colon: ${s.headingsWithoutColon} | Bullet lines: ${s.bulletLines} | Numbered lines: ${s.numberedLines}`,
+    `- **Negatives, Verbs & Hedging:** \`no evidence of\`: ${l.noEvidenceOf} | \`no significant\`: ${l.noSignificant} | \`no obvious\`: ${l.noObvious} | \`no definite\`: ${l.noDefinite} | \`normal\`: ${l.normalWord} | \`unremarkable\`: ${l.unremarkable} | \`appears normal\`: ${l.appearsNormal} | \`seen\`: ${l.seen} | \`noted\`: ${l.noted} | \`demonstrated\`: ${l.demonstrated} | \`appreciated\`: ${l.appreciated} | \`likely\`: ${l.likely} | \`suggestive of\`: ${l.suggestiveOf} | \`consistent with\`: ${l.consistentWith} | \`features favor/favour\`: ${l.featuresFavor} | \`clinical correlation\`: ${l.clinicalCorrelation}`,
+  ].join('\n');
+}
 
 /**
- * Generates comprehensive, ready-to-use Custom Instructions from any temporary mix of
- * uploaded documents (PDF, DOCX, TXT, RTF, HTML, images, etc.) using strictly Free-Tier
- * `gemini-decision-2` statistical profiling + Free-Tier generative map-reduce synthesis.
+ * Builds the copy-paste-ready Master Prompt for any Frontier AI model or coding agent
+ * (Gemini, OpenAI GPT / Codex, Claude / Claude Code, Antigravity).
+ */
+export function buildFrontierHandoffPrompt(params: {
+  fileNames: string[];
+  filesProcessed: number;
+  filesSkipped: string[];
+  estimatedReports: number;
+  exactCounts: ExactStyleCounts;
+  statsSummary: StyleStatSummary;
+  conflicts: string[];
+  hasBinaryOnlyFiles: boolean;
+}): string {
+  const {
+    fileNames,
+    filesProcessed,
+    filesSkipped,
+    estimatedReports,
+    exactCounts,
+    statsSummary,
+    conflicts,
+    hasBinaryOnlyFiles,
+  } = params;
+
+  const promotedSections = (Object.keys(STYLE_TRAIT_CATEGORY_LABELS) as StyleTraitCategory[])
+    .map((cat) => {
+      const rules = statsSummary.promotedRulesByCategory?.[cat];
+      if (!rules || rules.length === 0) return '';
+      return `#### ${STYLE_TRAIT_CATEGORY_LABELS[cat]} (${rules.length})\n${rules.map((r) => `- ${r}`).join('\n')}`;
+    })
+    .filter(Boolean)
+    .join('\n\n');
+
+  const borderlineEntries = Object.values(statsSummary.rawVector || {})
+    .filter((v) => !v.promoted)
+    .sort((a, b) => b.batchesEvaluated - a.batchesEvaluated)
+    .slice(0, 45)
+    .map((v) => {
+      const detail =
+        v.type === 'choice'
+          ? `top="${v.choice}" (${Math.round((v.choiceProb ?? 0) * 100)}%)`
+          : v.type === 'noul'
+            ? `p_true=${Math.round((v.noul ?? 0) * 100)}%`
+            : `avg_score=${(v.score ?? 0).toFixed(2)}`;
+      return `- \`${v.id}\` (${v.label}): ${detail} across ${v.batchesEvaluated} batch(es)`;
+    });
+
+  const fileListPreview =
+    fileNames.length <= 25
+      ? fileNames.map((n) => `\`${n}\``).join(', ')
+      : `${fileNames.slice(0, 20).map((n) => `\`${n}\``).join(', ')} ... (+${fileNames.length - 20} more files)`;
+
+  const headerLines = [
+    `> **IMPORTANT — HOW TO USE THIS PROMPT:**`,
+    `> Copy and paste this **entire exact prompt** into a powerful frontier AI model or AI agent (such as **Gemini**, **OpenAI GPT / Codex**, **Claude / Claude Code**, or **Antigravity**).`,
+    `> **Make sure you ALSO upload / attach the exact same old report file(s) along with this prompt** so the frontier AI can read every report directly, verify every count/rule below, and extract concrete phrasing, tables, and modality-specific templates.`,
+    ``,
+    `---`,
+    ``,
+    `# Task: Generate Ideal Personalized Custom Instructions for My Radiology Dictation AI`,
+    ``,
+    `You are a senior radiology informatics specialist and prompt engineer. I am attaching my own old radiology report file(s) (which may be a mix of PDFs, Word DOCX, TXT, RTF, HTML, or images, each containing one or many merged reports).`,
+    ``,
+    `Below is a **free pre-analysis** produced locally (exact regex counts) plus a **Gemini Decision 2 (240-trait style vector)** scan. Treat these measurements as **high-signal clues, NOT infallible truth** — always verify directly against my attached file(s)!`,
+    ``,
+    `## 1. Uploaded Corpus Metadata`,
+    `- **Files analyzed:** ${filesProcessed} file(s) (${fileListPreview || 'names unavailable'})`,
+    `- **Estimated report segments:** ~${estimatedReports}`,
+    `- **Decision-2 batches evaluated:** ${statsSummary.batchesAnalyzed} | **Traits scored:** ${statsSummary.evaluatedTraitCount}/${statsSummary.totalTaxonomyTraits} | **Strong promoted rules:** ${statsSummary.promotedRuleCount}`,
+    ...(filesSkipped.length > 0
+      ? [`- **Skipped by browser pre-scan (please inspect these directly if attached!):** ${filesSkipped.slice(0, 10).join('; ')}${filesSkipped.length > 10 ? ` (+${filesSkipped.length - 10} more)` : ''}`]
+      : []),
+    ...(hasBinaryOnlyFiles
+      ? [`- **Note:** This upload included binary PDF/image file(s). Local regex counts below cover only extracted text/DOCX files; inspect all attached PDFs/images directly.`]
+      : []),
+    ``,
+    `## 2. Exact Deterministic Ground-Truth Counts (Local Regex — Zero Hallucination)`,
+    exactCounts.totalChars > 0
+      ? formatExactCountsSection(exactCounts)
+      : `*(No plain text/DOCX characters extracted locally — rely directly on the attached PDF/image files.)*`,
+    ``,
+    ...(conflicts.length > 0
+      ? [
+          `## 3. Conflicts Detected Between Exact Text Counts & Decision-2 Priors (Verify These!)`,
+          ...conflicts.map((c) => `- **CONFLICT:** ${c}`),
+          ``,
+        ]
+      : []),
+    `## ${conflicts.length > 0 ? '4' : '3'}. Gemini Decision 2 — Promoted High-Confidence Style Rules`,
+    promotedSections || `*(No traits crossed the high-confidence promotion threshold across this sample — inspect the attached files directly.)*`,
+    ``,
+    ...(statsSummary.lines.length > 0
+      ? [
+          `### Compact Quantitative Summary`,
+          statsSummary.lines.join('\n'),
+          ``,
+        ]
+      : []),
+    ...(borderlineEntries.length > 0
+      ? [
+          `### Notable Borderline / Mixed Traits (Worth Checking Manually in the Attached Files)`,
+          ...borderlineEntries,
+          ``,
+        ]
+      : []),
+    `## ${conflicts.length > 0 ? '5' : '4'}. Your Exact Mission (Read Carefully)`,
+    `1. **Read & audit EVERY attached file directly** (if you are a coding agent like Antigravity / Claude Code / Codex, write a quick script to count exact spelling, unit, punctuation, heading, verb, and Impression statistics across 100% of the attached reports!).`,
+    `2. **Resolve any conflicts or mixed habits cleanly:** Notice especially where mixed multi-modality batches may have caused Decision 2 to emit overly broad *"Do not inject..."* rules on modality-specific checklist lines (` + "`mod_*`" + `) — verify per modality whether those lines are actually standard normal lines in my reports!`,
+    `3. **Capture the concrete gold that a statistical vector alone misses:**`,
+    `   - Exact **study title** & **section heading** wording, order, casing, punctuation, and separators (e.g., \`CLINICAL PROFILE\`, \`TECHNIQUE\`, \`LIVER - \`, \`IMPRESSION\`).`,
+    `   - Exact **modality-specific checklists & subheadings** (CT Brain, Stroke Code proforma, CT Angio, HRCT/Chest, CT/MRI Abdomen-Pelvis gender-specific lines, MRI Brain/Spine/MSK, USG Abdomen/OB/Doppler table columns, X-Ray, Mammogram, etc.).`,
+    `   - Exact **normal / negative phrasing** and **standard normal Impression wording** for each modality.`,
+    `   - Exact **scoring/grading systems** & any reusable **reference charts** (e.g., elastography kPa cutoffs, Fazekas, ASPECTS, Bosniak, BI-RADS, TI-RADS, PI-RADS, LI-RADS, Fleischner, etc.) *actually used* in my reports.`,
+    `   - Exact **measurement/unit rules**, abbreviation habits, hedging/certainty terms, recommendation phrasing, and subtle personal writing fingerprints.`,
+    `4. **Strict Hygiene Rules:**`,
+    `   - **NO** patient names, MRNs, UHIDs, ages, dates, phone numbers, referring doctors, or one-off patient pathologies.`,
+    `   - **NO** hospital names, addresses, logos, or copyright footers.`,
+    `   - Do **NOT** hardcode single-case clinical constants (like a one-off contrast volume) unless clearly standardized across multiple reports of that study type.`,
+    `5. **Output Format & Length:**`,
+    `   - **NO arbitrary 1-page limit!** Make the final **Custom Instructions** concise if my reports are simple, or richly detailed / multi-page if my archive has extensive modality-specific conventions.`,
+    `   - Output clean, imperative, non-contradictory, ready-to-paste **Custom Instructions** organized under crisp headings, with zero fluff or preamble so I can copy them straight into my Radiology Dictation app's Custom Instructions box.`,
+    `   - After the Custom Instructions block, add a short 5-line **"Inconsistencies / Decisions to Confirm"** checklist only if my reports genuinely contradicted themselves (e.g., mixed \`-ise\`/\`-ize\` or \`mL\`/\`ml\`).`,
+  ];
+
+  return headerLines.join('\n').trim();
+}
+
+/**
+ * Generates a comprehensive, copy-paste-ready **Frontier AI / Agent Master Prompt**
+ * strictly using **Free-Tier `gemini-decision-2` (`$0` output tokens)** + exact local
+ * zero-token regex ground-truth counts. Zero Hydrogen/Helium generative calls!
  * Files & extracted buffers live strictly in RAM and are wiped immediately in `finally`.
  */
 export async function generateCustomInstructionsFromFiles(
@@ -788,19 +1014,20 @@ export async function generateCustomInstructionsFromFiles(
     throw new Error('Please choose at least one document/file to analyze.');
   }
   if (isUpiGatewayActive()) {
-    throw new Error('Style Learning uses Free-Tier Google Gemini + Decision 2. Please switch billing mode to Free Mode (₹0) first.');
+    throw new Error('Decision-2 Prompt Builder uses Free-Tier Google Gemini Decision 2. Please switch billing mode to Free Mode (₹0) first.');
   }
   if (isPaidDirectActive()) {
-    throw new Error('This Style Learning tool is configured for Free Tier (₹0) only. Switch to Free Mode (₹0) to run it with zero paid charges.');
+    throw new Error('This tool is configured for Free Tier (₹0) only. Switch to Free Mode (₹0) to run with zero paid charges.');
   }
 
   const onProgress = options?.onProgress;
   const abortSignal = options?.abortSignal;
   const usedModels = new Set<string>();
+  const fileNames = files.map((f) => f.name);
 
   let chunks: IngestedChunk[] = [];
-  let extractedNotes: string[] = [];
   const decisionAnswers: Array<Record<string, any>> = [];
+  let combinedPlainText = '';
 
   try {
     // 1. RAM-only ingestion (mixed PDF, DOCX, TXT, RTF, HTML, images)
@@ -815,10 +1042,16 @@ export async function generateCustomInstructionsFromFiles(
       );
     }
 
-    // 2. Stage 1: `gemini-decision-2` statistical profiling ($0 output tokens!)
     const textChunks = chunks.filter((c): c is Extract<IngestedChunk, { kind: 'text' }> => c.kind === 'text');
+    const binaryChunks = chunks.filter((c): c is Extract<IngestedChunk, { kind: 'binary' }> => c.kind === 'binary');
+
+    // 2. Exact zero-token deterministic regex ground-truth counts over ALL extracted text
+    combinedPlainText = textChunks.map((tc) => tc.text).join('\n\n---\n\n');
+    const exactCounts = computeExactStyleCounts(combinedPlainText);
+
+    // 3. Stage 1 (ONLY model used!): `gemini-decision-2` 240-trait vector ($0 output tokens!)
+    const decisionBatches: string[] = [];
     if (textChunks.length > 0) {
-      const decisionBatches: string[] = [];
       let cur = '';
       for (const tc of textChunks) {
         if (cur && cur.length + tc.text.length > DECISION_BATCH_MAX_CHARS) {
@@ -831,212 +1064,166 @@ export async function generateCustomInstructionsFromFiles(
       if (cur && decisionBatches.length < MAX_DECISION_BATCHES) {
         decisionBatches.push(cur);
       }
+    }
 
-      for (let i = 0; i < decisionBatches.length; i++) {
+    const binaryToScan = binaryChunks.slice(0, MAX_BINARY_DECISION_FILES);
+    const totalScanSteps = decisionBatches.length + binaryToScan.length;
+
+    // 3a. Text/DOCX batches (applicability-gated!)
+    for (let i = 0; i < decisionBatches.length; i++) {
+      if (abortSignal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      const batchText = decisionBatches[i];
+      const applicableTraits = selectApplicableStyleTraits(batchText);
+      if (applicableTraits.length === 0) continue;
+
+      const traitSubBatches: StyleTraitSpec[][] = [];
+      if (applicableTraits.length > MAX_DECISION_QUESTIONS_BEFORE_SPLIT) {
+        for (let off = 0; off < applicableTraits.length; off += DECISION_QUESTION_SUB_BATCH_SIZE) {
+          traitSubBatches.push(applicableTraits.slice(off, off + DECISION_QUESTION_SUB_BATCH_SIZE));
+        }
+      } else {
+        traitSubBatches.push(applicableTraits);
+      }
+
+      const mergedBatchAnswers: Record<string, any> = {};
+      for (let subIdx = 0; subIdx < traitSubBatches.length; subIdx++) {
         if (abortSignal?.aborted) throw new DOMException('Aborted', 'AbortError');
-        const batchText = decisionBatches[i];
-        const applicableTraits = selectApplicableStyleTraits(batchText);
-        if (applicableTraits.length === 0) continue;
-
-        const traitSubBatches: StyleTraitSpec[][] = [];
-        if (applicableTraits.length > MAX_DECISION_QUESTIONS_BEFORE_SPLIT) {
-          for (let off = 0; off < applicableTraits.length; off += DECISION_QUESTION_SUB_BATCH_SIZE) {
-            traitSubBatches.push(applicableTraits.slice(off, off + DECISION_QUESTION_SUB_BATCH_SIZE));
+        const subTraits = traitSubBatches[subIdx];
+        const subLabel =
+          traitSubBatches.length > 1 ? `, part ${subIdx + 1}/${traitSubBatches.length}` : '';
+        onProgress?.({
+          phase: 'profiling_stats',
+          message: `Decision 2 scan (${i + 1}/${totalScanSteps}${subLabel}, ${applicableTraits.length}/${ALL_STYLE_TRAITS.length} traits) — $0 output tokens...`,
+          current: i + 1,
+          total: Math.max(1, totalScanSteps),
+          filesProcessed: ingested.filesProcessed,
+          estimatedReports: ingested.estimatedReports,
+          activeModel: 'gemini-decision-2',
+        });
+        try {
+          const data = await callDecisionsApi(
+            batchText,
+            buildDecisionQuestionsForTraits(subTraits),
+            abortSignal
+          );
+          const ans = data?.answers || data?.decisions;
+          if (ans && typeof ans === 'object') {
+            Object.assign(mergedBatchAnswers, ans);
+            usedModels.add('gemini-decision-2');
           }
-        } else {
-          traitSubBatches.push(applicableTraits);
+        } catch (dErr: any) {
+          if (dErr?.name === 'AbortError' || abortSignal?.aborted) throw dErr;
+          console.warn('[StyleLearning] Decision-2 text batch skipped safely:', dErr?.message || dErr);
         }
+        if (subIdx < traitSubBatches.length - 1) {
+          await new Promise((r) => setTimeout(r, 120));
+        }
+      }
 
-        const mergedBatchAnswers: Record<string, any> = {};
-        for (let subIdx = 0; subIdx < traitSubBatches.length; subIdx++) {
-          if (abortSignal?.aborted) throw new DOMException('Aborted', 'AbortError');
-          const subTraits = traitSubBatches[subIdx];
-          const subLabel =
-            traitSubBatches.length > 1 ? `, part ${subIdx + 1}/${traitSubBatches.length}` : '';
-          onProgress?.({
-            phase: 'profiling_stats',
-            message: `Decision 2 statistical style scan (${i + 1}/${decisionBatches.length}${subLabel}, ${applicableTraits.length}/${ALL_STYLE_TRAITS.length} traits) — $0 output tokens...`,
-            current: i + 1,
-            total: decisionBatches.length,
-            filesProcessed: ingested.filesProcessed,
-            estimatedReports: ingested.estimatedReports,
-            activeModel: 'gemini-decision-2',
-          });
-          try {
-            const data = await callDecisionsApi(
-              batchText,
-              buildDecisionQuestionsForTraits(subTraits),
-              abortSignal
-            );
-            const ans = data?.answers || data?.decisions;
-            if (ans && typeof ans === 'object') {
-              Object.assign(mergedBatchAnswers, ans);
-              usedModels.add('gemini-decision-2');
-            }
-          } catch (dErr: any) {
-            if (dErr?.name === 'AbortError' || abortSignal?.aborted) throw dErr;
-            console.warn('[StyleLearning] Decision-2 batch skipped safely:', dErr?.message || dErr);
-          }
-          if (subIdx < traitSubBatches.length - 1) {
-            await new Promise((r) => setTimeout(r, 150));
-          }
-        }
+      if (Object.keys(mergedBatchAnswers).length > 0) {
+        decisionAnswers.push(mergedBatchAnswers);
+      }
+    }
 
-        if (Object.keys(mergedBatchAnswers).length > 0) {
-          decisionAnswers.push(mergedBatchAnswers);
-        }
-        if (i < decisionBatches.length - 1) {
-          await new Promise((r) => setTimeout(r, 150));
+    // 3b. Native multimodal binary PDF/image scan via `gemini-decision-2` (global + common core traits!)
+    if (binaryToScan.length > 0) {
+      const coreGlobalTraits = ALL_STYLE_TRAITS.filter(
+        (t) => !t.applicabilityPattern && t.category !== 'modality_specific' && t.category !== 'grading_classifications'
+      );
+      const binaryQuestions = buildDecisionQuestionsForTraits(coreGlobalTraits);
+
+      for (let bIdx = 0; bIdx < binaryToScan.length; bIdx++) {
+        if (abortSignal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        const bc = binaryToScan[bIdx];
+        const stepNum = decisionBatches.length + bIdx + 1;
+        onProgress?.({
+          phase: 'profiling_stats',
+          message: `Decision 2 multimodal scan (${stepNum}/${totalScanSteps}): ${bc.label} — $0 output tokens...`,
+          current: stepNum,
+          total: Math.max(1, totalScanSteps),
+          filesProcessed: ingested.filesProcessed,
+          estimatedReports: ingested.estimatedReports,
+          activeModel: 'gemini-decision-2',
+        });
+        try {
+          const mmInput =
+            bc.mimeType === 'application/pdf'
+              ? [
+                  { type: 'text', text: `Analyze the radiology reporting style inside attached PDF: ${bc.label}` },
+                  { type: 'file', data: bc.base64, mime_type: bc.mimeType },
+                ]
+              : [
+                  { type: 'text', text: `Analyze the radiology reporting style inside attached report image: ${bc.label}` },
+                  { type: 'image', data: bc.base64, mime_type: bc.mimeType },
+                ];
+          const data = await callDecisionsApi(mmInput, binaryQuestions, abortSignal);
+          const ans = data?.answers || data?.decisions;
+          if (ans && typeof ans === 'object') {
+            decisionAnswers.push(ans);
+            usedModels.add('gemini-decision-2');
+          }
+        } catch (bErr: any) {
+          if (bErr?.name === 'AbortError' || abortSignal?.aborted) throw bErr;
+          console.warn(`[StyleLearning] Decision-2 binary file ${bc.label} skipped safely (still listed in prompt for Frontier AI):`, bErr?.message || bErr);
         }
       }
     }
 
     const statsSummary = aggregateStyleDecisionStats(decisionAnswers);
+    const conflicts = detectStyleConflicts(exactCounts, statsSummary);
 
-    // 3. Stage 2: Free-Tier generative note extraction across EVERY chunk (text + PDFs + images)
-    for (let i = 0; i < chunks.length; i++) {
-      if (abortSignal?.aborted) throw new DOMException('Aborted', 'AbortError');
-      const chunk = chunks[i];
-      onProgress?.({
-        phase: 'extracting_notes',
-        message: `Extracting reporting style (${i + 1}/${chunks.length}): ${chunk.label}...`,
-        current: i + 1,
-        total: chunks.length,
-        filesProcessed: ingested.filesProcessed,
-        estimatedReports: ingested.estimatedReports,
-      });
-
-      const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> =
-        chunk.kind === 'text'
-          ? [{ text: `${EXTRACT_STYLE_NOTES_PROMPT}\n\nSOURCE (${chunk.label}):\n${chunk.text}` }]
-          : [
-              { text: `${EXTRACT_STYLE_NOTES_PROMPT}\n\nSOURCE FILE: ${chunk.label}` },
-              { inlineData: { mimeType: chunk.mimeType, data: chunk.base64 } },
-            ];
-
-      try {
-        const res = await generateTextWithFreeTierFallback(parts, abortSignal);
-        usedModels.add(res.activeModel);
-        extractedNotes.push(`### Notes from ${chunk.label}\n${res.text}`);
-        onProgress?.({
-          phase: 'extracting_notes',
-          message: `Extracted style notes (${i + 1}/${chunks.length}) via ${getModelDisplayLabel(res.activeModel)}...`,
-          current: i + 1,
-          total: chunks.length,
-          filesProcessed: ingested.filesProcessed,
-          estimatedReports: ingested.estimatedReports,
-          activeModel: res.activeModel,
-        });
-      } catch (chunkErr: any) {
-        if (chunkErr?.name === 'AbortError' || abortSignal?.aborted) throw chunkErr;
-        console.warn(`[StyleLearning] Chunk ${chunk.label} skipped after failover:`, chunkErr?.message || chunkErr);
-      }
-
-      if (i < chunks.length - 1) {
-        await new Promise((r) => setTimeout(r, INTER_CALL_DELAY_MS));
-      }
-    }
-
-    if (extractedNotes.length === 0) {
-      throw new Error('Could not extract style notes from the uploaded files (free-tier keys may be temporarily rate-limited). Please try again shortly.');
-    }
-
-    // 4. Hierarchical compression if extracted notes are massive (ensures unlimited length cleanly!)
-    let notesForFinal = extractedNotes;
-    let round = 1;
-    while (notesForFinal.join('\n\n').length > 90000 && notesForFinal.length > 2 && round <= 2) {
-      const mergedRound: string[] = [];
-      for (let i = 0; i < notesForFinal.length; i += 4) {
-        if (abortSignal?.aborted) throw new DOMException('Aborted', 'AbortError');
-        const group = notesForFinal.slice(i, i + 4).join('\n\n');
-        onProgress?.({
-          phase: 'synthesizing',
-          message: `Consolidating large style notes (pass ${round}, group ${Math.floor(i / 4) + 1})...`,
-          current: Math.floor(i / 4) + 1,
-          total: Math.ceil(notesForFinal.length / 4),
-          filesProcessed: ingested.filesProcessed,
-          estimatedReports: ingested.estimatedReports,
-        });
-        const res = await generateTextWithFreeTierFallback(
-          [
-            {
-              text: `Merge and deduplicate these radiology style observation notes WITHOUT dropping any genuine modality-specific rule, phrasing habit, or formatting convention:\n\n${group}`,
-            },
-          ],
-          abortSignal
-        );
-        usedModels.add(res.activeModel);
-        mergedRound.push(res.text);
-      }
-      notesForFinal = mergedRound;
-      round += 1;
-    }
-
-    // 5. Final comprehensive synthesis (NO 1-page cap!)
+    // 4. Assemble the complete copy-paste Master Prompt for Frontier AI / Agents (NO Hydrogen/Helium calls!)
     onProgress?.({
       phase: 'synthesizing',
-      message: 'Synthesizing final comprehensive Custom Instructions...',
+      message: 'Assembling Frontier AI / Agent Master Prompt...',
       current: 1,
       total: 1,
       filesProcessed: ingested.filesProcessed,
       estimatedReports: ingested.estimatedReports,
+      activeModel: 'gemini-decision-2',
     });
 
-    const promotedSections = (Object.keys(STYLE_TRAIT_CATEGORY_LABELS) as StyleTraitCategory[])
+    const masterPrompt = buildFrontierHandoffPrompt({
+      fileNames,
+      filesProcessed: ingested.filesProcessed,
+      filesSkipped: ingested.filesSkipped,
+      estimatedReports: ingested.estimatedReports,
+      exactCounts,
+      statsSummary,
+      conflicts,
+      hasBinaryOnlyFiles: binaryChunks.length > 0,
+    });
+
+    const promotedRulesOnly = (Object.keys(STYLE_TRAIT_CATEGORY_LABELS) as StyleTraitCategory[])
       .map((cat) => {
-        const rules = statsSummary.promotedRulesByCategory[cat];
+        const rules = statsSummary.promotedRulesByCategory?.[cat];
         if (!rules || rules.length === 0) return '';
-        return `#### ${STYLE_TRAIT_CATEGORY_LABELS[cat]} (${rules.length})\n${rules.map((r) => `- ${r}`).join('\n')}`;
+        return `### ${STYLE_TRAIT_CATEGORY_LABELS[cat]}\n${rules.map((r) => `- ${r}`).join('\n')}`;
       })
       .filter(Boolean)
       .join('\n\n');
 
-    const statsBlock =
-      statsSummary.lines.length > 0
-        ? [
-            `Vector coverage: ${statsSummary.evaluatedTraitCount}/${statsSummary.totalTaxonomyTraits} taxonomy traits evaluated, ${statsSummary.promotedRuleCount} strong style rules promoted across ${statsSummary.batchesAnalyzed} text batch(es).`,
-            promotedSections ? `\n### Promoted High-Confidence Rules by Category\n${promotedSections}` : '',
-            `\n### Concise Statistical Summary\n${statsSummary.lines.join('\n')}`,
-          ]
-            .filter(Boolean)
-            .join('\n')
-        : statsSummary.evaluatedTraitCount > 0
-          ? `Vector coverage: ${statsSummary.evaluatedTraitCount}/${statsSummary.totalTaxonomyTraits} taxonomy traits evaluated across ${statsSummary.batchesAnalyzed} text batch(es), 0 crossed high-confidence promotion thresholds — rely on extracted observation notes below.`
-          : '(Binary-only PDF/image upload or no quantitative Decision-2 batches completed — rely on extracted observation notes below.)';
-
-    const finalRes = await generateTextWithFreeTierFallback(
-      [
-        {
-          text: `${SYNTHESIZE_INSTRUCTIONS_PROMPT}
-
-=== QUANTITATIVE STYLE MEASUREMENTS (Gemini Decision 2 across ${statsSummary.batchesAnalyzed} text batch(es)) ===
-${statsBlock}
-
-=== EXTRACTED STYLE OBSERVATIONS (${extractedNotes.length} chunk(s) from ${ingested.filesProcessed} file(s)) ===
-${notesForFinal.join('\n\n')}`,
-        },
-      ],
-      abortSignal
-    );
-    usedModels.add(finalRes.activeModel);
-
     onProgress?.({
       phase: 'done',
-      message: 'Done! Temporary files erased from memory.',
+      message: 'Done! Prompt ready to copy. Temporary files erased from memory.',
       current: 1,
       total: 1,
       filesProcessed: ingested.filesProcessed,
       estimatedReports: ingested.estimatedReports,
-      activeModel: finalRes.activeModel,
+      activeModel: 'gemini-decision-2',
     });
 
     return {
-      instructions: finalRes.text.trim(),
+      instructions: masterPrompt,
+      promotedRulesOnly,
+      exactCounts,
+      conflicts,
+      fileNames,
       filesProcessed: ingested.filesProcessed,
       filesSkipped: ingested.filesSkipped,
       estimatedReports: ingested.estimatedReports,
       batchesAnalyzed: statsSummary.batchesAnalyzed,
-      notesSynthesized: extractedNotes.length,
+      notesSynthesized: 0,
       statsSummary,
       usedModels: Array.from(usedModels),
     };
@@ -1047,6 +1234,6 @@ ${notesForFinal.join('\n\n')}`,
       if (c.kind === 'text') c.text = '';
     }
     chunks = [];
-    extractedNotes = [];
+    combinedPlainText = '';
   }
 }
