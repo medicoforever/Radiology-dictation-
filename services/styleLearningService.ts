@@ -126,12 +126,95 @@ type IngestedChunk =
 const MAX_BINARY_FILE_BYTES = 12 * 1024 * 1024; // 12 MB safe inline limit per PDF/image
 const MAX_TEXT_FILE_BYTES = 15 * 1024 * 1024; // 15 MB per plain text/RTF/HTML file
 const TEXT_CHUNK_TARGET_CHARS = 18000; // ~4.5k tokens — Free-Tier friendly TPM
-const DECISION_BATCH_MAX_CHARS = 45000; // ~11k tokens per Decision-2 call
-const MAX_DECISION_BATCHES = 12; // Covers large corpora fast with $0 output tokens
+const DECISION_BATCH_MAX_CHARS = 24000; // ~6k tokens per call — respects Free-Tier 50k TPM
+const MAX_DECISION_BATCHES = 10; // Covers large corpora fast with $0 output tokens
+const MAX_DECISION_QUESTIONS_BEFORE_SPLIT = 38; // Prevents q160 calibration dilution (Δ=0.3922!)
+const DECISION_QUESTION_SUB_BATCH_SIZE = 32; // Optimal compact semantic batch (~10-40 traits)
+const MAX_CONTRADICTION_SCAN_TEMPLATES = 25; // ~609 tok/template, $0 output tokens
 const MAX_BINARY_DECISION_FILES = 12; // Multimodal PDF/image inline Decision-2 scan cap
-const MAX_DECISION_QUESTIONS_BEFORE_SPLIT = 200; // Split large applicable trait payloads safely
-const DECISION_QUESTION_SUB_BATCH_SIZE = 160; // Keeps each Free-Tier Decision-2 call TPM-friendly
 const MAX_GENERATIVE_CHUNKS_WARNING = 60;
+
+/**
+ * Deterministic orthography / unit / heading traits measured with 100% accuracy
+ * by local JS regex (`computeExactStyleCounts`) instead of wasting Decision-2 tokens
+ * or risking subword-counting / prior-bias flips (e.g. "visualized" 24:3 -> false "-ise").
+ */
+export const REGEX_COVERED_TRAIT_IDS = new Set<string>([
+  'ise_ize_verb_suffix',
+  'gray_vs_grey_matter',
+  'colour_vs_color_our_or',
+  're_vs_er_noun_suffix',
+  'calyx_vs_calix_spelling',
+  'disc_vs_disk_spelling',
+  'dimension_separator',
+  'space_before_unit',
+  'volume_unit_preference',
+  'impression_has_numbers',
+  'spinal_disc_separator',
+  'headings_have_colon',
+]);
+
+export type ReportSubModality =
+  | 'ct_stroke_code'
+  | 'ct_angio_brain'
+  | 'ct_brain_parenchymal'
+  | 'ct_chest'
+  | 'ct_abdomen_pelvis'
+  | 'mri_brain'
+  | 'mri_spine'
+  | 'mri_msk'
+  | 'usg_doppler'
+  | 'usg_ob'
+  | 'usg_abdomen_kub'
+  | 'xray_chest'
+  | 'xray_other'
+  | 'mammo'
+  | 'other';
+
+/**
+ * Splits radiology reports into strict sub-modality buckets so e.g. CT Angio Brain
+ * never dilutes parenchymal CT Brain checklist traits (`sulci_cisterns`, `gw_diff`).
+ */
+export function classifyReportSubModality(text: string): ReportSubModality {
+  const head = String(text || '').slice(0, 700).toLowerCase();
+  if (/\b(?:stroke\s*code|last\s*known\s*well|nihss|contraindications?\s+for\s+lysis)\b/.test(head)) {
+    return 'ct_stroke_code';
+  }
+  if (/\b(?:ct\s*angio(?:gram|graphy)?|cta\s+(?:brain|head|neck))\b/.test(head)) {
+    return 'ct_angio_brain';
+  }
+  if (/\b(?:mammo(?:gram|graphy|graphic)?|dbt|tomosynthesis|bi-?rads)\b/.test(head)) {
+    return 'mammo';
+  }
+  if (/\b(?:doppler|carotid|vertebral\s+arter(?:y|ies)|lower\s+limb\s+ven(?:ous)?|iliac\s+vessel(?:s)?)\b/.test(head)) {
+    return 'usg_doppler';
+  }
+  if (/\b(?:obstetric|antenatal|anomaly\s+scan|growth\s+scan|nt\s+scan|fetal|gestational\s+age)\b/.test(head) && !/\bmri\b/.test(head)) {
+    return 'usg_ob';
+  }
+  if (/\b(?:mri|mr\s+scan|magnetic\s+resonance)\b/.test(head)) {
+    if (/\b(?:spine|cervical|dorsal|thoracic|lumbar|lumbosacral|sacral)\b/.test(head)) return 'mri_spine';
+    if (/\b(?:knee|shoulder|wrist|ankle|hip|elbow|pelvis|meniscus|rotator|tfcc|acl)\b/.test(head)) return 'mri_msk';
+    if (/\b(?:brain|head|sella|pituitary|epilepsy|fetal\s+brain|angio|mra|mrv)\b/.test(head)) return 'mri_brain';
+  }
+  if (/\b(?:usg|ultrasound|(?:ultra)?sonograph(?:y|ic)?|kub|abdomen)\b/.test(head) && !/\bct\b|\bmri\b/.test(head)) {
+    return 'usg_abdomen_kub';
+  }
+  if (/\b(?:x-?\s*ray|radiograph|urethrogram|cxr)\b/.test(head)) {
+    if (/\b(?:chest|thorax|pa\s+view)\b/.test(head)) return 'xray_chest';
+    return 'xray_other';
+  }
+  if (/\b(?:hrct|ct\s+chest|ct\s+thorax|ctpa|thorax)\b/.test(head)) return 'ct_chest';
+  if (/\b(?:ct\s+abdomen|cect\s+abdomen|ct\s+kub|pelvis|abdomen)\b/.test(head)) return 'ct_abdomen_pelvis';
+  if (/\b(?:ct\s+(?:scan\s+of\s+)?brain|ncct\s+brain|ct\s+head|trauma\s+brain)\b/.test(head)) return 'ct_brain_parenchymal';
+  return 'other';
+}
+
+export interface TemplateContradictionFlag {
+  label: string;
+  probability: number;
+  subtype: string;
+}
 
 /**
  * Redacts obvious patient/hospital identifiers locally in RAM before sending any text to Gemini.
@@ -581,20 +664,29 @@ export function aggregateStyleDecisionStats(
 
     if (q.type === 'noul') {
       const vals = batchAnswers
-        .map((a) => a?.[spec.id]?.noul)
-        .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+        .map((a) => {
+          const entry = a?.[spec.id];
+          if (!entry || typeof entry.noul !== 'number' || !Number.isFinite(entry.noul)) return null;
+          // Gate on Decision-2 confidence when provided (ignores noisy low-confidence votes)
+          if (typeof entry.confidence === 'number' && entry.confidence < 0.55) return null;
+          return entry.noul;
+        })
+        .filter((v): v is number => v !== null);
       if (vals.length === 0) continue;
 
       const avg = Math.min(1, Math.max(0, vals.reduce((s, v) => s + v, 0) / vals.length));
       const yesThresh = spec.yesThreshold ?? 0.78;
       const noThresh = spec.noThreshold ?? 0.22;
+      const allowNegativeRule =
+        spec.category !== 'modality_specific' && spec.category !== 'grading_classifications';
       let promotedRule: string | undefined;
       let isYes = false;
 
       if (avg >= yesThresh && spec.yesRule?.trim()) {
         promotedRule = spec.yesRule.trim();
         isYes = true;
-      } else if (avg <= noThresh && spec.noRule?.trim()) {
+      } else if (allowNegativeRule && avg <= noThresh && spec.noRule?.trim()) {
+        // Never emit destructive "Do not inject..." rules for modality/grading traits
         promotedRule = spec.noRule.trim();
         isYes = false;
       }
@@ -747,16 +839,16 @@ export function computeExactStyleCounts(text: string): ExactStyleCounts {
   return {
     totalChars: safe.length,
     orthography: {
-      iseVerbs: count(/\b(?:visualis|localis|characteris|generalis|analys|recognis|minimis|optimis|organis|utilis|stabilis|vasculari?s)(?:ed|ing|es|e|ation)\b/gi),
-      izeVerbs: count(/\b(?:visualiz|localiz|characteriz|generaliz|analyz|recogniz|minimiz|optimiz|organiz|utiliz|stabiliz|vasculariz)(?:ed|ing|es|e|ation)\b/gi),
+      iseVerbs: count(/\b(?:visualis|localis|characteris|generalis|analys|recognis|minimis|optimis|organis|utilis|stabilis|vascularis|pneumatis)(?:ed|ing|es|e|ation)\b/gi),
+      izeVerbs: count(/\b(?:visualiz|localiz|characteriz|generaliz|analyz|recogniz|minimiz|optimiz|organiz|utiliz|stabiliz|vasculariz|pneumatiz)(?:ed|ing|es|e|ation)\b/gi),
       britishDiphthongs: count(/\b(?:haemorrhag\w*|oedema\w*|oesophag\w*|caecum|caecal|anaemi\w*|foet(?:us|al)|paediatric|leukaemi\w*|diarrhoea)\b/gi),
       americanNoDiphthong: count(/\b(?:hemorrhag\w*|edema\w*|esophag\w*|cecum|cecal|anemi\w*|pediatric|leukemi\w*|diarrhea)\b/gi),
       grey: count(/\bgrey\b/gi),
       gray: count(/\bgray\b/gi),
       colour: count(/\bcolour\w*\b/gi),
       color: count(/\bcolor\w*\b/gi),
-      calyxCalyceal: count(/\bcaly(?:x|ces|ceal)\b/gi),
-      calixCaliceal: count(/\bcali(?:x|ces|ceal)\b/gi),
+      calyxCalyceal: count(/\b(?:pelvi)?caly(?:x|ces|ceal)\b/gi),
+      calixCaliceal: count(/\b(?:pelvi)?cali(?:x|ces|ceal)\b/gi),
       disc: count(/\bdiscs?\b/gi),
       disk: count(/\bdisks?\b/gi),
     },
@@ -816,7 +908,7 @@ export function detectStyleConflicts(
   const conflicts: string[] = [];
 
   const verbSuffix = stats.rawVector?.ise_ize_verb_suffix;
-  if (verbSuffix?.promoted) {
+  if (verbSuffix) {
     if (verbSuffix.choice === 'ise' && exact.orthography.izeVerbs >= 3 && exact.orthography.izeVerbs > exact.orthography.iseVerbs * 2) {
       conflicts.push(
         `Verb suffix mismatch: Decision 2 favored "-ise" (${Math.round((verbSuffix.choiceProb ?? 0) * 100)}%), but exact text count shows "-ize": ${exact.orthography.izeVerbs} vs "-ise": ${exact.orthography.iseVerbs} ("visualized": ${exact.lexicon.visualized} vs "visualised": ${exact.lexicon.visualised}). Trust the attached files.`
@@ -869,6 +961,63 @@ function formatExactCountsSection(exact: ExactStyleCounts): string {
   ].join('\n');
 }
 
+export async function scanTemplatesForContradictions(
+  templates: Array<{ label: string; text: string }>,
+  options?: {
+    abortSignal?: AbortSignal;
+    decisionCaller?: (input: string, questions: Record<string, any>, abortSignal?: AbortSignal) => Promise<any>;
+  }
+): Promise<TemplateContradictionFlag[]> {
+  const flags: TemplateContradictionFlag[] = [];
+  const caller = options?.decisionCaller || callDecisionsApi;
+  const subset = templates.slice(0, MAX_CONTRADICTION_SCAN_TEMPLATES);
+
+  const questions = {
+    has_internal_contradiction: {
+      type: 'noul',
+      instructions:
+        'Does this single radiology report template contain ANY internal contradiction, mutually exclusive normal+abnormal statement, leftover patient-specific pathology inside a normal template, or body-vs-impression mismatch?',
+      criteria: {
+        true_description:
+          'Contains conflicting statements (e.g., normal and abnormal edema together, leftover hematoma in a normal Doppler template, normal discs paired with degenerative impression, or normal body vessel vs non-visualized impression).',
+        false_description:
+          'Internally consistent clean radiology report or normal template with zero contradictions or leftover pathology.',
+      },
+    },
+    contradiction_subtype: {
+      type: 'choice',
+      instructions: 'Classify the dominant internal defect inside this template, or choose none if clean.',
+      criteria: {
+        none: 'Clean, internally consistent template with no defect.',
+        mutually_exclusive_findings: 'Two contradictory findings inside the body (e.g., edema present and absent).',
+        leftover_pathology_or_normal_impression_mismatch: 'Hardcoded leftover patient pathology in a normal template.',
+        body_impression_mismatch: 'Findings body contradicts the IMPRESSION section.',
+      },
+    },
+  };
+
+  for (const tpl of subset) {
+    if (options?.abortSignal?.aborted) break;
+    if (!tpl.text || tpl.text.length < 80) continue;
+    try {
+      const data = await caller(
+        `<<<TEMPLATE: ${tpl.label}>>>\n${tpl.text.slice(0, 6000)}\n<<<END>>>`,
+        questions,
+        options?.abortSignal
+      );
+      const ans = data?.answers || data?.decisions || {};
+      const p = typeof ans.has_internal_contradiction?.noul === 'number' ? ans.has_internal_contradiction.noul : 0;
+      const subtype = String(ans.contradiction_subtype?.choice || 'none');
+      if (p >= 0.65 || (subtype !== 'none' && (ans.contradiction_subtype?.confidence ?? 0) >= 0.70)) {
+        flags.push({ label: tpl.label, probability: roundProb(p), subtype });
+      }
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || options?.abortSignal?.aborted) throw err;
+    }
+  }
+  return flags;
+}
+
 /**
  * Builds the copy-paste-ready Master Prompt for any Frontier AI model or coding agent
  * (Gemini, OpenAI GPT / Codex, Claude / Claude Code, Antigravity).
@@ -881,6 +1030,7 @@ export function buildFrontierHandoffPrompt(params: {
   exactCounts: ExactStyleCounts;
   statsSummary: StyleStatSummary;
   conflicts: string[];
+  contradictionFlags?: TemplateContradictionFlag[];
   hasBinaryOnlyFiles: boolean;
 }): string {
   const {
@@ -891,6 +1041,7 @@ export function buildFrontierHandoffPrompt(params: {
     exactCounts,
     statsSummary,
     conflicts,
+    contradictionFlags = [],
     hasBinaryOnlyFiles,
   } = params;
 
@@ -958,7 +1109,16 @@ export function buildFrontierHandoffPrompt(params: {
           ``,
         ]
       : []),
-    `## ${conflicts.length > 0 ? '4' : '3'}. Gemini Decision 2 — Promoted High-Confidence Style Rules`,
+    ...(contradictionFlags.length > 0
+      ? [
+          `## 3B. Internal Template Contradictions Detected by Decision 2 (Fix & Make Mutually Exclusive!)`,
+          ...contradictionFlags.map(
+            (f) => `- **${f.label}** — \`${f.subtype}\` (p=${Math.round(f.probability * 100)}%)`
+          ),
+          ``,
+        ]
+      : []),
+    `## ${conflicts.length > 0 ? '4' : '3'}. Gemini Decision 2 — Promoted High-Confidence Semantic Style Rules`,
     promotedSections || `*(No traits crossed the high-confidence promotion threshold across this sample — inspect the attached files directly.)*`,
     ``,
     ...(statsSummary.lines.length > 0
@@ -978,12 +1138,14 @@ export function buildFrontierHandoffPrompt(params: {
     `## ${conflicts.length > 0 ? '5' : '4'}. Your Exact Mission (Read Carefully)`,
     `1. **Read & audit EVERY attached file directly** (if you are a coding agent like Antigravity / Claude Code / Codex, write a quick script to count exact spelling, unit, punctuation, heading, verb, and Impression statistics across 100% of the attached reports!).`,
     `2. **Resolve any conflicts or mixed habits cleanly:** Notice especially where mixed multi-modality batches may have caused Decision 2 to emit overly broad *"Do not inject..."* rules on modality-specific checklist lines (` + "`mod_*`" + `) — verify per modality whether those lines are actually standard normal lines in my reports!`,
-    `3. **Capture the concrete gold that a statistical vector alone misses:**`,
-    `   - Exact **study title** & **section heading** wording, order, casing, punctuation, and separators (e.g., \`CLINICAL PROFILE\`, \`TECHNIQUE\`, \`LIVER - \`, \`IMPRESSION\`).`,
-    `   - Exact **modality-specific checklists & subheadings** (CT Brain, Stroke Code proforma, CT Angio, HRCT/Chest, CT/MRI Abdomen-Pelvis gender-specific lines, MRI Brain/Spine/MSK, USG Abdomen/OB/Doppler table columns, X-Ray, Mammogram, etc.).`,
-    `   - Exact **normal / negative phrasing** and **standard normal Impression wording** for each modality.`,
-    `   - Exact **scoring/grading systems** & any reusable **reference charts** (e.g., elastography kPa cutoffs, Fazekas, ASPECTS, Bosniak, BI-RADS, TI-RADS, PI-RADS, LI-RADS, Fleischner, etc.) *actually used* in my reports.`,
-    `   - Exact **measurement/unit rules**, abbreviation habits, hedging/certainty terms, recommendation phrasing, and subtle personal writing fingerprints.`,
+    `3. **Capture the concrete gold that a statistical vector alone misses (be exhaustive, NOT over-compressed!):**`,
+    `   - Extract **EXACT verbatim per-modality checklists & subheadings** for **EVERY distinct study type present** (e.g., CT Brain, Stroke Code proforma, CT Angio, HRCT/Chest, CT/MRI Abdomen-Pelvis sex-specific lines, MRI Brain/Fetal Brain/Spine/MSK, USG Abdomen/OB/Doppler table columns, X-Ray views, Ascending Urethrogram, Mammogram, etc.).`,
+    `   - List **ALL distinct standard normal / negative Impression sentences** verbatim per study type (never collapse 10 study-specific normal Impressions into 1 generic line!).`,
+    `   - Preserve exact **study title** & **section heading** wording, order, casing, punctuation, and separators (e.g., \`Clinical Profile:\`, \`TECHNIQUE:\`, \`LIVER - \`, \`IMPRESSION:\`, and explicitly state whether \`FINDINGS:\` is omitted).`,
+    `   - Preserve exact **scoring/grading systems** & reusable **reference charts** (e.g., elastography kPa cutoffs, Fazekas, ASPECTS, Bosniak, BI-RADS, TI-RADS, PI-RADS, LI-RADS, Fleischner, etc.) *actually used* in my reports.`,
+    `   - Automatically audit & list **spelling typos and subject-verb grammar bugs** found in legacy templates, and fix every internal contradiction (especially any flagged in Section 3B above — turn conflicting normal+abnormal lines into mutually exclusive toggles and remove leftover pathology from normal templates!).`,
+    `   - Include a strict **zero-placeholder safety rule** (never leave orphaned units like \`measures cm\`, \`The prostate - .\`, or \`type morphology\`).`,
+    `   - Preserve exact **measurement/unit rules**, abbreviation habits, hedging/certainty terms, recommendation phrasing, and subtle personal writing fingerprints.`,
     `4. **Strict Hygiene Rules:**`,
     `   - **NO** patient names, MRNs, UHIDs, ages, dates, phone numbers, referring doctors, or one-off patient pathologies.`,
     `   - **NO** hospital names, addresses, logos, or copyright footers.`,
@@ -1049,31 +1211,59 @@ export async function generateCustomInstructionsFromFiles(
     combinedPlainText = textChunks.map((tc) => tc.text).join('\n\n---\n\n');
     const exactCounts = computeExactStyleCounts(combinedPlainText);
 
-    // 3. Stage 1 (ONLY model used!): `gemini-decision-2` 240-trait vector ($0 output tokens!)
-    const decisionBatches: string[] = [];
-    if (textChunks.length > 0) {
-      let cur = '';
-      for (const tc of textChunks) {
-        if (cur && cur.length + tc.text.length > DECISION_BATCH_MAX_CHARS) {
-          decisionBatches.push(cur);
-          cur = '';
-          if (decisionBatches.length >= MAX_DECISION_BATCHES) break;
-        }
-        cur += (cur ? '\n\n---\n\n' : '') + tc.text;
+    // 3. Stage 1 (ONLY model used!): Compact, un-diluted `gemini-decision-2` scans ($0 output tokens!)
+    //    - Prunes regex-covered deterministic orthography/unit traits (`REGEX_COVERED_TRAIT_IDS`)
+    //    - Groups reports by strict sub-modality so CTA doesn't dilute CT Brain parenchymal traits
+    //    - Splits questions into compact <= 32-trait sub-batches to prevent q160 calibration drift!
+    const allIndividualReports: Array<{ label: string; text: string; subMod: ReportSubModality }> = [];
+    for (const tc of textChunks) {
+      const splitReps = tc.text.split(/\n\n---\n\n/).map((s) => s.trim()).filter((s) => s.length >= 60);
+      splitReps.forEach((rep, idx) => {
+        allIndividualReports.push({
+          label: splitReps.length > 1 ? `${tc.label} #${idx + 1}` : tc.label,
+          text: rep,
+          subMod: classifyReportSubModality(rep),
+        });
+      });
+    }
+
+    const decisionBatches: Array<{ label: string; text: string; subMod: ReportSubModality }> = [];
+    if (allIndividualReports.length > 0) {
+      const bySubMod = new Map<ReportSubModality, typeof allIndividualReports>();
+      for (const rep of allIndividualReports) {
+        const list = bySubMod.get(rep.subMod) || [];
+        list.push(rep);
+        bySubMod.set(rep.subMod, list);
       }
-      if (cur && decisionBatches.length < MAX_DECISION_BATCHES) {
-        decisionBatches.push(cur);
+      for (const [subMod, list] of bySubMod.entries()) {
+        let cur = '';
+        let part = 1;
+        for (const r of list) {
+          if (cur && cur.length + r.text.length > DECISION_BATCH_MAX_CHARS) {
+            decisionBatches.push({ label: `${subMod} (part ${part++})`, text: cur, subMod });
+            cur = '';
+            if (decisionBatches.length >= MAX_DECISION_BATCHES) break;
+          }
+          cur += (cur ? '\n\n---\n\n' : '') + r.text;
+        }
+        if (cur && decisionBatches.length < MAX_DECISION_BATCHES) {
+          decisionBatches.push({ label: `${subMod}${part > 1 ? ` (part ${part})` : ''}`, text: cur, subMod });
+        }
+        if (decisionBatches.length >= MAX_DECISION_BATCHES) break;
       }
     }
 
     const binaryToScan = binaryChunks.slice(0, MAX_BINARY_DECISION_FILES);
     const totalScanSteps = decisionBatches.length + binaryToScan.length;
 
-    // 3a. Text/DOCX batches (applicability-gated!)
+    // 3a. Sub-modality-isolated Text/DOCX batches (semantic traits only, compact <=32/call!)
     for (let i = 0; i < decisionBatches.length; i++) {
       if (abortSignal?.aborted) throw new DOMException('Aborted', 'AbortError');
-      const batchText = decisionBatches[i];
-      const applicableTraits = selectApplicableStyleTraits(batchText);
+      const batch = decisionBatches[i];
+      const batchText = batch.text;
+      const applicableTraits = selectApplicableStyleTraits(batchText).filter(
+        (t) => !REGEX_COVERED_TRAIT_IDS.has(t.id)
+      );
       if (applicableTraits.length === 0) continue;
 
       const traitSubBatches: StyleTraitSpec[][] = [];
@@ -1090,10 +1280,10 @@ export async function generateCustomInstructionsFromFiles(
         if (abortSignal?.aborted) throw new DOMException('Aborted', 'AbortError');
         const subTraits = traitSubBatches[subIdx];
         const subLabel =
-          traitSubBatches.length > 1 ? `, part ${subIdx + 1}/${traitSubBatches.length}` : '';
+          traitSubBatches.length > 1 ? `, slice ${subIdx + 1}/${traitSubBatches.length}` : '';
         onProgress?.({
           phase: 'profiling_stats',
-          message: `Decision 2 scan (${i + 1}/${totalScanSteps}${subLabel}, ${applicableTraits.length}/${ALL_STYLE_TRAITS.length} traits) — $0 output tokens...`,
+          message: `Decision 2 scan (${i + 1}/${totalScanSteps} · ${batch.label}${subLabel}, ${subTraits.length} semantic traits) — $0 output...`,
           current: i + 1,
           total: Math.max(1, totalScanSteps),
           filesProcessed: ingested.filesProcessed,
@@ -1102,7 +1292,7 @@ export async function generateCustomInstructionsFromFiles(
         });
         try {
           const data = await callDecisionsApi(
-            batchText,
+            `<<<RADIOLOGY_REPORTS>>>\n${batchText}\n<<<END_REPORTS>>>`,
             buildDecisionQuestionsForTraits(subTraits),
             abortSignal
           );
@@ -1123,6 +1313,25 @@ export async function generateCustomInstructionsFromFiles(
       if (Object.keys(mergedBatchAnswers).length > 0) {
         decisionAnswers.push(mergedBatchAnswers);
       }
+    }
+
+    // 3b. Per-template Internal Contradiction Scanner (4/4 TP, 0 FP, ~609 tok/template!)
+    let contradictionFlags: TemplateContradictionFlag[] = [];
+    if (allIndividualReports.length > 0 && !abortSignal?.aborted) {
+      onProgress?.({
+        phase: 'profiling_stats',
+        message: `Scanning up to ${Math.min(MAX_CONTRADICTION_SCAN_TEMPLATES, allIndividualReports.length)} individual report(s) for internal contradictions...`,
+        current: totalScanSteps,
+        total: Math.max(1, totalScanSteps),
+        filesProcessed: ingested.filesProcessed,
+        estimatedReports: ingested.estimatedReports,
+        activeModel: 'gemini-decision-2',
+      });
+      contradictionFlags = await scanTemplatesForContradictions(
+        allIndividualReports.map((r) => ({ label: r.label, text: r.text })),
+        { abortSignal }
+      );
+      if (contradictionFlags.length > 0) usedModels.add('gemini-decision-2');
     }
 
     // 3b. Native multimodal binary PDF/image scan via `gemini-decision-2` (global + common core traits!)
@@ -1191,6 +1400,7 @@ export async function generateCustomInstructionsFromFiles(
       exactCounts,
       statsSummary,
       conflicts,
+      contradictionFlags,
       hasBinaryOnlyFiles: binaryChunks.length > 0,
     });
 

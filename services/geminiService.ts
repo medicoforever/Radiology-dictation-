@@ -4827,17 +4827,6 @@ export async function evaluateClinicalQaDecisions(
           'Either the IMPRESSION accurately summarizes and matches all significant body findings, or there is no separate IMPRESSION section.',
       },
     },
-    impression_contains_numbers: {
-      type: 'noul',
-      instructions:
-        'Inspect ONLY the IMPRESSION section lines (ignore all numbers, measurements, dates, or GCS scores in Clinical Profile or body FINDINGS lines above IMPRESSION). Does the IMPRESSION section text itself contain any digits or numerical values (such as 8 mm, 2.5 cm, 3 lesions, Grade 2, 15 HU, 50%)?',
-      criteria: {
-        true_description:
-          'The IMPRESSION section itself contains one or more numerical digits, measurements, counts, grades, percentages, or dimensions.',
-        false_description:
-          'The IMPRESSION section contains zero digits or numerical measurements, or no IMPRESSION section exists in the report.',
-      },
-    },
     critical_finding_urgency: {
       type: 'score',
       instructions:
@@ -4982,7 +4971,26 @@ export async function evaluateClinicalQaDecisions(
       ]
     : [];
 
+  const impressionText = impressionIndex >= 0
+    ? findings
+        .slice(impressionIndex)
+        .map((l) => String(l || '').replace(/^IMPRESSION\s*:\s*/i, '').replace(/###/g, ' ').replace(/^BOLD::/i, ''))
+        .join(' ')
+        .trim()
+    : '';
+  const impressionHasDigit = /\d/.test(impressionText);
+
   const rules: ClinicalQaRuleResult[] = [...baseRuleIds, ...audioRuleIds].map((id) => {
+    if (id === 'impression_contains_numbers') {
+      // Exact deterministic zero-token regex check (100% accurate vs probabilistic counting)
+      return {
+        id,
+        label: QA_RULE_LABELS[id],
+        probability: impressionHasDigit ? 1 : 0,
+        confidence: 1,
+        triggered: impressionHasDigit,
+      };
+    }
     const ans = answers[id];
     const prob = typeof ans?.noul === 'number' ? ans.noul : 0;
     const conf = typeof ans?.confidence === 'number' ? ans.confidence : Math.max(prob, 1 - prob);

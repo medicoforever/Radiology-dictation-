@@ -23,6 +23,9 @@ import {
   computeExactStyleCounts,
   detectStyleConflicts,
   buildFrontierHandoffPrompt,
+  classifyReportSubModality,
+  scanTemplatesForContradictions,
+  REGEX_COVERED_TRAIT_IDS,
 } from '../services/styleLearningService';
 import {
   ALL_STYLE_TRAITS,
@@ -1407,6 +1410,112 @@ test('Decision-2 Frontier Prompt Builder: exact regex counts, conflict detection
   assert.match(prompt, /CONFLICT:/);
   assert.match(prompt, /`-ize` verbs: 3 vs `-ise` verbs: 0/);
   assert.match(prompt, /Notable Borderline \/ Mixed Traits/);
+});
+
+test('Decision-2 v2 upgrades: sub-modality isolation, regex pruning, confidence gating, no mod_* noRules, contradiction scanner, and local QA digit check', async () => {
+  // 1. Sub-modality isolation keeps CT Brain parenchymal separate from CTA & Stroke Code
+  assert.equal(classifyReportSubModality('CT BRAIN PLAIN\nCerebral parenchyma normal.'), 'ct_brain_parenchymal');
+  assert.equal(classifyReportSubModality('CT ANGIOGRAPHY OF BRAIN\nBilateral ICAs normal.'), 'ct_angio_brain');
+  assert.equal(classifyReportSubModality('CT BRAIN STROKE CODE\nNIHSS: 10\nLast known well: 2h'), 'ct_stroke_code');
+  assert.equal(classifyReportSubModality('MRI LUMBAR SPINE\nL4-L5 disc bulge.'), 'mri_spine');
+  assert.equal(classifyReportSubModality('DOPPLER CAROTID AND VERTEBRAL ARTERIES'), 'usg_doppler');
+
+  // 2. Deterministic regex traits are pruned out of Decision-2 payloads
+  assert.ok(REGEX_COVERED_TRAIT_IDS.has('ise_ize_verb_suffix'));
+  assert.ok(REGEX_COVERED_TRAIT_IDS.has('gray_vs_grey_matter'));
+  assert.ok(REGEX_COVERED_TRAIT_IDS.has('impression_has_numbers'));
+
+  // 3. Confidence gating & disabling destructive noRule on modality_specific/grading_classifications
+  const testTraits = [
+    {
+      id: 'mod_ct_brain_pf',
+      category: 'modality_specific' as const,
+      label: 'Posterior fossa',
+      question: { type: 'noul' as const, instructions: 'Has PF?', criteria: { true_description: 'yes', false_description: 'no' } },
+      yesRule: 'Include posterior fossa.',
+      noRule: 'Do not inject posterior fossa.',
+    },
+    {
+      id: 'global_low_conf',
+      category: 'lexicon_hedging' as const,
+      label: 'Low confidence trait',
+      question: { type: 'noul' as const, instructions: 'Hedge?', criteria: { true_description: 'yes', false_description: 'no' } },
+      yesRule: 'Use hedging.',
+    },
+  ];
+  const gated = aggregateStyleDecisionStats(
+    [
+      {
+        mod_ct_brain_pf: { noul: 0.05, confidence: 0.95 }, // would trigger noRule if allowed
+        global_low_conf: { noul: 0.95, confidence: 0.40 }, // dropped by confidence < 0.55 gate
+      },
+    ],
+    testTraits
+  );
+  assert.equal(gated.promotedRuleCount, 0);
+
+  // 4. Per-template contradiction scanner flags defects & passes clean templates
+  const flags = await scanTemplatesForContradictions(
+    [
+      { label: 'Doppler Venous', text: 'Mild diffuse subcutaneous edema is seen. No significant subcutaneous edema is seen. IMPRESSION: Normal.' },
+      { label: 'CT Brain Clean', text: 'Cerebral parenchyma appears normal with no focal lesion. Ventricles are normal. IMPRESSION: Normal study.' },
+    ],
+    {
+      decisionCaller: async (input) => {
+        const isBuggy = input.includes('Mild diffuse subcutaneous edema');
+        return {
+          answers: {
+            has_internal_contradiction: { noul: isBuggy ? 0.92 : 0.01, confidence: 0.95 },
+            contradiction_subtype: { choice: isBuggy ? 'mutually_exclusive_findings' : 'none', confidence: 0.96 },
+          },
+        };
+      },
+    }
+  );
+  assert.equal(flags.length, 1);
+  assert.equal(flags[0].label, 'Doppler Venous');
+  assert.equal(flags[0].subtype, 'mutually_exclusive_findings');
+
+  // 5. Handoff prompt renders Section 3B contradiction flags & zero-placeholder rule
+  const p = buildFrontierHandoffPrompt({
+    fileNames: ['a.docx'],
+    filesProcessed: 1,
+    filesSkipped: [],
+    estimatedReports: 2,
+    exactCounts: computeExactStyleCounts('IMPRESSION:\nNormal.'),
+    statsSummary: gated,
+    conflicts: [],
+    contradictionFlags: flags,
+    hasBinaryOnlyFiles: false,
+  });
+  assert.match(p, /Internal Template Contradictions Detected/);
+  assert.match(p, /mutually_exclusive_findings/);
+  assert.match(p, /zero-placeholder safety rule/i);
+
+  // 6. Clinical QA computes impression_contains_numbers locally without sending it to Decision-2
+  let sentQKeys: string[] = [];
+  const qa = await evaluateClinicalQaDecisions(
+    ['CT Brain Plain', 'BOLD::Normal brain.', 'IMPRESSION:###Subdural bleed measuring 8 mm.'],
+    undefined,
+    {
+      decisionCaller: async (_input, questions) => {
+        sentQKeys = Object.keys(questions);
+        return {
+          answers: {
+            has_laterality_contradiction: { noul: 0.01, confidence: 0.99 },
+            has_normal_vs_abnormal_contradiction: { noul: 0.01, confidence: 0.99 },
+            impression_contradicts_or_omits_finding: { noul: 0.01, confidence: 0.99 },
+            critical_finding_urgency: { score: 2.0, confidence: 0.9, probabilities: { '2': 0.9 } },
+            report_completeness: { score: 2.5, confidence: 0.9, probabilities: { '3': 0.6 } },
+          },
+        };
+      },
+    }
+  );
+  assert.equal(sentQKeys.includes('impression_contains_numbers'), false);
+  const numRule = qa?.assessment.rules.find((r) => r.id === 'impression_contains_numbers');
+  assert.equal(numRule?.probability, 1);
+  assert.equal(numRule?.triggered, true);
 });
 
 test('styleTraits taxonomy: 240 valid unique traits, zero branding, valid RegExp/rules, and strict Decisions API projection', () => {
