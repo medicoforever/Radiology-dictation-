@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import ChatInterface from './ChatInterface';
 import { useAudioRecorder } from '../hooks/useAudioRecorder';
-import { continueAudioDictation, modifyFindingWithAudio, modifyReportWithAudio, runComplexImpressionGeneration, transcribeAudioForPrompt, detectAndExtractTemplate, mergeDictatedFindingsWithTemplate, RoutingProgressUpdate, FlexProgressUpdate } from '../services/geminiService';
+import { continueAudioDictation, modifyFindingWithAudio, modifyReportWithAudio, runComplexImpressionGeneration, transcribeAudioForPrompt, detectAndExtractTemplate, mergeDictatedFindingsWithTemplate, suggestTemplatesWithDecision2, RankedTemplateSuggestion, RoutingProgressUpdate, FlexProgressUpdate } from '../services/geminiService';
 import {
   clearModelTemporarilyUnavailable,
   ApiKeyTierMode,
@@ -811,6 +811,64 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
   const [isTemplateModalOpen, setIsTemplateModalOpen] = useState<boolean>(false);
   const [isMergingTemplate, setIsMergingTemplate] = useState<boolean>(false);
   const [mergingTemplateName, setMergingTemplateName] = useState<string | null>(null);
+  // Smart Ranked Template Suggester (`gemini-decision-2`, clickable only, never auto-overwrites)
+  const [templateSuggestions, setTemplateSuggestions] = useState<RankedTemplateSuggestion[]>([]);
+  const [isSuggestingTemplates, setIsSuggestingTemplates] = useState<boolean>(false);
+  const [dismissedSuggestionKey, setDismissedSuggestionKey] = useState<string>('');
+  const suggestionKey = useMemo(() => {
+    if (!findings || findings.length === 0) return '';
+    return `${findings.length}:${findings.slice(0, 6).join('|').slice(0, 400)}`;
+  }, [findings]);
+
+  useEffect(() => {
+    if (
+      isLive ||
+      isTemplateMergeMode ||
+      isMergingTemplate ||
+      !suggestionKey ||
+      dismissedSuggestionKey === suggestionKey ||
+      isUpiGatewayActive()
+    ) {
+      setTemplateSuggestions([]);
+      setIsSuggestingTemplates(false);
+      return;
+    }
+
+    const joinedLen = findings.join(' ').trim().length;
+    if (joinedLen < 25) {
+      setTemplateSuggestions([]);
+      return;
+    }
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => {
+      setIsSuggestingTemplates(true);
+      suggestTemplatesWithDecision2(findings, {
+        maxSuggestions: 4,
+        abortSignal: ctrl.signal,
+      })
+        .then((ranked) => {
+          if (!ctrl.signal.aborted) {
+            setTemplateSuggestions(ranked);
+          }
+        })
+        .catch(() => {
+          if (!ctrl.signal.aborted) {
+            setTemplateSuggestions([]);
+          }
+        })
+        .finally(() => {
+          if (!ctrl.signal.aborted) {
+            setIsSuggestingTemplates(false);
+          }
+        });
+    }, 450);
+
+    return () => {
+      clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [isLive, isTemplateMergeMode, isMergingTemplate, suggestionKey, dismissedSuggestionKey]);
   const [mergeRoutingState, setMergeRoutingState] = useState<RoutingProgressUpdate | null>(null);
   const [modificationRoutingState, setModificationRoutingState] = useState<RoutingProgressUpdate | null>(null);
   const [continuationRoutingState, setContinuationRoutingState] = useState<RoutingProgressUpdate | null>(null);
@@ -2823,6 +2881,48 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
               </button>
             </div>
           </div>
+
+          {/* Smart Ranked Template Suggester (`gemini-decision-2`, clickable only — never auto-overwrites) */}
+          {!isLive && !isTemplateMergeMode && !isMergingTemplate && dismissedSuggestionKey !== suggestionKey && (isSuggestingTemplates || templateSuggestions.length > 0) && (
+            <div className="mt-2.5 flex flex-wrap items-center gap-1.5 px-2.5 py-2 rounded-lg border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-[11px]">
+              <span className="font-bold text-emerald-800 dark:text-emerald-300 shrink-0 mr-0.5">
+                Suggested templates:
+              </span>
+              {isSuggestingTemplates && templateSuggestions.length === 0 ? (
+                <span className="text-emerald-700/80 dark:text-emerald-400/80 italic">Ranking matching templates...</span>
+              ) : (
+                templateSuggestions.map((item) => (
+                  <button
+                    key={`${item.rank}-${item.id}`}
+                    type="button"
+                    onClick={() => handleSelectTemplateToMerge(item.templateObj)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white dark:bg-slate-800 border border-emerald-300 dark:border-emerald-700 text-slate-800 dark:text-slate-100 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 transition-colors cursor-pointer font-medium shadow-2xs"
+                    title={`Click to merge with ${item.isCustom ? 'custom' : 'built-in'} template #${item.displayId} (${item.modality}) — keeps your Custom Instructions untouched`}
+                  >
+                    <span className="font-extrabold text-emerald-700 dark:text-emerald-300">#{item.rank}</span>
+                    <span>{item.name}</span>
+                    {item.isCustom && (
+                      <span className="px-1 rounded bg-purple-100 dark:bg-purple-900/50 text-purple-700 dark:text-purple-200 text-[9px] font-bold">
+                        Custom
+                      </span>
+                    )}
+                    <span className="text-slate-500 dark:text-slate-400 font-semibold">
+                      {Math.round(item.probability * 100)}%
+                    </span>
+                  </button>
+                ))
+              )}
+              <button
+                type="button"
+                onClick={() => setDismissedSuggestionKey(suggestionKey)}
+                className="ml-auto px-1.5 py-0.5 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 font-bold cursor-pointer"
+                aria-label="Dismiss template suggestions"
+                title="Dismiss suggestions"
+              >
+                ×
+              </button>
+            </div>
+          )}
 
           {/* Collapsible / Expandable Extra Options Panel */}
           {showExtraOptions && (

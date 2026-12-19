@@ -72,7 +72,7 @@ const LiveDictation: React.FC<LiveDictationProps> = ({
         if (saved && LIVE_DICTATION_MODELS.some(m => m.value === saved)) {
             return saved;
         }
-        return DEFAULT_LIVE_MODEL || 'gemini-4-hydrogen';
+        return DEFAULT_LIVE_MODEL || 'gemini-transcribe-live-1';
     });
     const [liveActiveModel, setLiveActiveModel] = useState<string>(selectedModel);
     const [liveRoutingNotice, setLiveRoutingNotice] = useState<{ fromModel: string; toModel: string; reason?: string } | null>(null);
@@ -126,6 +126,7 @@ const LiveDictation: React.FC<LiveDictationProps> = ({
         isSessionActive,
         isPaused,
         audioLevel,
+        interimTranscript,
         startSession,
         stopSession,
         pauseSession,
@@ -412,9 +413,9 @@ const LiveDictation: React.FC<LiveDictationProps> = ({
                                 <>Automatic backup order: <span className="font-semibold">{liveFallbackChain.map(getModelDisplayLabel).join(' → ')}</span></>
                             )}
                         </p>
-                        {selectedModel === 'gemini-4-live' && (
+                        {selectedModel === 'gemini-transcribe-live-1' && (
                             <p className="text-[11px] text-teal-800 dark:text-teal-300 mt-1 leading-snug">
-                                Hybrid WebSocket mode: streams silent 16kHz PCM turns (≤20s) over <code className="font-mono">gemini-4-live</code>, then polishes the final report on Stop via Gemini 4 Hydrogen (Free/Paid Google Key only).
+                                Augnito-style pure live transcription (no Hydrogen/Helium): streams 16kHz PCM over <code className="font-mono">gemini-transcribe-live-1</code> (<code className="font-mono">TEXT</code> only) with <code className="font-mono">gemini-decision-2</code> chatter filtering, saved <strong>macros</strong>, and <strong>add template id</strong> support.
                             </p>
                         )}
                     </div>
@@ -458,13 +459,14 @@ const LiveDictation: React.FC<LiveDictationProps> = ({
                         <span>Smart Voice Commands (Obeys & Strips Commands):</span>
                     </div>
                     <ul className="list-disc list-inside space-y-1.5 text-slate-700 dark:text-slate-300">
-                        <li><strong>"Next line"</strong> / <strong>"New finding"</strong>: Starts a new finding line (never dictates command words).</li>
-                        <li><strong>"Full stop"</strong> / <strong>"Period"</strong>, <strong>"Comma"</strong>, <strong>"Colon"</strong>: Inserts punctuation (. , :).</li>
-                        <li><strong>"Impression section"</strong> / <strong>"Start impression"</strong>: Starts uppercase IMPRESSION block.</li>
-                        <li><strong>"Delete last finding"</strong> / <strong>"Remove last line"</strong>: Erases the previous finding.</li>
-                        <li><strong>"Delete last word"</strong> / <strong>"Scratch that"</strong> / <strong>"Undo"</strong>: Undoes last spoken phrase.</li>
-                        <li><strong>"It is not [misheard], [corrected]"</strong>: Replaces text in place (e.g. <em>"It is not calories, calculus"</em>).</li>
-                        <li><strong>"Mark as bold"</strong>: Applies bold formatting.</li>
+                        <li><strong>"Next line"</strong> / <strong>"New finding"</strong> / <strong>"New paragraph"</strong>: Starts a new finding line (command words stripped).</li>
+                        <li><strong>"Full stop"</strong>, <strong>"Comma"</strong>, <strong>"Colon"</strong>, <strong>"Semicolon"</strong>, <strong>"Question mark"</strong>, <strong>"Open/Close bracket"</strong>: Inserts punctuation.</li>
+                        <li><strong>"Impression"</strong> / <strong>"Start impression"</strong>: Starts uppercase IMPRESSION block.</li>
+                        <li><strong>"Macro [name]"</strong> / <strong>"Insert macro [name]"</strong>: Inserts your saved macro text directly.</li>
+                        <li><strong>"Add template id [number / C1]"</strong>: Inserts built-in (1–300) or custom (C1+) template (adds as a separate report if findings already exist).</li>
+                        <li><strong>"Delete last finding"</strong> / <strong>"Delete last word"</strong> / <strong>"Scratch that"</strong>: Instant simple removal of the last line or word.</li>
+                        <li><strong>"Undo"</strong> / <strong>"Revert back"</strong> / <strong>"Clear all"</strong>: Reverts last addition/deletion or clears the report.</li>
+                        <li><strong>"Mark as bold"</strong>, <strong>"Status post"</strong> (S/p), <strong>"5 into 4 mm"</strong> (5 x 4 mm): Smart medical formatting.</li>
                     </ul>
                 </div>
 
@@ -483,7 +485,7 @@ const LiveDictation: React.FC<LiveDictationProps> = ({
         <ResultsDisplay
             isLive={true}
             onStopLive={handleStop}
-            liveStatus={formatLiveStatusForUser(status)}
+            liveStatus={interimTranscript ? `Listening: "${interimTranscript}"` : formatLiveStatusForUser(status)}
             liveError={error ? formatLiveStatusForUser(error) : null}
             liveRoutingNotice={liveRoutingNotice}
             audioLevel={audioLevel}

@@ -93,8 +93,9 @@ import {
   parseGemini4LiveServerMessage,
 } from '../services/gemini4LiveService';
 
-const EXPECTED_SEVEN_MODELS = [
+const EXPECTED_EIGHT_MODELS = [
   'gemini-4-hydrogen',
+  'gemini-helium',
   'gemini-3.8-flash',
   'gemini-robotics-er-2-preview',
   'gemini-3.6-flash',
@@ -190,15 +191,11 @@ test('exact 7-model invariant, Flex/Batch capability helpers, and 2-min INR cost
   );
   assert.equal(ROUTING_POLICY_LABELS.selected_only.optionLabel, 'Never Switch (Stay on Chosen Model Only)');
 
-  assert.equal(AVAILABLE_MODELS.length, 7);
-  assert.equal(LIVE_DICTATION_MODELS.length, 7);
+  assert.equal(AVAILABLE_MODELS.length, 8);
+  assert.deepEqual(LIVE_DICTATION_MODELS.map((m) => m.value), ['gemini-transcribe-live-1']);
   assert.deepEqual(
     AVAILABLE_MODELS.map((m) => m.value),
-    [...EXPECTED_SEVEN_MODELS]
-  );
-  assert.deepEqual(
-    LIVE_DICTATION_MODELS.map((m) => m.value),
-    [...EXPECTED_SEVEN_MODELS]
+    [...EXPECTED_EIGHT_MODELS]
   );
 
   // Legacy 3.1-pro migration
@@ -210,7 +207,8 @@ test('exact 7-model invariant, Flex/Batch capability helpers, and 2-min INR cost
   assert.equal(supportsFlexServiceTier('models/gemini-robotics-er-2-preview'), false);
   assert.equal(supportsFlexServiceTier('gemini-3.5-transcribe'), false);
   assert.equal(supportsFlexServiceTier('gemini-decision-1'), false);
-  for (const m of EXPECTED_SEVEN_MODELS) {
+  assert.equal(supportsFlexServiceTier('gemini-decision-2'), false);
+  for (const m of EXPECTED_EIGHT_MODELS) {
     if (m === 'gemini-robotics-er-2-preview') {
       assert.equal(supportsFlexServiceTier(m), false);
     } else {
@@ -220,9 +218,10 @@ test('exact 7-model invariant, Flex/Batch capability helpers, and 2-min INR cost
   }
   assert.equal(supportsBatchServiceTier('gemini-3.5-transcribe'), false);
   assert.equal(supportsBatchServiceTier('gemini-decision-1'), false);
+  assert.equal(supportsBatchServiceTier('gemini-decision-2'), false);
 
   // Cost estimator returns finite values and 50% off for flex/batch
-  for (const m of EXPECTED_SEVEN_MODELS) {
+  for (const m of EXPECTED_EIGHT_MODELS) {
     const freeCost = getEstimatedCostPer2MinInr(m, 'free');
     const stdCost = getEstimatedCostPer2MinInr(m, 'paid_standard');
     const flexCost = getEstimatedCostPer2MinInr(m, 'paid_flex');
@@ -987,7 +986,7 @@ test('upiGatewayService + geminiService: enforces OpenRouter-only preset, inline
       baseUrl: 'https://openrouter.ai/api/v1',
       apiKey: 'sk-or-123456',
     };
-    assert.equal(getUpiGatewaySupportedModels(openRouterConfig).length, 6);
+    assert.equal(getUpiGatewaySupportedModels(openRouterConfig).length, 7);
     assert.equal(isUpiGatewayModelSupported('gemini-robotics-er-2-preview', openRouterConfig), false);
     assert.equal(isUpiGatewayModelSupported('gemini-4-hydrogen', openRouterConfig), true);
     assert.equal(isUpiGatewayModelSupported('gemini-3.8-flash', openRouterConfig), true);
@@ -1254,7 +1253,8 @@ test('Gemini 4 Live Hybrid service: setup payload, tool parser, findings merger,
   const liveChain = getLiveModelFallbackChain('gemini-4-live', 'top_and_medium');
   assert.equal(liveChain[0], 'gemini-4-live');
   assert.equal(liveChain[1], 'gemini-4-hydrogen');
-  assert.equal(liveChain[2], 'gemini-3.8-flash');
+  assert.equal(liveChain[2], 'gemini-helium');
+  assert.equal(liveChain[3], 'gemini-3.8-flash');
 
   // PCM int16 base64 round-trip
   const pcm = new Int16Array([0, 1200, -1200, 32767, -32768]);

@@ -1,6 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { processAudio, resolveCustomInstructionsAndTemplate } from '../services/geminiService';
+import {
+  processAudio,
+  resolveCustomInstructionsAndTemplate,
+  preRankTemplateCandidates,
+  suggestTemplatesWithDecision2,
+} from '../services/geminiService';
+import {
+  GEMINI_TRANSCRIBE_LIVE_MODEL_ID,
+  applyAugnitoVoiceCommand,
+  buildTranscribeLiveSetupPayload,
+  classifyLiveUtteranceWithDecision2,
+} from '../services/transcribeLiveService';
 import {
   findBuiltinTemplates,
   detectAndExtractTemplate,
@@ -657,8 +668,8 @@ test('processAudio propagates winningModel when spoken template merge fails over
           { status: 200 }
         );
       }
-      // Stage-2 merge fails 503 on gemini-4-hydrogen and succeeds on gemini-3.8-flash
-      if (u.includes('gemini-4-hydrogen')) {
+      // Stage-2 merge fails 503 on gemini-4-hydrogen / gemini-helium and succeeds on gemini-3.8-flash
+      if (u.includes('gemini-4-hydrogen') || u.includes('gemini-helium')) {
         return new Response(JSON.stringify({ error: { message: 'busy' } }), { status: 503 });
       }
       if (u.includes('gemini-3.8-flash')) {
@@ -962,4 +973,195 @@ test('processAudio splits 2+ spoken template IDs without explicit merge into sep
     (globalThis as any).window = prevWindow;
     globalThis.fetch = prevFetch;
   }
+});
+
+test('Smart Ranked Template Suggester (gemini-decision-2 choice) ranks custom & built-in candidates without auto-overwriting', async () => {
+  const pool = [
+    {
+      isCustom: false,
+      templateObj: {
+        id: 'tpl_001',
+        name: 'CT Brain Plain',
+        description: 'Plain brain CT',
+        content: 'Cerebral parenchyma ventricles basal ganglia',
+        modality: 'CT',
+        lines: ['BOLD::Both cerebral hemispheres are normal.'],
+      },
+    },
+    {
+      isCustom: true,
+      templateObj: {
+        id: 'C1',
+        name: 'Custom Stroke CT Brain',
+        description: 'Custom template',
+        content: 'Acute infarct ASPECTS score hemisphere',
+        modality: 'CT',
+        lines: ['BOLD::No acute intracranial hemorrhage.'],
+      },
+    },
+    {
+      isCustom: false,
+      templateObj: {
+        id: 'tpl_020',
+        name: 'MRI Lumbar Spine',
+        description: 'Spine MRI',
+        content: 'Vertebral bodies intervertebral discs thecal sac',
+        modality: 'MRI',
+        lines: ['BOLD::Lumbar lordosis is maintained.'],
+      },
+    },
+  ];
+
+  const preRanked = preRankTemplateCandidates(
+    'CT Brain plain study shows acute hypodense infarct in the right MCA territory with mild mass effect.',
+    pool,
+    10
+  );
+  assert.equal(preRanked[0].templateObj.modality, 'CT');
+  assert.equal(preRanked[2].templateObj.id, 'tpl_020');
+
+  let capturedQuestion: any = null;
+  const suggestions = await suggestTemplatesWithDecision2(
+    [
+      'CT Brain plain study.',
+      'BOLD::Acute hypodense infarct in the right MCA territory.',
+      'IMPRESSION:###Acute right MCA infarct.',
+    ],
+    {
+      candidatePool: pool,
+      maxSuggestions: 3,
+      decisionCaller: async (_input, questions) => {
+        capturedQuestion = questions.best_template;
+        return {
+          answers: {
+            best_template: {
+              type: 'choice',
+              choice: 'c0',
+              confidence: 0.72,
+              probabilities: { c0: 0.72, c1: 0.24, c2: 0.04 },
+            },
+          },
+        };
+      },
+    }
+  );
+
+  assert.equal(capturedQuestion.type, 'choice');
+  assert.equal(suggestions.length, 3);
+  assert.equal(suggestions[0].rank, 1);
+  assert.equal(suggestions[0].probability, 0.72);
+  assert.equal(suggestions[1].rank, 2);
+  assert.equal(suggestions[2].rank, 3);
+  assert.ok(suggestions[0].probability > suggestions[1].probability);
+  assert.ok(suggestions[1].probability > suggestions[2].probability);
+});
+
+test('Augnito-style Gemini Transcribe Live 1 engine: TEXT-only setup, formatting, macro & template triggers, undo, chatter drop, no sentence-edit', async () => {
+  const setup = buildTranscribeLiveSetupPayload({ customPrompt: 'check suprasellar cistern' });
+  assert.equal(setup.model, `models/${GEMINI_TRANSCRIBE_LIVE_MODEL_ID}`);
+  assert.deepEqual(setup.generationConfig.responseModalities, ['TEXT']);
+  assert.ok(setup.inputAudioTranscription.customVocabulary.some((v: string) => /flair/i.test(v)));
+
+  // Inline formatting & split on "next line"
+  let state: string[] = [];
+  let undo: string[][] = [];
+  let res = applyAugnitoVoiceCommand(
+    state,
+    'liver is normal full stop next line spleen measures 10 into 5 cm full stop',
+    undo
+  );
+  state = res.findings;
+  undo = res.undoStack;
+  assert.deepEqual(state, ['Liver is normal.', 'Spleen measures 10 x 5 cm.']);
+
+  // Previous-sentence editing commands are intentionally disabled in Live Transcribe mode
+  const nonEdit = applyAugnitoVoiceCommand(state, 'change 10 x 5 cm to 11 x 6 cm', undo);
+  assert.equal(nonEdit.action, 'append');
+  assert.equal(state[1], 'Spleen measures 10 x 5 cm.');
+
+  // Delete last finding & undo restores it cleanly
+  res = applyAugnitoVoiceCommand(state, 'delete last finding', undo);
+  state = res.findings;
+  undo = res.undoStack;
+  assert.deepEqual(state, ['Liver is normal.']);
+
+  res = applyAugnitoVoiceCommand(state, 'undo', undo);
+  state = res.findings;
+  undo = res.undoStack;
+  assert.deepEqual(state, ['Liver is normal.', 'Spleen measures 10 x 5 cm.']);
+
+  // Delete last word
+  res = applyAugnitoVoiceCommand(state, 'delete last word', undo);
+  state = res.findings;
+  undo = res.undoStack;
+  assert.equal(state[1], 'Spleen measures 10 x 5');
+
+  // Spoken macro trigger expands saved macro lines directly
+  res = applyAugnitoVoiceCommand(state, 'macro normal gallbladder', undo, {
+    macroMatcher: (utt) =>
+      /normal gallbladder/i.test(utt)
+        ? {
+            matchedMacro: {
+              id: 'm1',
+              name: 'normal gallbladder',
+              text: 'BOLD::Gallbladder is well distended with normal wall thickness.',
+            },
+            expandedFindings: ['BOLD::Gallbladder is well distended with normal wall thickness.'],
+          }
+        : null,
+  });
+  state = res.findings;
+  undo = res.undoStack;
+  assert.equal(res.action, 'macro_cmd');
+  assert.equal(res.macroTriggeredName, 'normal gallbladder');
+  assert.equal(state[state.length - 1], 'BOLD::Gallbladder is well distended with normal wall thickness.');
+
+  // Spoken template command triggers lookup cleanly without polluting clinical text
+  res = applyAugnitoVoiceCommand(state, 'add template id 200', undo);
+  assert.equal(res.action, 'template_cmd');
+  assert.equal(res.templateIdTriggered, '200');
+  assert.deepEqual(res.findings, state);
+
+  // Lookup resolves built-in template 200 cleanly
+  const resolvedTpl = await findTemplateByIdOrNumber(res.templateIdTriggered!);
+  assert.ok(resolvedTpl && resolvedTpl.id === 'tpl_add_128');
+
+  // Decision-2 chatter classifier drops Tamil/ward chatter conservatively
+  const cls = await classifyLiveUtteranceWithDecision2(
+    'Anna ward la irundhu call pannunga',
+    state,
+    {
+      decisionCaller: async () => ({
+        answers: {
+          utterance_action: {
+            type: 'choice',
+            choice: 'ignore_chatter',
+            confidence: 0.97,
+            probabilities: { ignore_chatter: 0.97, append: 0.03 },
+          },
+        },
+      }),
+    }
+  );
+  assert.equal(cls.action, 'ignore_chatter');
+  assert.equal(cls.usedDecision2, true);
+  res = applyAugnitoVoiceCommand(state, 'Anna ward la irundhu call pannunga', undo, {
+    decisionAction: cls.action,
+    decisionConfidence: cls.confidence,
+  });
+  assert.equal(res.droppedAsChatter, true);
+  assert.deepEqual(res.findings, state);
+
+  // Fail-open safely on Decision-2 network error
+  const failOpen = await classifyLiveUtteranceWithDecision2(
+    'Gallbladder wall is normal',
+    state,
+    {
+      decisionCaller: async () => {
+        throw new Error('HTTP 429');
+      },
+    }
+  );
+  assert.equal(failOpen.action, 'append');
+  assert.equal(failOpen.usedDecision2, false);
 });

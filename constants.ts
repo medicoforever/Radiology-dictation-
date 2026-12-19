@@ -1,6 +1,6 @@
-export const DEFAULT_LIVE_MODEL = 'gemini-4-hydrogen';
-export const GEMINI_TRANSCRIBE_LIVE_MODEL = 'gemini-4-hydrogen';
-export const LIVE_DICTATION_MODEL = 'gemini-4-hydrogen';
+export const DEFAULT_LIVE_MODEL = 'gemini-transcribe-live-1';
+export const GEMINI_TRANSCRIBE_LIVE_MODEL = 'gemini-transcribe-live-1';
+export const LIVE_DICTATION_MODEL = 'gemini-transcribe-live-1';
 export const GEMINI_FLASH_LITE_MODEL = 'gemini-3.5-flash-lite';
 export const DEFAULT_SELECTED_MODEL = 'gemini-4-hydrogen';
 
@@ -53,6 +53,7 @@ export interface AIModelOption {
 
 export const FREE_TIER_TOP_MODELS: string[] = [
   'gemini-4-hydrogen',
+  'gemini-helium',
   'gemini-3.8-flash',
 ];
 
@@ -71,6 +72,7 @@ export const LIVE_DICTATION_CYCLE_ORDER = [...FREE_TIER_QUOTA_FALLBACK_ORDER];
 
 export const AVAILABLE_MODELS: AIModelOption[] = [
   { value: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', tier: 'top' },
+  { value: 'gemini-helium', label: 'Gemini Helium', tier: 'top' },
   { value: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', tier: 'top' },
   { value: 'gemini-robotics-er-2-preview', label: 'Gemini Robotics ER-2 Preview', tier: 'medium' },
   { value: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash', tier: 'medium', quotaBucket: 'gemini-3.6-flash' },
@@ -80,26 +82,22 @@ export const AVAILABLE_MODELS: AIModelOption[] = [
 ];
 
 export const LIVE_DICTATION_MODELS: AIModelOption[] = [
-  { value: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', tier: 'top' },
-  { value: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', tier: 'top' },
-  { value: 'gemini-robotics-er-2-preview', label: 'Gemini Robotics ER-2 Preview', tier: 'medium' },
-  { value: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash', tier: 'medium', quotaBucket: 'gemini-3.6-flash' },
-  { value: 'gemini-3-flash-preview', label: 'Gemini 3 Flash Preview', tier: 'medium' },
-  { value: 'gemini-3.5-flash', label: 'Gemini 3.5 Flash', tier: 'medium', quotaBucket: 'gemini-3.6-flash' },
-  { value: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', tier: 'low' },
+  { value: 'gemini-transcribe-live-1', label: 'Gemini Transcribe Live 1 (Augnito-Style)', tier: 'top' },
 ];
 
 export function getModelDisplayLabel(modelId: string): string {
   const clean = (modelId || '').replace(/^models\//, '').trim();
   if (!clean) return 'Selected Model';
   if (clean === 'gemini-4-live') return 'Gemini 4 Live';
+  if (clean === 'gemini-transcribe-live-1') return 'Gemini Transcribe Live 1';
+  if (clean === 'gemini-4-helium') return 'Gemini Helium';
   const match = AVAILABLE_MODELS.find((m) => m.value === clean);
   if (match) return match.label;
   if (clean === 'gemini-3.7-flash') return 'Gemini 3.7 Flash';
   if (clean === 'gemini-3.5-transcribe' || clean === 'gemini-3.5-transcribe-live') {
     return 'Gemini 4 Hydrogen';
   }
-  if (clean === 'gemini-decision-1') return 'Clinical Quality Check';
+  if (clean === 'gemini-decision-1' || clean === 'gemini-decision-2') return 'Clinical Quality Check';
   return clean;
 }
 
@@ -112,6 +110,7 @@ export function resolveQuotaPoolModel(model?: string): string {
   const clean = model.replace(/^models\//, '').trim();
   if (clean === 'gemini-3.7-flash') return 'gemini-3.8-flash';
   if (clean === 'gemini-3.5-flash') return 'gemini-3.6-flash';
+  if (clean === 'gemini-4-helium') return 'gemini-helium';
   if (clean === 'gemini-embedding-2-preview') return 'gemini-embedding-2';
   return clean || 'default';
 }
@@ -202,7 +201,7 @@ export function getOptimalThinkingLevel(
 ): ThinkingLevel {
   const clean = (model || '').replace(/^models\//, '').trim();
 
-  if (clean === 'gemini-4-hydrogen') {
+  if (clean === 'gemini-4-hydrogen' || clean === 'gemini-helium' || clean === 'gemini-4-helium') {
     return taskType === 'reasoning' ? 'medium' : 'low';
   }
   if (
@@ -243,6 +242,7 @@ export function getOptimalTemperature(
 
 const FLEX_SUPPORTED_MODELS = new Set([
   'gemini-4-hydrogen',
+  'gemini-helium',
   'gemini-3.8-flash',
   'gemini-3.7-flash',
   'gemini-3.6-flash',
@@ -253,6 +253,7 @@ const FLEX_SUPPORTED_MODELS = new Set([
 
 const BATCH_SUPPORTED_MODELS = new Set([
   'gemini-4-hydrogen',
+  'gemini-helium',
   'gemini-3.8-flash',
   'gemini-3.7-flash',
   'gemini-robotics-er-2-preview',
@@ -318,6 +319,8 @@ interface ModelTokenPricingUsdPer1M {
 // Rates verified from Google Gemini API pricing (2026-11-28), converted at ~₹93/USD + 18% GST.
 const MODEL_USD_PRICING_PER_1M: Record<string, ModelTokenPricingUsdPer1M> = {
   'gemini-4-hydrogen': { textIn: 1.50, audioIn: 1.50, out: 7.50, upiGatewayMultiplier: 1.05, supportedOnGateways: true },
+  'gemini-helium': { textIn: 1.50, audioIn: 1.50, out: 7.50, upiGatewayMultiplier: 1.05, supportedOnGateways: true },
+  'gemini-transcribe-live-1': { textIn: 0.75, audioIn: 1.50, out: 2.50, supportedOnGateways: false },
   'gemini-3.8-flash': { textIn: 0.75, audioIn: 0.75, out: 3.75, upiGatewayMultiplier: 1.155, supportedOnGateways: true },
   'gemini-4-live': { textIn: 0.75, audioIn: 3.00, out: 4.50, supportedOnGateways: false },
   'gemini-3.7-flash': { textIn: 0.75, audioIn: 0.75, out: 3.75, upiGatewayMultiplier: 1.155, supportedOnGateways: true },

@@ -381,7 +381,7 @@ test('Decision-1 gating logic: threshold, short skip, batching, 100%-drop guard,
     { window: sevenWindows[0], wavBase64: 'QUJD' },
     { window: sevenWindows[1], wavBase64: 'REVG' },
   ]);
-  assert.equal(payload.model, 'gemini-decision-1');
+  assert.equal(payload.model, 'gemini-decision-2');
   assert.equal(payload.questions.seg_1.type, 'noul');
   assert.equal(payload.questions.seg_2.type, 'noul');
   assert.ok(payload.input.some((item) => item.type === 'text' && item.text === '[Segment 1]\n'));
@@ -769,10 +769,11 @@ test('filterAudioInputsForModel combines multi-audio inputs and downloads origin
   }
 });
 
-test('AVAILABLE_MODELS and LIVE_DICTATION_MODELS expose exact 7 selectable models in order (no 3.1-pro)', () => {
+test('AVAILABLE_MODELS exposes exact 8 selectable models (including gemini-helium) and LIVE_DICTATION_MODELS uses only gemini-transcribe-live-1', () => {
   assert.equal(DEFAULT_SELECTED_MODEL, 'gemini-4-hydrogen');
   const expectedOrder = [
     'gemini-4-hydrogen',
+    'gemini-helium',
     'gemini-3.8-flash',
     'gemini-robotics-er-2-preview',
     'gemini-3.6-flash',
@@ -780,10 +781,9 @@ test('AVAILABLE_MODELS and LIVE_DICTATION_MODELS expose exact 7 selectable model
     'gemini-3.5-flash',
     'gemini-3.5-flash-lite',
   ];
-  assert.equal(AVAILABLE_MODELS.length, 7);
-  assert.equal(LIVE_DICTATION_MODELS.length, 7);
+  assert.equal(AVAILABLE_MODELS.length, 8);
   assert.deepEqual(AVAILABLE_MODELS.map((m) => m.value), expectedOrder);
-  assert.deepEqual(LIVE_DICTATION_MODELS.map((m) => m.value), expectedOrder);
+  assert.deepEqual(LIVE_DICTATION_MODELS.map((m) => m.value), ['gemini-transcribe-live-1']);
   assert.equal(
     AVAILABLE_MODELS.some((m) => m.value === 'gemini-3.1-pro-preview' || m.label === 'Gemini 3.1 Pro Preview'),
     false
@@ -804,21 +804,25 @@ test('AVAILABLE_MODELS and LIVE_DICTATION_MODELS expose exact 7 selectable model
 
   assert.equal(AVAILABLE_MODELS[0].label, 'Gemini 4 Hydrogen');
   assert.equal(AVAILABLE_MODELS[0].tier, 'top');
-  assert.equal(AVAILABLE_MODELS[1].label, 'Gemini 3.8 Flash');
+  assert.equal(AVAILABLE_MODELS[1].label, 'Gemini Helium');
   assert.equal(AVAILABLE_MODELS[1].tier, 'top');
-  assert.equal(AVAILABLE_MODELS[2].label, 'Gemini Robotics ER-2 Preview');
-  assert.equal(AVAILABLE_MODELS[2].tier, 'medium');
-  assert.equal(AVAILABLE_MODELS[3].label, 'Gemini 3.6 Flash');
-  assert.equal(AVAILABLE_MODELS[3].quotaBucket, 'gemini-3.6-flash');
-  assert.equal(AVAILABLE_MODELS[4].label, 'Gemini 3 Flash Preview');
-  assert.equal(AVAILABLE_MODELS[5].quotaBucket, 'gemini-3.6-flash');
-  assert.equal(AVAILABLE_MODELS[6].label, 'Gemini 3.5 Flash Lite');
-  assert.equal(AVAILABLE_MODELS[6].tier, 'low');
+  assert.equal(AVAILABLE_MODELS[2].label, 'Gemini 3.8 Flash');
+  assert.equal(AVAILABLE_MODELS[2].tier, 'top');
+  assert.equal(AVAILABLE_MODELS[3].label, 'Gemini Robotics ER-2 Preview');
+  assert.equal(AVAILABLE_MODELS[3].tier, 'medium');
+  assert.equal(AVAILABLE_MODELS[4].label, 'Gemini 3.6 Flash');
+  assert.equal(AVAILABLE_MODELS[4].quotaBucket, 'gemini-3.6-flash');
+  assert.equal(AVAILABLE_MODELS[5].label, 'Gemini 3 Flash Preview');
+  assert.equal(AVAILABLE_MODELS[6].quotaBucket, 'gemini-3.6-flash');
+  assert.equal(AVAILABLE_MODELS[7].label, 'Gemini 3.5 Flash Lite');
+  assert.equal(AVAILABLE_MODELS[7].tier, 'low');
   for (const m of AVAILABLE_MODELS) {
     assert.equal('paidOnly' in m, false);
   }
   assert.equal(getModelDisplayLabel('gemini-3-flash-preview'), 'Gemini 3 Flash Preview');
   assert.equal(getModelDisplayLabel('gemini-4-hydrogen'), 'Gemini 4 Hydrogen');
+  assert.equal(getModelDisplayLabel('gemini-helium'), 'Gemini Helium');
+  assert.equal(getModelDisplayLabel('gemini-transcribe-live-1'), 'Gemini Transcribe Live 1');
   assert.equal(getModelDisplayLabel('gemini-4-live'), 'Gemini 4 Live');
 });
 
@@ -1177,6 +1181,9 @@ test('key-count-aware 503 caps: 1 try for <=2 keys, 2 tries for >=3 keys (failFa
         singleKeyHydrogenTries++;
         return new Response(JSON.stringify({ error: { message: '503 busy' } }), { status: 503 });
       }
+      if (String(url).includes('gemini-helium')) {
+        return new Response(JSON.stringify({ error: { message: '503 busy' } }), { status: 503 });
+      }
       if (String(url).includes('gemini-3.8-flash')) {
         fallback38Tries++;
         return new Response(
@@ -1226,6 +1233,7 @@ test('tiered fallback chains dedup aliases, exclude flash-lite & 3.1-pro everywh
   const fullChain = getFreeTierModelFallbackChain('gemini-4-hydrogen', 'top_and_medium');
   assert.deepEqual(fullChain, [
     'gemini-4-hydrogen',
+    'gemini-helium',
     'gemini-3.8-flash',
     'gemini-robotics-er-2-preview',
     'gemini-3.6-flash',
@@ -1258,7 +1266,7 @@ test('tiered fallback chains dedup aliases, exclude flash-lite & 3.1-pro everywh
   // top_only excludes Medium and Low models
   assert.deepEqual(
     getFreeTierModelFallbackChain('gemini-4-hydrogen', 'top_only'),
-    ['gemini-4-hydrogen', 'gemini-3.8-flash']
+    ['gemini-4-hydrogen', 'gemini-helium', 'gemini-3.8-flash']
   );
 
   // selected_only returns strictly the selected model
@@ -1772,6 +1780,12 @@ test('Daily RPD ledger stores fingerprints safely, fast-skips blocked models wit
           { status: 403 }
         );
       }
+      if (u.includes('gemini-helium')) {
+        return new Response(
+          JSON.stringify({ error: { status: 'RESOURCE_EXHAUSTED', message: 'Daily quota exceeded' } }),
+          { status: 403 }
+        );
+      }
       if (u.includes('gemini-3.8-flash')) {
         flash38Calls++;
         return new Response(
@@ -1796,7 +1810,7 @@ test('Daily RPD ledger stores fingerprints safely, fast-skips blocked models wit
     assert.equal(rawLedger.includes(key2), false);
     assert.ok(rawLedger.includes(getApiKeyFingerprint(key1)));
     assert.ok(rawLedger.includes(getApiKeyFingerprint(key2)));
-    assert.equal(getDailyQuotaLedger().length, 2);
+    assert.equal(getDailyQuotaLedger().length, 4);
     assert.equal(getOverloadedModelStates().length, 0);
     assert.equal(getModelDailyQuotaBlockStatus('gemini-4-hydrogen').allKeysBlocked, true);
     assert.equal(events.some((e) => e?.type === DAILY_QUOTA_UPDATED_EVENT), true);
@@ -1804,7 +1818,7 @@ test('Daily RPD ledger stores fingerprints safely, fast-skips blocked models wit
     // Adding a backup key preserves existing daily ledger entries!
     const key3 = 'AIzaSyDailyQuotaTestKey0003';
     setUserApiKeys([key1, key2, key3]);
-    assert.equal(getDailyQuotaLedger().length, 2);
+    assert.equal(getDailyQuotaLedger().length, 4);
     const afterAddCandidates = getCandidateKeysForOperation('gemini-4-hydrogen');
     assert.deepEqual(afterAddCandidates.candidateKeys, [key3]);
     assert.equal(afterAddCandidates.dailyBlockedCount, 2);
@@ -1944,8 +1958,9 @@ test('onRoutingUpdate emits live transitions, deduplicates consecutive pre-skips
     lockBuiltinKeys();
     setUserApiKeys(['AIzaSyRoutingTestKey0001']);
 
-    // 1) Consecutive paused [gemini-4-hydrogen, gemini-3.8-flash] -> jumps once to gemini-robotics-er-2-preview
+    // 1) Consecutive paused [gemini-4-hydrogen, gemini-helium, gemini-3.8-flash] -> jumps once to gemini-robotics-er-2-preview
     markModelTemporarilyUnavailable('gemini-4-hydrogen');
+    markModelTemporarilyUnavailable('gemini-helium');
     markModelTemporarilyUnavailable('gemini-3.8-flash');
 
     const updates: RoutingProgressUpdate[] = [];
@@ -2015,6 +2030,12 @@ test('onRoutingUpdate emits live transitions, deduplicates consecutive pre-skips
       const u = String(url);
       if (u.includes('gemini-4-hydrogen')) {
         return new Response(JSON.stringify({ error: { message: 'busy' } }), { status: 503 });
+      }
+      if (u.includes('gemini-helium')) {
+        return new Response(
+          JSON.stringify({ error: { status: 'RESOURCE_EXHAUSTED', message: 'Daily quota exceeded' } }),
+          { status: 403 }
+        );
       }
       if (u.includes('gemini-3.8-flash')) {
         return new Response(

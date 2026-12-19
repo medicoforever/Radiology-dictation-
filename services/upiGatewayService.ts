@@ -128,6 +128,7 @@ export const UPI_GATEWAY_PRESETS: Record<UpiGatewayProviderId, UpiGatewayPreset>
       'OpenRouter (UPI) supports voice dictation up to 14.5 MB per recording on 6/7 models (excludes Robotics ER-2 Preview, PDF/video uploads, and Google 50% Flex/Batch). Keep Silence Trim ON for longer cases.',
     supportedModels: {
       'gemini-4-hydrogen': 'google/gemini-4-hydrogen',
+      'gemini-helium': 'google/gemini-helium',
       'gemini-3.8-flash': 'google/gemini-3.8-flash',
       'gemini-3.6-flash': 'google/gemini-3.6-flash',
       'gemini-3-flash-preview': 'google/gemini-3-flash-preview',

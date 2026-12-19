@@ -76,7 +76,7 @@ import {
   isUpiGatewayConfiguredAndActive,
   isUpiGatewayModelSupported,
 } from "./upiGatewayService";
-import { findTemplateByIdOrNumber } from "./templateStorage";
+import { findTemplateByIdOrNumber, getTemplateDisplayId, getUserTemplates, UserTemplate } from "./templateStorage";
 import { buildCombinedTemplateBundle, extractTemplateTagIds, mergeTemplateImages, DocxTemplateData as BundleDocxTemplateData } from "./upcomingTemplateService";
 import {
   CustomDocxInput,
@@ -252,6 +252,7 @@ export function resolveApiTargetModel(model?: string): string {
     clean === 'gemini-3.1-pro-preview' ||
     clean === 'gemini-3.5-transcribe' ||
     clean === 'gemini-3.5-transcribe-live' ||
+    clean === 'gemini-transcribe-live-1' ||
     clean === 'gemini-4-live'
   ) {
     return DEFAULT_SELECTED_MODEL;
@@ -4580,9 +4581,9 @@ export const identifyPotentialErrors = async (
     }
 };
 
-// --- Gemini Decision 1 Multi-Rule Clinical QA, Critical Findings Alert & Completeness Check ---
+// --- Gemini Decision 2 Multi-Rule Clinical QA, Critical Findings Alert & Completeness Check ---
 
-export const GEMINI_DECISION_MODEL = 'gemini-decision-1';
+export const GEMINI_DECISION_MODEL = 'gemini-decision-2';
 export const QA_NOUL_THRESHOLD = 0.70;
 
 export type ClinicalQaRuleId =
@@ -4706,7 +4707,7 @@ function getArgMaxLevelIndex(probabilities?: Record<string, number>): number {
   return bestIdx;
 }
 
-async function callDecisionsApi(
+export async function callDecisionsApi(
   input: string,
   questions: Record<string, any>,
   abortSignal?: AbortSignal
@@ -4751,7 +4752,7 @@ async function callDecisionsApi(
 }
 
 /**
- * Evaluates a completed radiology report in a single zero-output-token pass via Gemini Decision 1.
+ * Evaluates a completed radiology report in a single zero-output-token pass via Gemini Decision 2.
  */
 export async function evaluateClinicalQaDecisions(
   findings: string[],
@@ -4914,8 +4915,288 @@ export async function evaluateClinicalQaDecisions(
   return { assessment, impressionIndex };
 }
 
+export interface RankedTemplateSuggestion {
+  rank: number;
+  id: string;
+  displayId: string;
+  name: string;
+  modality: string;
+  probability: number;
+  isCustom: boolean;
+  templateObj: ReportTemplate;
+}
+
+const TEMPLATE_SUGGESTER_STOPWORDS = new Set([
+  'the', 'and', 'for', 'with', 'without', 'from', 'that', 'this', 'are', 'was', 'were',
+  'noted', 'seen', 'normal', 'mild', 'moderate', 'severe', 'right', 'left', 'bilateral',
+  'size', 'shape', 'outline', 'visualized', 'appears', 'appearance', 'unremarkable',
+  'significant', 'evidence', 'changes', 'study', 'scan', 'report', 'clinical', 'profile',
+  'impression', 'findings', 'template', 'plain', 'contrast', 'history', 'acute', 'chronic',
+  'no', 'not', 'is', 'in', 'of', 'to', 'on', 'at', 'by', 'or', 'as', 'an',
+]);
+
+function detectStudyModalityHints(text: string): Set<string> {
+  const lower = text.toLowerCase();
+  const hints = new Set<string>();
+  if (/\b(ct|ncct|cect|hrct|ctpa|kub|computed tomography)\b/.test(lower)) hints.add('CT');
+  if (/\b(mri|mrcp|mra|mrv|magnetic resonance|t1w|t2w|flair|dwi|adc)\b/.test(lower)) hints.add('MRI');
+  if (/\b(usg|ultrasound|sonograph|doppler|transvaginal|tvs|nt scan|anomaly scan)\b/.test(lower)) hints.add('USG');
+  if (/\b(x-?ray|radiograph|cxr|kub x|pa view|ap view)\b/.test(lower)) hints.add('XRAY');
+  if (/\b(mammogram|mammography|birads|bi-rads)\b/.test(lower)) hints.add('MAMMO');
+  if (/\b(pet|pet-ct|fdg)\b/.test(lower)) hints.add('PET');
+  return hints;
+}
+
+function normalizeTemplateModality(tpl: { modality?: string; category?: string; name?: string }): string {
+  const raw = `${tpl.modality || ''} ${tpl.category || ''} ${tpl.name || ''}`.toUpperCase();
+  if (/\b(PET)\b/.test(raw)) return 'PET';
+  if (/\b(MAMMO|BI-?RADS)\b/.test(raw)) return 'MAMMO';
+  if (/\b(MRI|MRCP|MRA|MRV|\bMR\b)\b/.test(raw)) return 'MRI';
+  if (/\b(CT|NCCT|CECT|HRCT|CTPA)\b/.test(raw)) return 'CT';
+  if (/\b(USG|ULTRASOUND|DOPPLER|SONO|OBSTETRIC|ANTENATAL|NT\s*SCAN)\b/.test(raw)) return 'USG';
+  if (/\b(X-?RAY|RADIOGRAPH|CXR|OPG)\b/.test(raw)) return 'XRAY';
+  return (tpl.modality || tpl.category || 'GENERAL').toString().trim().toUpperCase();
+}
+
+function tokenizeClinicalText(text: string): Set<string> {
+  const tokens = new Set<string>();
+  const matches = text.toLowerCase().match(/[a-z][a-z0-9]{2,}/g) || [];
+  for (const m of matches) {
+    if (TEMPLATE_SUGGESTER_STOPWORDS.has(m)) continue;
+    tokens.add(m);
+  }
+  return tokens;
+}
+
 /**
- * Automatic Error Finding powered by Gemini Decision 1 single-pass QA battery.
+ * Fast local pre-ranker narrowing 300+ built-in + custom templates to top N candidates
+ * before sending a single zero-output-token `choice` call to `gemini-decision-2`.
+ */
+export function preRankTemplateCandidates(
+  reportText: string,
+  templates: Array<{ templateObj: ReportTemplate; isCustom: boolean }>,
+  limit: number = 24
+): Array<{ templateObj: ReportTemplate; isCustom: boolean; localScore: number }> {
+  const cleanText = (reportText || '').trim();
+  if (!cleanText || templates.length === 0) return [];
+
+  const modalityHints = detectStudyModalityHints(cleanText);
+  const reportTokens = tokenizeClinicalText(cleanText);
+  const lowerText = cleanText.toLowerCase();
+
+  const regionAliases: Array<[RegExp, string[]]> = [
+    [/\b(brain|cerebral|ventricle|sella|pituitary|cortex|basal ganglia|pons|cerebell|subdural|epidural|infarct|hemorrhage|stroke|glioma)\b/, ['brain', 'head', 'skull', 'stroke', 'angio']],
+    [/\b(lung|pleura|bronch|consolidation|ground[- ]glass|nodule|mediastin|trachea|chest|thorax|pulmonary|hilar|embolism)\b/, ['chest', 'thorax', 'hrct', 'pulmonary', 'ctpa', 'lung']],
+    [/\b(liver|hepatic|gallbladder|cholecyst|biliary|pancreas|spleen|renal|kidney|ureter|bladder|prostate|bowel|appendix|abdomen|pelvis|ovary|uterus|ascites|hemoperitoneum)\b/, ['abdomen', 'pelvis', 'kub', 'whole', 'liver', 'mrcp', 'gynec']],
+    [/\b(cervical|thoracic|dorsal|lumbar|sacral|disc|spondyl|vertebral|foramen|cauda|thecal|spine|cord)\b/, ['spine', 'cervical', 'lumbar', 'dorsal', 'lumbosacral']],
+    [/\b(wrist|scaphoid|carpal|trapezium|pisiform|hand|radius|ulna|elbow|shoulder|rotator|knee|meniscus|acl|pcl|ankle|hip|femur|tibia|foot|extremity|joint|fracture)\b/, ['wrist', 'hand', 'knee', 'shoulder', 'ankle', 'hip', 'elbow', 'foot', 'extremity', 'msk', 'joint']],
+    [/\b(sinus|maxillary|ethmoid|sphenoid|frontal|turbinate|septum|pns|mastoid|tympanic|cochlea|temporal|orbit|optic)\b/, ['pns', 'sinus', 'temporal', 'orbit', 'neck', 'ent']],
+    [/\b(thyroid|parotid|submandibular|larynx|pharynx|lymph node|neck|carotid)\b/, ['neck', 'thyroid', 'carotid', 'doppler']],
+    [/\b(fetus|fetal|placenta|amniotic|gestational|bpd|hc|fl|ac|crl|nt|obstetric|pregnancy)\b/, ['obstetric', 'pregnancy', 'anomaly', 'growth', 'dating', 'nt']],
+  ];
+  const expandedAliases = new Set<string>();
+  for (const [re, words] of regionAliases) {
+    if (re.test(lowerText)) {
+      for (const w of words) expandedAliases.add(w);
+    }
+  }
+
+  const scored = templates.map((entry) => {
+    const t = entry.templateObj;
+    const tMod = normalizeTemplateModality(t);
+    const titleLower = `${t.name || ''} ${t.category || ''}`.toLowerCase();
+    const titleTokens = tokenizeClinicalText(titleLower);
+    const bodyText = (Array.isArray(t.lines) ? t.lines.join(' ') : t.content || '').slice(0, 1200).toLowerCase();
+
+    let score = entry.isCustom ? 0.4 : 0;
+
+    if (modalityHints.size > 0) {
+      if (modalityHints.has(tMod)) {
+        score += 6;
+      } else if (tMod !== 'GENERAL') {
+        score -= 2.5;
+      }
+    }
+
+    let titleHits = 0;
+    for (const tok of titleTokens) {
+      if (reportTokens.has(tok)) {
+        score += 4;
+        titleHits += 1;
+      } else if (expandedAliases.has(tok)) {
+        score += 2.5;
+        titleHits += 1;
+      }
+    }
+
+    let bodyHits = 0;
+    for (const tok of reportTokens) {
+      if (tok.length >= 4 && bodyText.includes(tok)) {
+        bodyHits += 1;
+        if (bodyHits >= 10) break;
+      }
+    }
+    score += Math.min(6, bodyHits * 0.6);
+
+    if (titleHits > 0 && (t.name || '').length <= 36) score += 0.3;
+
+    return { ...entry, localScore: score };
+  });
+
+  scored.sort((a, b) => b.localScore - a.localScore);
+  return scored.slice(0, Math.max(2, Math.min(limit, 50)));
+}
+
+function userTemplateToReportTemplate(tpl: UserTemplate): ReportTemplate {
+  const textContent = tpl.text || tpl.docxFile?.extractedText || (tpl.lines || []).join('\n') || '';
+  return {
+    id: tpl.templateId || tpl.id,
+    name: tpl.name,
+    description: 'Custom Saved Template',
+    content: textContent,
+    modality: tpl.modality || 'CUSTOM',
+    category: tpl.category || 'Custom',
+    lines: tpl.lines && tpl.lines.length > 0 ? tpl.lines : textContent.split('\n').filter(Boolean),
+    fileName: tpl.docxFile?.name,
+    docxBase64: tpl.docxFile?.data,
+    skillPrompt: tpl.skillPrompt,
+  };
+}
+
+/**
+ * Pure parser for `gemini-decision-2` `choice` template suggestion output.
+ */
+export function parseTemplateSuggestionDecisionResponse(
+  decisionData: any,
+  keyToCandidate: Record<string, { templateObj: ReportTemplate; isCustom: boolean }>,
+  maxSuggestions: number = 4
+): RankedTemplateSuggestion[] {
+  const answer = decisionData?.decisions?.best_template || decisionData?.answers?.best_template;
+  const probs: Record<string, number> =
+    answer && typeof answer.probabilities === 'object' && answer.probabilities
+      ? answer.probabilities
+      : {};
+
+  const ranked = Object.entries(probs)
+    .filter(([k, p]) => keyToCandidate[k] && typeof p === 'number' && p > 0)
+    .map(([k, probability]) => ({
+      entry: keyToCandidate[k],
+      probability,
+    }))
+    .sort((a, b) => b.probability - a.probability);
+
+  if (ranked.length === 0) {
+    const chosenKey = typeof answer?.choice === 'string' ? answer.choice : '';
+    if (chosenKey && keyToCandidate[chosenKey]) {
+      ranked.push({
+        entry: keyToCandidate[chosenKey],
+        probability: typeof answer?.confidence === 'number' ? answer.confidence : 0.5,
+      });
+    }
+  }
+
+  const filtered = ranked.filter((item, idx) =>
+    idx === 0 ? item.probability >= 0.08 : item.probability >= 0.03
+  );
+
+  return filtered.slice(0, Math.max(1, maxSuggestions)).map((item, idx) => {
+    const t = item.entry.templateObj;
+    const displayId = getTemplateDisplayId({
+      id: t.id,
+      templateId: item.entry.isCustom ? t.id : undefined,
+      isBuiltIn: !item.entry.isCustom,
+    });
+    return {
+      rank: idx + 1,
+      id: t.id || t.name,
+      displayId: displayId || t.id || `${idx + 1}`,
+      name: t.name,
+      modality: normalizeTemplateModality(t),
+      probability: item.probability,
+      isCustom: item.entry.isCustom,
+      templateObj: t,
+    };
+  });
+}
+
+/**
+ * Smart Ranked Template Suggester powered by `gemini-decision-2` (`choice`, clickable only).
+ * Never auto-overwrites reports and never touches Custom Instructions.
+ */
+export async function suggestTemplatesWithDecision2(
+  findings: string[],
+  options?: {
+    candidatePool?: Array<{ templateObj: ReportTemplate; isCustom: boolean }>;
+    maxSuggestions?: number;
+    abortSignal?: AbortSignal;
+    decisionCaller?: (input: string, questions: Record<string, any>, abortSignal?: AbortSignal) => Promise<any>;
+  }
+): Promise<RankedTemplateSuggestion[]> {
+  if (!findings || findings.length === 0 || isPlaceholderReport(findings)) {
+    return [];
+  }
+  const reportText = findings
+    .map((f) => String(f || '').replace(/^BOLD::\s*/i, '').replace(/###/g, ' ').trim())
+    .filter(Boolean)
+    .join('\n')
+    .slice(0, 4500);
+
+  if (reportText.length < 20) {
+    return [];
+  }
+
+  let pool = options?.candidatePool;
+  if (!pool) {
+    const builtinPool = REPORT_TEMPLATES.map((templateObj) => ({ templateObj, isCustom: false }));
+    let customPool: Array<{ templateObj: ReportTemplate; isCustom: boolean }> = [];
+    try {
+      const userTpls = await getUserTemplates();
+      customPool = userTpls.map((u) => ({
+        templateObj: userTemplateToReportTemplate(u),
+        isCustom: true,
+      }));
+    } catch {
+      customPool = [];
+    }
+    pool = [...customPool, ...builtinPool];
+  }
+
+  const topCandidates = preRankTemplateCandidates(reportText, pool, 24);
+  if (topCandidates.length < 2) {
+    return [];
+  }
+
+  const criteria: Record<string, string> = {};
+  const keyToCandidate: Record<string, { templateObj: ReportTemplate; isCustom: boolean }> = {};
+  topCandidates.forEach((cand, idx) => {
+    const key = `c${idx}`;
+    const t = cand.templateObj;
+    const mod = normalizeTemplateModality(t);
+    const cueRaw = (Array.isArray(t.lines) ? t.lines.slice(0, 4).join('; ') : (t.content || ''))
+      .replace(/BOLD::|###|\s+/g, ' ')
+      .trim()
+      .slice(0, 90);
+    const tag = cand.isCustom ? 'Custom' : 'Built-in';
+    criteria[key] = `${t.name} [${mod}, ${tag}]${cueRaw ? ` — ${cueRaw}` : ''}`;
+    keyToCandidate[key] = { templateObj: t, isCustom: cand.isCustom };
+  });
+
+  const questions = {
+    best_template: {
+      type: 'choice',
+      instructions:
+        'Which radiology report template best matches the imaging modality and anatomical region/organs described in this free-form radiology dictation? Rank accurately using anatomical coverage and modality cues.',
+      criteria,
+    },
+  };
+
+  const caller = options?.decisionCaller || callDecisionsApi;
+  const data = await caller(reportText, questions, options?.abortSignal);
+  return parseTemplateSuggestionDecisionResponse(data, keyToCandidate, options?.maxSuggestions ?? 4);
+}
+
+/**
+ * Automatic Error Finding powered by Gemini Decision 2 single-pass QA battery.
  * Runs 6 calibrated checks at 0 output tokens and invokes `identifyPotentialErrors`
  * ONLY when any error rule crosses the calibrated probability threshold (>= 0.70).
  */
@@ -5000,7 +5281,7 @@ export const runClinicalQaErrorCheck = async (
     if (err?.name === 'AbortError' || abortSignal?.aborted) {
       throw err;
     }
-    console.warn('[Clinical QA] gemini-decision-1 check failed, falling back to identifyPotentialErrors on Flash-Lite:', err);
+    console.warn('[Clinical QA] gemini-decision-2 check failed, falling back to identifyPotentialErrors on Flash-Lite:', err);
     const fallbackErrors = await identifyPotentialErrors(findings, GEMINI_FLASH_LITE_MODEL, {
       abortSignal,
       skipCrossModelFallback: true,

@@ -15,7 +15,7 @@ import { executeWithApiKeyFailover } from './apiKeyService';
 import { mergeMultipleAudioBlobs, triggerAudioDownload } from './audioMerger';
 
 export const EXPERIMENTAL_AUDIO_FILTER_KEY = 'radiologyExperimentalAudioFilter';
-export const PREFILTER_DECISION_MODEL = 'gemini-decision-1';
+export const PREFILTER_DECISION_MODEL = 'gemini-decision-2';
 
 const DECISIONS_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/decisions';
 const DECISION_MAX_SEGMENTS_PER_BATCH = 6;

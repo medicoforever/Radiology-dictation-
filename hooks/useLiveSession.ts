@@ -16,6 +16,12 @@ import {
   Gemini4LiveSession,
   mergeGemini4LiveTurnFindings,
 } from '../services/gemini4LiveService';
+import {
+  GEMINI_TRANSCRIBE_LIVE_MODEL_ID,
+  GeminiTranscribeLiveSession,
+  applyAugnitoVoiceCommand,
+  classifyLiveUtteranceWithDecision2,
+} from '../services/transcribeLiveService';
 
 export const LIVE_CHUNK_MIN_SPEECH_SEC = 3.0;
 export const LIVE_CHUNK_SILENCE_MS = 900;
@@ -26,6 +32,7 @@ import {
   clearSessionAudioCache,
 } from '../services/audioCacheService';
 import { expandMacrosInFindings } from '../services/macroDictionaryService';
+import { findTemplateByIdOrNumber } from '../services/templateStorage';
 
 interface LiveHistorySnapshot {
   findings: string[];
@@ -240,6 +247,7 @@ export const useLiveSession = () => {
   const [isSessionActive, setIsSessionActive] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
   const [audioLevel, setAudioLevel] = useState<number>(0);
+  const [interimTranscript, setInterimTranscript] = useState<string>('');
 
   const audioContextRef = useRef<AudioContext | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
@@ -270,9 +278,12 @@ export const useLiveSession = () => {
   const customImagesRef = useRef<Array<{ data: string; mimeType: string }> | null>(null);
   const customDocxRef = useRef<CustomDocxInput>(null);
 
-  // Gemini 4 Live WebSocket Hybrid engine state
-  const liveEngineModeRef = useRef<'rest_chunks' | 'gemini4_live_ws'>('rest_chunks');
+  // Gemini Transcribe Live 1 (Augnito-style + Decision-2 Hybrid) & Gemini 4 Live WS state
+  const liveEngineModeRef = useRef<'rest_chunks' | 'gemini4_live_ws' | 'transcribe_live_ws'>('rest_chunks');
   const liveWsSessionRef = useRef<Gemini4LiveSession | null>(null);
+  const transcribeWsSessionRef = useRef<GeminiTranscribeLiveSession | null>(null);
+  const augnitoUndoStackRef = useRef<string[][]>([]);
+  const utteranceQueueRef = useRef<Promise<void>>(Promise.resolve());
   const liveWsTurnActiveRef = useRef<boolean>(false);
   const liveWsTurnInFlightRef = useRef<boolean>(false);
   const liveWsTurnStartSampleRef = useRef<number>(0);
@@ -361,6 +372,10 @@ export const useLiveSession = () => {
       });
       if (historyStackRef.current.length > 20) {
         historyStackRef.current.shift();
+      }
+      augnitoUndoStackRef.current.push([...committedFindingsRef.current]);
+      if (augnitoUndoStackRef.current.length > 25) {
+        augnitoUndoStackRef.current.shift();
       }
     }
     userEditVersionRef.current += 1;
@@ -613,6 +628,15 @@ export const useLiveSession = () => {
   const stopAudio = useCallback(() => {
     isSessionActiveRef.current = false;
 
+    // Close active Gemini Transcribe Live 1 WebSocket session if open
+    if (transcribeWsSessionRef.current) {
+      try {
+        transcribeWsSessionRef.current.close();
+      } catch (e) {}
+      transcribeWsSessionRef.current = null;
+    }
+    setInterimTranscript('');
+
     // Close active Gemini 4 Live WebSocket session if open
     liveWsTurnActiveRef.current = false;
     liveWsTurnInFlightRef.current = false;
@@ -683,8 +707,13 @@ export const useLiveSession = () => {
     stopAudio();
     setError(null);
     const rawRequestedModel = (model || DEFAULT_LIVE_MODEL || DEFAULT_SELECTED_MODEL).replace(/^models\//, '').trim();
-    const isGemini4LiveWs = rawRequestedModel === GEMINI_4_LIVE_MODEL_ID;
-    const initialModel = isGemini4LiveWs ? GEMINI_4_LIVE_MODEL_ID : resolveApiTargetModel(rawRequestedModel);
+    const isTranscribeLiveWs = rawRequestedModel === GEMINI_TRANSCRIBE_LIVE_MODEL_ID;
+    const isGemini4LiveWs = !isTranscribeLiveWs && rawRequestedModel === GEMINI_4_LIVE_MODEL_ID;
+    const initialModel = isTranscribeLiveWs
+      ? GEMINI_TRANSCRIBE_LIVE_MODEL_ID
+      : isGemini4LiveWs
+        ? GEMINI_4_LIVE_MODEL_ID
+        : resolveApiTargetModel(rawRequestedModel);
     if (isPaidDirectActive() && !hasUserApiKeys()) {
       const msg =
         "Paid Google Key is active, but no paid key is saved yet. Click the Key icon (Billing & API Keys) at the top to add your key, or switch to Free Mode (₹0).";
@@ -699,9 +728,11 @@ export const useLiveSession = () => {
       return;
     }
     setStatus(
-      isGemini4LiveWs
-        ? `Connecting WebSocket & microphone for ${getModelDisplayLabel(initialModel)}...`
-        : `Initializing microphone stream for low-latency ${getModelDisplayLabel(initialModel)}...`
+      isTranscribeLiveWs
+        ? `Connecting ${getModelDisplayLabel(initialModel)} (Augnito-style + Decision 2)...`
+        : isGemini4LiveWs
+          ? `Connecting WebSocket & microphone for ${getModelDisplayLabel(initialModel)}...`
+          : `Initializing microphone stream for low-latency ${getModelDisplayLabel(initialModel)}...`
     );
     recordedPcmChunksRef.current = [];
     committedFindingsRef.current = [];
@@ -721,7 +752,14 @@ export const useLiveSession = () => {
     pauseStartTimeRef.current = 0;
     selectedModelRef.current = initialModel;
     requestedModelRef.current = initialModel;
-    liveEngineModeRef.current = isGemini4LiveWs ? 'gemini4_live_ws' : 'rest_chunks';
+    liveEngineModeRef.current = isTranscribeLiveWs
+      ? 'transcribe_live_ws'
+      : isGemini4LiveWs
+        ? 'gemini4_live_ws'
+        : 'rest_chunks';
+    augnitoUndoStackRef.current = [];
+    utteranceQueueRef.current = Promise.resolve();
+    setInterimTranscript('');
     liveWsTurnActiveRef.current = false;
     liveWsTurnInFlightRef.current = false;
     liveWsTurnStartSampleRef.current = 0;
@@ -732,7 +770,104 @@ export const useLiveSession = () => {
     customDocxRef.current = customDocx || null;
 
     let wsPreconnectPromise: Promise<void> | null = null;
-    if (isGemini4LiveWs) {
+    if (isTranscribeLiveWs) {
+      const trSession = new GeminiTranscribeLiveSession({
+        customPrompt,
+        customDocx,
+        callbacks: {
+          onInterim: (text) => {
+            if (isSessionActiveRef.current && !isPausedRef.current) {
+              setInterimTranscript(text);
+            }
+          },
+          onFinalUtterance: (rawText) => {
+            setInterimTranscript('');
+            utteranceQueueRef.current = utteranceQueueRef.current.then(async () => {
+              const cls = await classifyLiveUtteranceWithDecision2(
+                rawText,
+                committedFindingsRef.current
+              );
+              const cmdRes = applyAugnitoVoiceCommand(
+                committedFindingsRef.current,
+                rawText,
+                augnitoUndoStackRef.current,
+                {
+                  decisionAction: cls.action,
+                  decisionConfidence: cls.confidence,
+                }
+              );
+              augnitoUndoStackRef.current = cmdRes.undoStack;
+              if (cmdRes.droppedAsChatter) {
+                if (isSessionActiveRef.current && !isPausedRef.current) {
+                  setStatus('⏭ Filtered non-clinical side-talk (Decision 2). Listening...');
+                }
+                return;
+              }
+              if (cmdRes.templateIdTriggered) {
+                const tpl = await findTemplateByIdOrNumber(cmdRes.templateIdTriggered);
+                if (tpl) {
+                  const tplLines =
+                    Array.isArray(tpl.lines) && tpl.lines.length > 0
+                      ? tpl.lines.map((l) => String(l || '').trim()).filter(Boolean)
+                      : String(tpl.content || '')
+                          .split('\n')
+                          .map((l) => l.trim())
+                          .filter(Boolean);
+                  if (tplLines.length > 0) {
+                    augnitoUndoStackRef.current.push([...committedFindingsRef.current]);
+                    if (augnitoUndoStackRef.current.length > 25) {
+                      augnitoUndoStackRef.current.shift();
+                    }
+                    const separator: string[] = [];
+                    if (committedFindingsRef.current.length > 0) {
+                      const existingPatients =
+                        committedFindingsRef.current.filter((l) => /---\s*PATIENT\s+\d+/i.test(l)).length + 1;
+                      separator.push(`BOLD::--- PATIENT ${existingPatients + 1} ---`);
+                    }
+                    committedFindingsRef.current = [
+                      ...committedFindingsRef.current,
+                      ...separator,
+                      ...tplLines,
+                    ];
+                    emitFindings();
+                    if (isSessionActiveRef.current && !isPausedRef.current) {
+                      setStatus(`✓ Inserted template #${tpl.templateId || cmdRes.templateIdTriggered}: ${tpl.name}. Listening...`);
+                    }
+                    return;
+                  }
+                }
+                if (isSessionActiveRef.current && !isPausedRef.current) {
+                  setStatus(`⚠ Template "${cmdRes.templateIdTriggered}" not found. Listening...`);
+                }
+                return;
+              }
+              committedFindingsRef.current = cmdRes.findings;
+              emitFindings();
+              if (isSessionActiveRef.current && !isPausedRef.current) {
+                setStatus(
+                  cmdRes.commandApplied
+                    ? `✓ ${cmdRes.commandApplied}. Listening...`
+                    : `🎙️ ${getModelDisplayLabel(GEMINI_TRANSCRIBE_LIVE_MODEL_ID)} listening...`
+                );
+              }
+            }).catch((qErr) => {
+              console.warn('Transcribe Live utterance processing notice:', qErr);
+            });
+          },
+          onStatus: (msg) => {
+            if (isSessionActiveRef.current && !isPausedRef.current) {
+              setStatus(msg);
+            }
+          },
+          onError: (wsErr) => {
+            setError(wsErr.message);
+            setStatus(wsErr.message);
+          },
+        },
+      });
+      transcribeWsSessionRef.current = trSession;
+      wsPreconnectPromise = trSession.connect();
+    } else if (isGemini4LiveWs) {
       const wsSession = new Gemini4LiveSession({
         customPrompt,
         customImages,
@@ -836,6 +971,12 @@ export const useLiveSession = () => {
         // Feature F: Persist chunk to IndexedDB rolling cache for crash resilience
         if (sessionIdRef.current) {
           cacheAudioChunk(sessionIdRef.current, recordedPcmChunksRef.current.length - 1, pcm16);
+        }
+
+        // Stream PCM continuously for Gemini Transcribe Live 1 (Augnito-style, TEXT only)
+        if (liveEngineModeRef.current === 'transcribe_live_ws') {
+          transcribeWsSessionRef.current?.sendPcmChunk(pcm16);
+          return;
         }
 
         // Stream PCM live over WebSocket when Gemini 4 Live turn is active
@@ -951,8 +1092,23 @@ export const useLiveSession = () => {
       try {
         await wsPreconnectPromise;
       } catch (wsErr: any) {
+        if (liveEngineModeRef.current === 'transcribe_live_ws') {
+          // Strict user requirement: NO Hydrogen/Helium fallback in Transcribe Live mode
+          const msg = wsErr?.message || 'Gemini Transcribe Live 1 WebSocket unavailable.';
+          setError(msg);
+          setStatus(msg);
+          stopAudio();
+          setIsSessionActive(false);
+          return;
+        }
         handleWsFailure(wsErr);
       }
+    }
+
+    // 2. For Gemini Transcribe Live 1, PCM streams continuously — no REST chunk scheduler needed.
+    if (liveEngineModeRef.current === 'transcribe_live_ws') {
+      setStatus(`🎙️ ${getModelDisplayLabel(GEMINI_TRANSCRIBE_LIVE_MODEL_ID)} active (Augnito-style + Decision 2). Speak clearly...`);
+      return;
     }
 
     // 2. Start Progressive Semantic Chunking / Gemini 4 Live WebSocket Scheduler
@@ -1126,6 +1282,21 @@ export const useLiveSession = () => {
       }
     }
 
+    // Gemini Transcribe Live 1 (Augnito-style): flush WS & wait for Decision-2 queue,
+    // and DO NOT invoke Hydrogen/Helium REST chunks or synthesizeLiveReport!
+    if (liveEngineModeRef.current === 'transcribe_live_ws') {
+      if (transcribeWsSessionRef.current) {
+        setStatus('Finalizing live transcript...');
+        await transcribeWsSessionRef.current.flushAndWait(2500);
+        try {
+          transcribeWsSessionRef.current.close();
+        } catch (_) {}
+        transcribeWsSessionRef.current = null;
+      }
+      await utteranceQueueRef.current;
+      setInterimTranscript('');
+    }
+
     // If Gemini 4 Live WebSocket mode is active, close out any active or trailing speech turn first
     if (liveEngineModeRef.current === 'gemini4_live_ws') {
       if (liveWsTurnActiveRef.current) {
@@ -1221,10 +1392,10 @@ export const useLiveSession = () => {
       }
     }
 
-    // Comprehensive Holistic Synthesis Pass:
+    // Comprehensive Holistic Synthesis Pass (skipped strictly for Gemini Transcribe Live 1 — zero Hydrogen/Helium calls!):
     // Review entire report end-to-end to eliminate redundancies across chunk boundaries,
     // standardize anatomical terminology, and construct a cohesive, authoritative IMPRESSION.
-    if (committedFindingsRef.current.length > 0) {
+    if (liveEngineModeRef.current !== 'transcribe_live_ws' && committedFindingsRef.current.length > 0) {
       setStatus(`Harmonizing and reviewing comprehensive radiology report with ${getModelDisplayLabel(resolveApiTargetModel(selectedModelRef.current || DEFAULT_SELECTED_MODEL))}...`);
       try {
         const synthesizedReport = await synthesizeLiveReport(
@@ -1303,6 +1474,7 @@ export const useLiveSession = () => {
     isSessionActive,
     isPaused,
     audioLevel,
+    interimTranscript,
     startSession,
     stopSession,
     pauseSession,
