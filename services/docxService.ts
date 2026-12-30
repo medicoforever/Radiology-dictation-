@@ -11,6 +11,9 @@ import {
   TableRow,
   TableCell,
   WidthType,
+  BorderStyle,
+  LevelFormat,
+  VerticalAlign,
 } from 'docx';
 
 export interface ParsedDocxResult {
@@ -1734,8 +1737,345 @@ export async function generateDocxFromMarkdown(markdown: string, title = 'Expert
   return await Packer.toBlob(documentDoc);
 }
 
+const DOCX_LIST_NUMBERING_CONFIG = [
+  {
+    reference: 'raddoc-bullet-list',
+    levels: [0, 1, 2, 3].map((level) => ({
+      level,
+      format: LevelFormat.BULLET,
+      text: level === 0 ? '\u2022' : level === 1 ? 'o' : '\u25AA',
+      alignment: AlignmentType.LEFT,
+      style: {
+        paragraph: {
+          indent: { left: 360 * (level + 1), hanging: 180 },
+        },
+        run: {
+          font: 'Times New Roman',
+          size: 24,
+          color: '0F172A',
+        },
+      },
+    })),
+  },
+  {
+    reference: 'raddoc-ordered-list',
+    levels: [0, 1, 2, 3].map((level) => ({
+      level,
+      format: LevelFormat.DECIMAL,
+      text: `%${level + 1}.`,
+      alignment: AlignmentType.LEFT,
+      style: {
+        paragraph: {
+          indent: { left: 360 * (level + 1), hanging: 240 },
+        },
+        run: {
+          font: 'Times New Roman',
+          size: 24,
+          color: '0F172A',
+        },
+      },
+    })),
+  },
+];
+
+interface InlineRunStyle {
+  bold?: boolean;
+  italics?: boolean;
+  underline?: boolean;
+  strike?: boolean;
+  superScript?: boolean;
+  subScript?: boolean;
+  color?: string;
+  font?: string;
+  size?: number;
+  textTransform?: 'uppercase' | 'lowercase' | 'capitalize' | 'none';
+}
+
+const CSS_NAMED_COLORS: Record<string, string> = {
+  black: '000000',
+  white: 'FFFFFF',
+  red: 'FF0000',
+  green: '008000',
+  blue: '0000FF',
+  navy: '000080',
+  gray: '808080',
+  grey: '808080',
+  silver: 'C0C0C0',
+  maroon: '800000',
+  purple: '800080',
+  teal: '008080',
+  orange: 'FFA500',
+};
+
+function getInlineStyleMap(el: Element): Record<string, string> {
+  const map: Record<string, string> = {};
+  const raw = el.getAttribute('style');
+  if (!raw) return map;
+  const declarations = raw.split(';');
+  for (const decl of declarations) {
+    const colonIdx = decl.indexOf(':');
+    if (colonIdx <= 0) continue;
+    const prop = decl.slice(0, colonIdx).trim().toLowerCase();
+    const val = decl.slice(colonIdx + 1).replace(/!important/gi, '').trim();
+    if (prop && val) {
+      map[prop] = val;
+    }
+  }
+  return map;
+}
+
+function parseCssColorToHex(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const val = raw.trim().toLowerCase();
+  if (!val || val === 'transparent' || val === 'inherit' || val === 'initial' || val === 'unset') {
+    return undefined;
+  }
+  if (CSS_NAMED_COLORS[val]) return CSS_NAMED_COLORS[val];
+
+  const hex3 = val.match(/^#([0-9a-f])([0-9a-f])([0-9a-f])$/i);
+  if (hex3) {
+    return `${hex3[1]}${hex3[1]}${hex3[2]}${hex3[2]}${hex3[3]}${hex3[3]}`.toUpperCase();
+  }
+  const hex6 = val.match(/^#([0-9a-f]{6})$/i);
+  if (hex6) {
+    return hex6[1].toUpperCase();
+  }
+  const rgb = val.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)$/i);
+  if (rgb) {
+    if (rgb[4] !== undefined && parseFloat(rgb[4]) <= 0) return undefined;
+    const toHex = (n: string) => Math.max(0, Math.min(255, parseInt(n, 10))).toString(16).padStart(2, '0');
+    return `${toHex(rgb[1])}${toHex(rgb[2])}${toHex(rgb[3])}`.toUpperCase();
+  }
+  return undefined;
+}
+
+function parseCssLengthToTwips(raw: string | undefined): number | undefined {
+  if (!raw) return undefined;
+  const val = raw.trim().toLowerCase();
+  if (val === '0') return 0;
+  const m = val.match(/^(-?[\d.]+)\s*(px|pt|em|rem|in|cm|mm)?$/i);
+  if (!m) return undefined;
+  const num = parseFloat(m[1]);
+  if (isNaN(num)) return undefined;
+  const unit = (m[2] || 'px').toLowerCase();
+  switch (unit) {
+    case 'pt': return Math.max(0, Math.round(num * 20));
+    case 'px': return Math.max(0, Math.round(num * 15));
+    case 'em':
+    case 'rem': return Math.max(0, Math.round(num * 240));
+    case 'in': return Math.max(0, Math.round(num * 1440));
+    case 'cm': return Math.max(0, Math.round(num * 567));
+    case 'mm': return Math.max(0, Math.round(num * 56.7));
+    default: return undefined;
+  }
+}
+
+function parseMarginTopBottomTwips(styleMap: Record<string, string>): { before?: number; after?: number } {
+  let before: number | undefined;
+  let after: number | undefined;
+  if (styleMap['margin']) {
+    const parts = styleMap['margin'].split(/\s+/).filter(Boolean);
+    if (parts.length === 1) {
+      before = parseCssLengthToTwips(parts[0]);
+      after = before;
+    } else if (parts.length === 2 || parts.length === 3) {
+      before = parseCssLengthToTwips(parts[0]);
+      after = parseCssLengthToTwips(parts.length === 2 ? parts[0] : parts[2]);
+    } else if (parts.length >= 4) {
+      before = parseCssLengthToTwips(parts[0]);
+      after = parseCssLengthToTwips(parts[2]);
+    }
+  }
+  if (styleMap['margin-top'] !== undefined) {
+    before = parseCssLengthToTwips(styleMap['margin-top']);
+  }
+  if (styleMap['margin-bottom'] !== undefined) {
+    after = parseCssLengthToTwips(styleMap['margin-bottom']);
+  }
+  return { before, after };
+}
+
+function parseCssFontSizeToHalfPoints(raw: string | undefined): number | undefined {
+  if (!raw) return undefined;
+  const val = raw.trim().toLowerCase();
+  const m = val.match(/^([\d.]+)\s*(pt|px|em|rem)?$/i);
+  if (!m) return undefined;
+  const num = parseFloat(m[1]);
+  if (isNaN(num) || num <= 0) return undefined;
+  const unit = (m[2] || 'pt').toLowerCase();
+  switch (unit) {
+    case 'pt': return Math.round(num * 2);
+    case 'px': return Math.round(num * 1.5);
+    case 'em':
+    case 'rem': return Math.round(num * 24);
+    default: return undefined;
+  }
+}
+
+function parseCssFontFamily(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const first = raw.split(',')[0]?.trim().replace(/^['"]|['"]$/g, '').trim();
+  if (!first || /^(serif|sans-serif|monospace|cursive|fantasy|system-ui|-apple-system)$/i.test(first)) {
+    return undefined;
+  }
+  return first;
+}
+
+function parseAlignment(el: Element, styleMap: Record<string, string>): (typeof AlignmentType)[keyof typeof AlignmentType] | undefined {
+  const align = (styleMap['text-align'] || el.getAttribute('align') || '').trim().toLowerCase();
+  switch (align) {
+    case 'center': return AlignmentType.CENTER;
+    case 'right': return AlignmentType.RIGHT;
+    case 'justify': return AlignmentType.JUSTIFIED;
+    case 'left': return AlignmentType.LEFT;
+    default: return undefined;
+  }
+}
+
+function parseBorderCss(raw: string | undefined): { style: typeof BorderStyle.SINGLE; size: number; color: string } | undefined {
+  if (!raw) return undefined;
+  const lower = raw.trim().toLowerCase();
+  if (!lower || lower === 'none' || /^0(?:px|pt)?\b/.test(lower)) return undefined;
+  const tokens = raw.trim().split(/\s+/);
+  let widthPt = 0.75;
+  let color: string | undefined;
+  for (const tok of tokens) {
+    const t = tok.toLowerCase();
+    if (t === 'solid' || t === 'dashed' || t === 'dotted' || t === 'double') continue;
+    const lenMatch = t.match(/^([\d.]+)(px|pt)$/);
+    if (lenMatch) {
+      const n = parseFloat(lenMatch[1]);
+      widthPt = lenMatch[2] === 'pt' ? n : n * 0.75;
+      continue;
+    }
+    const parsedColor = parseCssColorToHex(tok);
+    if (parsedColor) color = parsedColor;
+  }
+  if (widthPt <= 0) return undefined;
+  // Word border size is in eighths of a point (minimum 4 = 0.5pt)
+  const size = Math.max(4, Math.min(24, Math.round(widthPt * 8)));
+  return {
+    style: BorderStyle.SINGLE,
+    size,
+    color: color || 'CBD5E1',
+  };
+}
+
+function applyTextTransform(text: string, transform?: InlineRunStyle['textTransform']): string {
+  if (!transform || transform === 'none') return text;
+  if (transform === 'uppercase') return text.toUpperCase();
+  if (transform === 'lowercase') return text.toLowerCase();
+  if (transform === 'capitalize') {
+    return text.replace(/\b\w/g, (ch) => ch.toUpperCase());
+  }
+  return text;
+}
+
+function applyElementInlineStyles(el: HTMLElement, inherited: InlineRunStyle): InlineRunStyle {
+  const tag = el.tagName.toLowerCase();
+  const styleMap = getInlineStyleMap(el);
+  const next: InlineRunStyle = { ...inherited };
+
+  if (tag === 'strong' || tag === 'b') next.bold = true;
+  if (tag === 'em' || tag === 'i') next.italics = true;
+  if (tag === 'u') next.underline = true;
+  if (tag === 's' || tag === 'del' || tag === 'strike') next.strike = true;
+  if (tag === 'sup') next.superScript = true;
+  if (tag === 'sub') next.subScript = true;
+
+  if (tag === 'font') {
+    const face = el.getAttribute('face');
+    if (face) {
+      const parsedFace = parseCssFontFamily(face);
+      if (parsedFace) next.font = parsedFace;
+    }
+    const fSize = el.getAttribute('size');
+    if (fSize) {
+      const sizeMap: Record<string, number> = { '1': 16, '2': 20, '3': 24, '4': 28, '5': 36, '6': 48, '7': 72 };
+      if (sizeMap[fSize]) next.size = sizeMap[fSize];
+    }
+    const fColor = parseCssColorToHex(el.getAttribute('color') || undefined);
+    if (fColor) next.color = fColor;
+  }
+
+  const fw = styleMap['font-weight']?.toLowerCase();
+  if (fw) {
+    if (fw === 'bold' || fw === 'bolder' || parseInt(fw, 10) >= 600) next.bold = true;
+    else if (fw === 'normal' || fw === 'lighter' || (parseInt(fw, 10) > 0 && parseInt(fw, 10) <= 500)) next.bold = false;
+  }
+
+  const fs = styleMap['font-style']?.toLowerCase();
+  if (fs) {
+    if (fs === 'italic' || fs === 'oblique') next.italics = true;
+    else if (fs === 'normal') next.italics = false;
+  }
+
+  const td = (styleMap['text-decoration'] || styleMap['text-decoration-line'] || '').toLowerCase();
+  if (td) {
+    if (td.includes('none')) {
+      next.underline = false;
+      next.strike = false;
+    }
+    if (td.includes('underline')) next.underline = true;
+    if (td.includes('line-through')) next.strike = true;
+  }
+
+  const color = parseCssColorToHex(styleMap['color']);
+  if (color) next.color = color;
+
+  const fontSize = parseCssFontSizeToHalfPoints(styleMap['font-size']);
+  if (fontSize) next.size = fontSize;
+
+  const fontFamily = parseCssFontFamily(styleMap['font-family']);
+  if (fontFamily) next.font = fontFamily;
+
+  const tt = styleMap['text-transform']?.toLowerCase();
+  if (tt === 'uppercase' || tt === 'lowercase' || tt === 'capitalize' || tt === 'none') {
+    next.textTransform = tt;
+  }
+
+  return next;
+}
+
+function isEmptySpacerElement(el: HTMLElement): boolean {
+  if (el.querySelector('img, table, hr, ul, ol')) return false;
+  const rawText = (el.textContent || '').replace(/[\u200B\u00A0]/g, '').trim();
+  if (rawText.length > 0) return false;
+  return true;
+}
+
+function getDirectTableRows(tableEl: HTMLElement): HTMLElement[] {
+  const rows: HTMLElement[] = [];
+  for (let i = 0; i < tableEl.children.length; i++) {
+    const child = tableEl.children[i] as HTMLElement;
+    const tag = child.tagName.toLowerCase();
+    if (tag === 'tr') {
+      rows.push(child);
+    } else if (tag === 'thead' || tag === 'tbody' || tag === 'tfoot') {
+      for (let j = 0; j < child.children.length; j++) {
+        const sub = child.children[j] as HTMLElement;
+        if (sub.tagName.toLowerCase() === 'tr') rows.push(sub);
+      }
+    }
+  }
+  return rows;
+}
+
+function getDirectListItems(listEl: HTMLElement): HTMLElement[] {
+  const items: HTMLElement[] = [];
+  for (let i = 0; i < listEl.children.length; i++) {
+    const child = listEl.children[i] as HTMLElement;
+    if (child.tagName.toLowerCase() === 'li') items.push(child);
+  }
+  return items;
+}
+
 /**
  * Generates an authentic binary Microsoft Word (.docx) file from HTML content.
+ * Faithfully preserves RTF editor / HTML formatting: underlined centered uppercase H1 title,
+ * heading colors/alignment/underlines/borders, clinical profile exact italic/bold/underline state,
+ * single underlined IMPRESSION heading (no duplicates), crisp single-row blank spacers,
+ * inline CSS formatting, bullet vs ordered lists (including nested lists), and styled tables.
  */
 export async function generateDocxFromHtml(html: string, title = 'Radiology Report'): Promise<Blob> {
   const paragraphs: (Paragraph | Table)[] = [];
@@ -1759,11 +2099,12 @@ export async function generateDocxFromHtml(html: string, title = 'Radiology Repo
       new Paragraph({
         heading: HeadingLevel.HEADING_1,
         alignment: AlignmentType.CENTER,
-        spacing: { before: 200, after: 140 },
+        spacing: { before: 120, after: 120, line: 240 },
         children: [
           new TextRun({
             text: cleanTitle,
             bold: true,
+            underline: {},
             size: 24,
             font: 'Times New Roman',
             color: '0F172A',
@@ -1773,91 +2114,327 @@ export async function generateDocxFromHtml(html: string, title = 'Radiology Repo
     );
   }
 
-  function parseInlineRuns(
+  type InlineRunSpec =
+    | { kind: 'text'; text: string; styles: InlineRunStyle }
+    | { kind: 'break' };
+
+  function makeTextRun(text: string, styles: InlineRunStyle): TextRun {
+    const resolvedBold = !!styles.bold;
+    return new TextRun({
+      text: applyTextTransform(text, styles.textTransform),
+      bold: resolvedBold || undefined,
+      italics: styles.italics || undefined,
+      underline: styles.underline ? {} : undefined,
+      strike: styles.strike || undefined,
+      superScript: styles.superScript || undefined,
+      subScript: styles.subScript || undefined,
+      font: styles.font || 'Times New Roman',
+      size: styles.size || 24,
+      color: styles.color || (resolvedBold ? '0F172A' : '334155'),
+    });
+  }
+
+  function collectInlineRunSpecs(
     node: Node,
-    inheritedStyles: { bold?: boolean; italics?: boolean; underline?: boolean; color?: string } = {}
-  ): TextRun[] {
-    const runs: TextRun[] = [];
+    inheritedStyles: InlineRunStyle = {},
+    isRoot = true
+  ): InlineRunSpec[] {
+    const specs: InlineRunSpec[] = [];
 
     if (node.nodeType === Node.TEXT_NODE) {
       const text = node.textContent || '';
-      if (!text) return runs;
+      if (!text) return specs;
 
       if (text.includes('BOLD::')) {
         const parts = text.split(/(BOLD::[^\n]*)/g);
         for (const part of parts) {
           if (part.startsWith('BOLD::')) {
-            runs.push(
-              new TextRun({
-                text: part.replace(/^BOLD::/, ''),
-                bold: true,
-                italics: inheritedStyles.italics,
-                underline: inheritedStyles.underline ? {} : undefined,
-                font: 'Times New Roman',
-                size: 24,
-                color: inheritedStyles.color || '0F172A',
-              })
-            );
+            specs.push({ kind: 'text', text: part.replace(/^BOLD::/, ''), styles: { ...inheritedStyles, bold: true } });
           } else if (part) {
-            runs.push(
-              new TextRun({
-                text: part,
-                bold: inheritedStyles.bold,
-                italics: inheritedStyles.italics,
-                underline: inheritedStyles.underline ? {} : undefined,
-                font: 'Times New Roman',
-                size: 24,
-                color: inheritedStyles.color || '334155',
-              })
-            );
+            specs.push({ kind: 'text', text: part, styles: inheritedStyles });
           }
         }
       } else {
-        runs.push(
-          new TextRun({
-            text,
-            bold: inheritedStyles.bold,
-            italics: inheritedStyles.italics,
-            underline: inheritedStyles.underline ? {} : undefined,
-            font: 'Times New Roman',
-            size: 24,
-            color: inheritedStyles.color || '334155',
-          })
-        );
+        specs.push({ kind: 'text', text, styles: inheritedStyles });
       }
-      return runs;
+      return specs;
     }
 
     if (node.nodeType === Node.ELEMENT_NODE) {
       const el = node as HTMLElement;
       const tag = el.tagName.toLowerCase();
 
-      const newStyles = { ...inheritedStyles };
-      if (tag === 'strong' || tag === 'b') newStyles.bold = true;
-      if (tag === 'em' || tag === 'i') newStyles.italics = true;
-      if (tag === 'u') newStyles.underline = true;
-
+      if (tag === 'script' || tag === 'style') return specs;
       if (tag === 'br') {
-        runs.push(new TextRun({ break: 1 }));
-        return runs;
+        specs.push({ kind: 'break' });
+        return specs;
       }
 
+      const newStyles = isRoot ? inheritedStyles : applyElementInlineStyles(el, inheritedStyles);
+
       for (let i = 0; i < el.childNodes.length; i++) {
-        runs.push(...parseInlineRuns(el.childNodes[i], newStyles));
+        specs.push(...collectInlineRunSpecs(el.childNodes[i], newStyles, false));
       }
     }
 
-    return runs;
+    // Trim trailing soft breaks produced by contentEditable when text precedes them
+    if (isRoot) {
+      while (specs.length > 1 && specs[specs.length - 1].kind === 'break') {
+        specs.pop();
+      }
+    }
+
+    return specs;
   }
 
-  function processBlockNode(node: Node) {
+  function parseInlineRuns(
+    node: Node,
+    inheritedStyles: InlineRunStyle = {},
+    options: { isRoot?: boolean; stripLeadingBullet?: boolean } = {}
+  ): TextRun[] {
+    const { isRoot = true, stripLeadingBullet = false } = options;
+    const specs = collectInlineRunSpecs(node, inheritedStyles, isRoot);
+
+    if (stripLeadingBullet) {
+      for (const spec of specs) {
+        if (spec.kind !== 'text') continue;
+        if (!spec.text.trim()) continue;
+        spec.text = spec.text
+          .replace(/^\s*(?:•|&bull;|&#8226;|\u2022)\s*/, '')
+          .replace(/^\s*[-*]\s+/, '');
+        break;
+      }
+    }
+
+    return specs
+      .filter((spec) => spec.kind === 'break' || spec.text.length > 0)
+      .map((spec) => (spec.kind === 'break' ? new TextRun({ break: 1 }) : makeTextRun(spec.text, spec.styles)));
+  }
+
+  function buildListParagraphs(
+    listEl: HTMLElement,
+    level: number,
+    inheritedStyles: InlineRunStyle,
+    target: (Paragraph | Table)[]
+  ) {
+    const isOrdered = listEl.tagName.toLowerCase() === 'ol';
+    const listStyles = applyElementInlineStyles(listEl, inheritedStyles);
+    const listItems = getDirectListItems(listEl);
+    const clampedLevel = Math.min(level, 3);
+
+    listItems.forEach((li) => {
+      const liStyles = applyElementInlineStyles(li, listStyles);
+      const liStyleMap = getInlineStyleMap(li);
+      const liMargins = parseMarginTopBottomTwips(liStyleMap);
+      const liAlign = parseAlignment(li, liStyleMap);
+
+      // Separate inline content of this <li> from any nested <ul>/<ol>
+      const inlineFragment = doc.createElement('span');
+      const nestedLists: HTMLElement[] = [];
+
+      for (let i = 0; i < li.childNodes.length; i++) {
+        const child = li.childNodes[i];
+        if (child.nodeType === Node.ELEMENT_NODE) {
+          const childTag = (child as HTMLElement).tagName.toLowerCase();
+          if (childTag === 'ul' || childTag === 'ol') {
+            nestedLists.push(child as HTMLElement);
+            continue;
+          }
+        }
+        inlineFragment.appendChild(child.cloneNode(true));
+      }
+
+      const textContent = (inlineFragment.textContent || '').replace(/[\u200B\u00A0]/g, '').trim();
+      if (textContent.length > 0) {
+        const runs = parseInlineRuns(inlineFragment, liStyles, { isRoot: true, stripLeadingBullet: !isOrdered });
+        if (runs.length > 0) {
+          target.push(
+            new Paragraph({
+              numbering: {
+                reference: isOrdered ? 'raddoc-ordered-list' : 'raddoc-bullet-list',
+                level: clampedLevel,
+              },
+              alignment: liAlign,
+              spacing: {
+                before: liMargins.before ?? 0,
+                after: liMargins.after ?? 20,
+                line: 240,
+              },
+              children: runs,
+            })
+          );
+        }
+      }
+
+      nestedLists.forEach((nested) => {
+        buildListParagraphs(nested, level + 1, liStyles, target);
+      });
+    });
+  }
+
+  function buildTableElement(tableEl: HTMLElement): Table | null {
+    const rows = getDirectTableRows(tableEl);
+    if (rows.length === 0) return null;
+
+    const tableStyleMap = getInlineStyleMap(tableEl);
+    const tableBorderParsed =
+      parseBorderCss(tableStyleMap['border']) ||
+      parseBorderCss(tableStyleMap['border-top']) ||
+      parseBorderCss(tableStyleMap['border-bottom']);
+
+    const firstCell = tableEl.querySelector('th, td') as HTMLElement | null;
+    const firstCellStyleMap = firstCell ? getInlineStyleMap(firstCell) : {};
+    const cellBorderParsed =
+      parseBorderCss(firstCellStyleMap['border']) ||
+      parseBorderCss(firstCellStyleMap['border-top']);
+
+    const hasBorderAttr = tableEl.getAttribute('border') !== '0' && tableEl.getAttribute('border') !== null;
+    const resolvedBorder = cellBorderParsed || tableBorderParsed || (hasBorderAttr
+      ? { style: BorderStyle.SINGLE, size: 4, color: '000000' }
+      : { style: BorderStyle.SINGLE, size: 4, color: 'CBD5E1' });
+
+    const tableRows: TableRow[] = [];
+    rows.forEach((r) => {
+      const rowParentTag = r.parentElement?.tagName.toLowerCase();
+      const rowStyleMap = getInlineStyleMap(r);
+      const rowBgHex = parseCssColorToHex(rowStyleMap['background-color'] || rowStyleMap['background']);
+
+      const cells: HTMLElement[] = [];
+      for (let i = 0; i < r.children.length; i++) {
+        const ch = r.children[i] as HTMLElement;
+        const chTag = ch.tagName.toLowerCase();
+        if (chTag === 'th' || chTag === 'td') cells.push(ch);
+      }
+      if (cells.length === 0) return;
+
+      const tableCells: TableCell[] = [];
+      cells.forEach((c) => {
+        const cTag = c.tagName.toLowerCase();
+        const isHeader = cTag === 'th' || rowParentTag === 'thead';
+        const cStyleMap = getInlineStyleMap(c);
+        const cBgHex =
+          parseCssColorToHex(cStyleMap['background-color'] || cStyleMap['background']) ||
+          rowBgHex ||
+          (isHeader ? 'F1F5F9' : undefined);
+        const cAlign = parseAlignment(c, cStyleMap);
+        const cVAlignRaw = (cStyleMap['vertical-align'] || c.getAttribute('valign') || '').toLowerCase();
+        const cVAlign =
+          cVAlignRaw === 'middle' || cVAlignRaw === 'center'
+            ? VerticalAlign.CENTER
+            : cVAlignRaw === 'bottom'
+              ? VerticalAlign.BOTTOM
+              : VerticalAlign.TOP;
+
+        const colSpanAttr = parseInt(c.getAttribute('colspan') || '1', 10);
+        const rowSpanAttr = parseInt(c.getAttribute('rowspan') || '1', 10);
+        const colSpan = colSpanAttr > 1 ? colSpanAttr : undefined;
+        const rowSpan = rowSpanAttr > 1 ? rowSpanAttr : undefined;
+
+        const baseCellStyle = applyElementInlineStyles(
+          c,
+          isHeader ? { bold: true, color: '0F172A' } : { color: '0F172A' }
+        );
+
+        const cellChildren: Paragraph[] = [];
+        const hasBlockInCell = Array.from(c.children).some((ch) =>
+          ['p', 'div', 'ul', 'ol', 'h1', 'h2', 'h3', 'h4'].includes(ch.tagName.toLowerCase())
+        );
+
+        if (hasBlockInCell) {
+          for (let k = 0; k < c.childNodes.length; k++) {
+            const cn = c.childNodes[k];
+            if (cn.nodeType === Node.TEXT_NODE) {
+              const t = (cn.textContent || '').trim();
+              if (t) {
+                cellChildren.push(
+                  new Paragraph({
+                    alignment: cAlign,
+                    spacing: { before: 20, after: 20, line: 240 },
+                    children: [makeTextRun(t, baseCellStyle)],
+                  })
+                );
+              }
+            } else if (cn.nodeType === Node.ELEMENT_NODE) {
+              const cel = cn as HTMLElement;
+              const celTag = cel.tagName.toLowerCase();
+              if (celTag === 'ul' || celTag === 'ol') {
+                const listNodes: (Paragraph | Table)[] = [];
+                buildListParagraphs(cel, 0, baseCellStyle, listNodes);
+                listNodes.forEach((n) => {
+                  if (n instanceof Paragraph) cellChildren.push(n);
+                });
+              } else {
+                const runs = parseInlineRuns(cel, applyElementInlineStyles(cel, baseCellStyle));
+                if (runs.length > 0) {
+                  cellChildren.push(
+                    new Paragraph({
+                      alignment: parseAlignment(cel, getInlineStyleMap(cel)) ?? cAlign,
+                      spacing: { before: 20, after: 20, line: 240 },
+                      children: runs,
+                    })
+                  );
+                }
+              }
+            }
+          }
+        } else {
+          const runs = parseInlineRuns(c, baseCellStyle);
+          cellChildren.push(
+            new Paragraph({
+              alignment: cAlign,
+              spacing: { before: 20, after: 20, line: 240 },
+              children: runs.length > 0 ? runs : [new TextRun({ text: ' ', font: 'Times New Roman', size: 24 })],
+            })
+          );
+        }
+
+        if (cellChildren.length === 0) {
+          cellChildren.push(
+            new Paragraph({
+              children: [new TextRun({ text: ' ', font: 'Times New Roman', size: 24 })],
+            })
+          );
+        }
+
+        tableCells.push(
+          new TableCell({
+            children: cellChildren,
+            shading: cBgHex ? { fill: cBgHex } : undefined,
+            verticalAlign: cVAlign,
+            columnSpan: colSpan,
+            rowSpan: rowSpan,
+            margins: { top: 80, bottom: 80, left: 120, right: 120 },
+          })
+        );
+      });
+
+      tableRows.push(new TableRow({ children: tableCells, tableHeader: rowParentTag === 'thead' || undefined }));
+    });
+
+    if (tableRows.length === 0) return null;
+
+    return new Table({
+      width: { size: 100, type: WidthType.PERCENTAGE },
+      borders: {
+        top: resolvedBorder,
+        bottom: resolvedBorder,
+        left: resolvedBorder,
+        right: resolvedBorder,
+        insideHorizontal: resolvedBorder,
+        insideVertical: resolvedBorder,
+      },
+      rows: tableRows,
+    });
+  }
+
+  function processBlockNode(node: Node, inheritedStyles: InlineRunStyle = {}) {
     if (node.nodeType === Node.TEXT_NODE) {
       const text = (node.textContent || '').trim();
       if (text) {
         paragraphs.push(
           new Paragraph({
-            spacing: { after: 120, before: 0, line: 240 },
-            children: [new TextRun({ text, font: 'Times New Roman', size: 24, color: '334155' })],
+            spacing: { before: 0, after: 0, line: 240 },
+            children: parseInlineRuns(node, inheritedStyles),
           })
         );
       }
@@ -1867,163 +2444,184 @@ export async function generateDocxFromHtml(html: string, title = 'Radiology Repo
     if (node.nodeType !== Node.ELEMENT_NODE) return;
     const el = node as HTMLElement;
     const tag = el.tagName.toLowerCase();
+    if (tag === 'script' || tag === 'style' || tag === 'meta' || tag === 'link') return;
+
+    const styleMap = getInlineStyleMap(el);
+    const margins = parseMarginTopBottomTwips(styleMap);
+    const alignment = parseAlignment(el, styleMap);
+    const bottomBorder = parseBorderCss(styleMap['border-bottom']);
+
+    // Horizontal rule
+    if (tag === 'hr') {
+      paragraphs.push(
+        new Paragraph({
+          spacing: { before: 80, after: 80 },
+          border: {
+            bottom: { style: BorderStyle.SINGLE, size: 6, color: 'CBD5E1', space: 1 },
+          },
+          children: [],
+        })
+      );
+      return;
+    }
 
     // Headings
-    if (tag === 'h1') {
-      const rawText = (el.innerText || el.textContent || '')
-        .replace(/^BOLD::/i, '')
-        .replace(/\s*clinical\s*(profile|history)\s*:?.*$/i, '')
-        .trim();
-      paragraphs.push(
-        new Paragraph({
-          heading: HeadingLevel.HEADING_1,
-          alignment: AlignmentType.CENTER,
-          spacing: { before: 240, after: 120 },
-          children: [
-            new TextRun({
-              text: rawText,
-              bold: true,
-              size: 24,
-              font: 'Times New Roman',
-              color: '0F172A',
-            }),
-          ],
-        })
-      );
-      return;
-    }
+    if (tag === 'h1' || tag === 'h2' || tag === 'h3' || tag === 'h4' || tag === 'h5' || tag === 'h6') {
+      const isH1 = tag === 'h1';
+      const defaultStyle: InlineRunStyle = isH1
+        ? { ...inheritedStyles, bold: true, underline: true, color: '0F172A', textTransform: 'uppercase' }
+        : { ...inheritedStyles, bold: true, color: '0F172A' };
+      const headingStyle = applyElementInlineStyles(el, defaultStyle);
+      const runs = parseInlineRuns(el, headingStyle);
+      if (runs.length === 0) return;
 
-    if (tag === 'h2') {
-      const runs = parseInlineRuns(el, { bold: true, color: '1D4ED8' });
+      const headingLevel =
+        tag === 'h1'
+          ? HeadingLevel.HEADING_1
+          : tag === 'h2'
+            ? HeadingLevel.HEADING_2
+            : tag === 'h3'
+              ? HeadingLevel.HEADING_3
+              : undefined;
+
+      const defaultBefore = tag === 'h1' ? 120 : tag === 'h2' ? 160 : 120;
+      const defaultAfter = tag === 'h1' ? 120 : tag === 'h2' ? 80 : 60;
+
       paragraphs.push(
         new Paragraph({
-          heading: HeadingLevel.HEADING_2,
-          spacing: { before: 220, after: 100 },
+          heading: headingLevel,
+          alignment: alignment ?? (isH1 ? AlignmentType.CENTER : AlignmentType.LEFT),
+          spacing: {
+            before: margins.before ?? defaultBefore,
+            after: margins.after ?? defaultAfter,
+            line: 240,
+          },
+          border: bottomBorder
+            ? { bottom: { ...bottomBorder, space: 4 } }
+            : undefined,
           children: runs,
         })
       );
       return;
     }
 
-    if (tag === 'h3') {
-      const runs = parseInlineRuns(el, { bold: true, color: '1E3A8A' });
-      paragraphs.push(
-        new Paragraph({
-          heading: HeadingLevel.HEADING_3,
-          spacing: { before: 180, after: 80 },
-          children: runs,
-        })
-      );
-      return;
-    }
-
-    // Lists
+    // Lists (unordered & ordered, with proper nesting)
     if (tag === 'ul' || tag === 'ol') {
-      const lis = el.querySelectorAll('li');
-      lis.forEach((li) => {
-        const runs = parseInlineRuns(li);
+      buildListParagraphs(el, 0, inheritedStyles, paragraphs);
+      return;
+    }
+
+    // Clinical profile paragraph — preserve exact <em>/<strong>/<u> tags without forcing bold or italic
+    if (el.classList.contains('clinical-profile')) {
+      const profStyle = applyElementInlineStyles(el, { ...inheritedStyles, color: inheritedStyles.color || '334155' });
+      const runs = parseInlineRuns(el, profStyle);
+      if (runs.length > 0) {
         paragraphs.push(
           new Paragraph({
-            bullet: { level: 0 },
-            spacing: { after: 20, line: 240 },
+            alignment,
+            spacing: {
+              before: margins.before ?? 0,
+              after: margins.after ?? 0,
+              line: 240,
+            },
             children: runs,
           })
         );
-      });
+      }
       return;
     }
 
-    // Clinical profile box
-    if (el.classList.contains('clinical-profile')) {
-      const runs = parseInlineRuns(el, { italics: true, bold: true, color: '334155' });
-      paragraphs.push(
-        new Paragraph({
-          spacing: { before: 120, after: 120 },
-          children: runs,
-        })
-      );
-      return;
-    }
-
-    // Impression section container
+    // Impression section container — do NOT duplicate IMPRESSION: heading if already present inside
     if (el.classList.contains('impression-section')) {
-      paragraphs.push(
-        new Paragraph({
-          heading: HeadingLevel.HEADING_3,
-          spacing: { before: 200, after: 100 },
-          children: [
-            new TextRun({
-              text: 'IMPRESSION:',
-              bold: true,
-              color: '0F172A',
-              font: 'Times New Roman',
-              size: 24,
-            }),
-          ],
-        })
+      const hasImpressionHeading = Array.from(el.querySelectorAll('p, h1, h2, h3, h4, h5, h6, div')).some((child) =>
+        /^IMPRESSION:?$/i.test((child.textContent || '').trim())
       );
+      if (!hasImpressionHeading) {
+        paragraphs.push(
+          new Paragraph({
+            spacing: { before: 120, after: 40, line: 240 },
+            children: [
+              new TextRun({
+                text: 'IMPRESSION:',
+                bold: true,
+                underline: {},
+                color: '0F172A',
+                font: 'Times New Roman',
+                size: 24,
+              }),
+            ],
+          })
+        );
+      }
+      const sectionStyle = applyElementInlineStyles(el, inheritedStyles);
       for (let i = 0; i < el.childNodes.length; i++) {
-        processBlockNode(el.childNodes[i]);
+        processBlockNode(el.childNodes[i], sectionStyle);
       }
       return;
     }
 
     // Tables
     if (tag === 'table') {
-      const rows = el.querySelectorAll('tr');
-      if (rows.length > 0) {
-        const tableRows: TableRow[] = [];
-        rows.forEach((r) => {
-          const cells = r.querySelectorAll('th, td');
-          if (cells.length === 0) return;
-          const tableCells: TableCell[] = [];
-          cells.forEach((c) => {
-            const isHeader = c.tagName.toLowerCase() === 'th';
-            const runs = parseInlineRuns(c, isHeader ? { bold: true, color: '0F172A' } : { color: '334155' });
-            tableCells.push(
-              new TableCell({
-                children: [
-                  new Paragraph({
-                    spacing: { before: 80, after: 80 },
-                    children: runs.length > 0 ? runs : [new TextRun({ text: ' ', font: 'Times New Roman' })],
-                  }),
-                ],
-                shading: isHeader ? { fill: 'F1F5F9' } : undefined,
-              })
-            );
-          });
-          tableRows.push(new TableRow({ children: tableCells }));
-        });
-        if (tableRows.length > 0) {
-          paragraphs.push(
-            new Table({
-              width: { size: 100, type: WidthType.PERCENTAGE },
-              rows: tableRows,
-            })
-          );
-        }
+      const captionEl = el.querySelector(':scope > caption');
+      if (captionEl && (captionEl.textContent || '').trim()) {
+        paragraphs.push(
+          new Paragraph({
+            spacing: { before: 80, after: 40, line: 240 },
+            children: parseInlineRuns(captionEl, { bold: true, color: '0F172A' }),
+          })
+        );
+      }
+      const table = buildTableElement(el);
+      if (table) {
+        paragraphs.push(table);
       }
       return;
     }
 
+    const BLOCK_TAGS = new Set([
+      'p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+      'ul', 'ol', 'section', 'article', 'table', 'blockquote',
+      'hr', 'pre', 'thead', 'tbody', 'tfoot', 'tr',
+    ]);
     const hasBlockChildren = Array.from(el.children).some((c) =>
-      ['p', 'div', 'h1', 'h2', 'h3', 'h4', 'ul', 'ol', 'section', 'article'].includes(c.tagName.toLowerCase())
+      BLOCK_TAGS.has(c.tagName.toLowerCase())
     );
+
+    const blockStyle = applyElementInlineStyles(el, inheritedStyles);
 
     if (hasBlockChildren) {
       for (let i = 0; i < el.childNodes.length; i++) {
-        processBlockNode(el.childNodes[i]);
+        processBlockNode(el.childNodes[i], blockStyle);
       }
-    } else {
-      const runs = parseInlineRuns(el);
-      if (runs.length > 0) {
-        paragraphs.push(
-          new Paragraph({
-            spacing: { after: 120, before: 0, line: 240 },
-            children: runs,
-          })
-        );
-      }
+      return;
+    }
+
+    // Crisp single-row blank spacer (e.g., <p><br></p>, <p></p>, <p>&nbsp;</p>)
+    if (isEmptySpacerElement(el)) {
+      paragraphs.push(
+        new Paragraph({
+          spacing: { before: 0, after: 0, line: 240 },
+          children: [],
+        })
+      );
+      return;
+    }
+
+    const indentLeft = parseCssLengthToTwips(styleMap['padding-left'] || styleMap['margin-left']);
+    const runs = parseInlineRuns(el, blockStyle);
+    if (runs.length > 0) {
+      paragraphs.push(
+        new Paragraph({
+          alignment,
+          indent: indentLeft ? { left: indentLeft } : undefined,
+          spacing: {
+            before: margins.before ?? 0,
+            after: margins.after ?? 0,
+            line: 240,
+          },
+          children: runs,
+        })
+      );
     }
   }
 
@@ -2034,13 +2632,16 @@ export async function generateDocxFromHtml(html: string, title = 'Radiology Repo
   if (paragraphs.length === 0) {
     paragraphs.push(
       new Paragraph({
-        children: [new TextRun({ text: 'No report content', font: 'Times New Roman' })],
+        children: [new TextRun({ text: 'No report content', font: 'Times New Roman', size: 24 })],
       })
     );
   }
 
   const documentDoc = new Document({
     styles: DOCX_TIMES_12PT_STYLES,
+    numbering: {
+      config: DOCX_LIST_NUMBERING_CONFIG,
+    },
     sections: [
       {
         properties: {
