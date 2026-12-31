@@ -175,8 +175,11 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({
     return [...customTemplates, ...templates];
   }, [customTemplates, templates]);
 
+  const didInitForOpenRef = React.useRef<boolean>(false);
+
   useEffect(() => {
     if (!isOpen) {
+      didInitForOpenRef.current = false;
       setSearchQuery('');
       setModalityFilter('ALL');
       setRegionFilter('ALL');
@@ -186,42 +189,48 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({
       setPreviewViewMode('structured');
       setUseForUpcoming(false);
       setMobileTab('list');
-    } else {
-      const currentUp = getUpcomingTemplate();
-      setActiveUpcoming(currentUp);
+      return;
+    }
 
-      if (initialPreviewTemplate) {
-        const normInit = getModalTemplateKey(initialPreviewTemplate);
-        const matchInit =
-          allAvailableTemplates.find(t => getModalTemplateKey(t) === normInit) ||
-          initialPreviewTemplate;
-        setSelectedPreview(matchInit);
-        setPreviewTab(getModalTemplateKey(matchInit));
-        setMobileTab('preview');
-        return;
-      }
+    if (didInitForOpenRef.current) {
+      return;
+    }
+    didInitForOpenRef.current = true;
 
-      const sourcePrompt = currentPrompt || currentUp?.promptText || '';
-      const activeIds = extractTemplateTagIds(sourcePrompt);
-      if (activeIds.length > 0) {
-        const preSelected: ModalTemplateItem[] = [];
-        for (const rawId of activeIds) {
-          const norm = rawId.replace(/^builtin_/i, '').toLowerCase();
-          const match = allAvailableTemplates.find(t => {
-            const tId = (t.id || '').replace(/^builtin_/i, '').toLowerCase();
-            const disp = getDisplayBadgeId(t).toLowerCase();
-            return tId === norm || disp === norm;
-          });
-          if (match && !preSelected.some(p => getModalTemplateKey(p) === getModalTemplateKey(match))) {
-            preSelected.push(match);
-          }
+    const currentUp = getUpcomingTemplate();
+    setActiveUpcoming(currentUp);
+
+    if (initialPreviewTemplate) {
+      const normInit = getModalTemplateKey(initialPreviewTemplate);
+      const matchInit =
+        allAvailableTemplates.find(t => getModalTemplateKey(t) === normInit) ||
+        initialPreviewTemplate;
+      setSelectedPreview(matchInit);
+      setPreviewTab(getModalTemplateKey(matchInit));
+      setMobileTab('preview');
+      return;
+    }
+
+    const sourcePrompt = currentPrompt || currentUp?.promptText || '';
+    const activeIds = extractTemplateTagIds(sourcePrompt);
+    if (activeIds.length > 0) {
+      const preSelected: ModalTemplateItem[] = [];
+      for (const rawId of activeIds) {
+        const norm = rawId.replace(/^builtin_/i, '').toLowerCase();
+        const match = allAvailableTemplates.find(t => {
+          const tId = (t.id || '').replace(/^builtin_/i, '').toLowerCase();
+          const disp = getDisplayBadgeId(t).toLowerCase();
+          return tId === norm || disp === norm;
+        });
+        if (match && !preSelected.some(p => getModalTemplateKey(p) === getModalTemplateKey(match))) {
+          preSelected.push(match);
         }
-        if (preSelected.length > 0) {
-          setSelectedTemplates(preSelected);
-          setSelectedPreview(preSelected[0]);
-          if (preSelected.length >= 2) {
-            setPreviewTab('combined');
-          }
+      }
+      if (preSelected.length > 0) {
+        setSelectedTemplates(preSelected);
+        setSelectedPreview(preSelected[0]);
+        if (preSelected.length >= 2) {
+          setPreviewTab('combined');
         }
       }
     }
@@ -552,8 +561,8 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({
           </div>
         )}
 
-        {/* Filter Controls Bar */}
-        <div className="p-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-3 flex-shrink-0">
+        {/* Filter Controls Bar (hidden on mobile Preview tab so preview content gets full height) */}
+        <div className={`p-3 sm:p-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2.5 sm:space-y-3 flex-shrink-0 ${mobileTab === 'preview' ? 'hidden md:block' : 'block'}`}>
           <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-center justify-between">
             {/* Search Input */}
             <div className="relative flex-1">
@@ -1068,10 +1077,10 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({
 
             {/* COMBINED PREVIEW TAB */}
             {selectedTemplates.length >= 2 && previewTab === 'combined' && parsedCombinedPreview ? (
-              <div className="flex-1 flex flex-col overflow-hidden p-4 sm:p-5">
-                <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800 flex-shrink-0">
-                  <div>
-                    <div className="flex items-center gap-2 mb-1 flex-wrap">
+              <div className="flex-1 flex flex-col min-h-0 overflow-hidden p-3 sm:p-5">
+                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2 sm:gap-3 pb-2.5 sm:pb-3 border-b border-slate-200 dark:border-slate-800 flex-shrink-0">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 mb-1 flex-wrap">
                       <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300 uppercase tracking-wide">
                         Combined Examination ({selectedTemplates.length} Templates)
                       </span>
@@ -1079,10 +1088,10 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({
                         Multi-Region Merge
                       </span>
                     </div>
-                    <h3 className="text-base sm:text-lg font-bold text-slate-900 dark:text-slate-100">
+                    <h3 className="text-sm sm:text-lg font-bold text-slate-900 dark:text-slate-100 leading-snug break-words">
                       {parsedCombinedPreview.title}
                     </h3>
-                    <p className="text-xs text-blue-600 dark:text-blue-400 mt-1 font-medium">
+                    <p className="text-xs text-blue-600 dark:text-blue-400 mt-1 font-medium hidden sm:block">
                       Dictate findings for any or all regions — observations will be accurately placed into their proper anatomical sections, while unmentioned areas retain full normal findings.
                     </p>
                   </div>
@@ -1090,7 +1099,7 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({
                   <button
                     type="button"
                     onClick={() => handleConfirmSelect(selectedTemplates, useForUpcoming)}
-                    className="flex items-center gap-1.5 px-4 py-2 bg-blue-600 hover:bg-blue-700 active:scale-95 text-white text-xs sm:text-sm font-bold rounded-xl shadow-md transition-all flex-shrink-0 cursor-pointer"
+                    className="w-full sm:w-auto flex items-center justify-center gap-1.5 px-4 py-2 bg-blue-600 hover:bg-blue-700 active:scale-95 text-white text-xs sm:text-sm font-bold rounded-xl shadow-md transition-all flex-shrink-0 cursor-pointer min-h-[38px]"
                   >
                     <Sparkles className="w-4 h-4 text-yellow-300" /> Combine &amp; Use ({selectedTemplates.length})
                   </button>
@@ -1187,16 +1196,16 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({
               </div>
             ) : selectedPreview && parsedPreview ? (
               /* SINGLE TEMPLATE PREVIEW TAB */
-              <div className="flex-1 flex flex-col overflow-hidden p-4 sm:p-5">
-                <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800 flex-shrink-0">
-                  <div>
-                    <div className="flex items-center gap-2 mb-1 flex-wrap">
+              <div className="flex-1 flex flex-col min-h-0 overflow-hidden p-3 sm:p-5">
+                <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2 sm:gap-3 pb-2.5 sm:pb-3 border-b border-slate-200 dark:border-slate-800 flex-shrink-0">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 mb-1 flex-wrap">
                       <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
-                        Template ID: {getDisplayBadgeId(selectedPreview)}
+                        ID: {getDisplayBadgeId(selectedPreview)}
                       </span>
                       {selectedPreview.isCustom && (
                         <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-fuchsia-100 text-fuchsia-800 dark:bg-fuchsia-950 dark:text-fuchsia-300 uppercase">
-                          Custom Template
+                          Custom
                         </span>
                       )}
                       <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300 uppercase tracking-wide">
@@ -1204,17 +1213,14 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({
                       </span>
                       {selectedPreview.docxBase64 && (
                         <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-300 flex items-center gap-1">
-                          📄 Word (.docx) Included
+                          📄 .docx
                         </span>
                       )}
                     </div>
-                    <h3 className="text-base sm:text-lg font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2 flex-wrap">
-                      <span>{parsedPreview.title}</span>
-                      <span className="text-xs font-mono font-bold px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 dark:bg-indigo-900/40 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-700">
-                        #{getDisplayBadgeId(selectedPreview)}
-                      </span>
+                    <h3 className="text-sm sm:text-lg font-bold text-slate-900 dark:text-slate-100 leading-snug break-words">
+                      {parsedPreview.title}
                     </h3>
-                    <p className="text-xs text-indigo-600 dark:text-indigo-400 mt-0.5">
+                    <p className="text-[11px] sm:text-xs text-indigo-600 dark:text-indigo-400 mt-0.5 hidden sm:block">
                       💡 Voice shortcut: Dictate <strong className="font-mono">"template id {getDisplayBadgeId(selectedPreview)}"</strong> in your audio to automatically merge this template!
                     </p>
                   </div>
@@ -1224,11 +1230,11 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({
                     const previewIdx = selectedTemplates.findIndex(t => getModalTemplateKey(t) === previewKey);
                     const isAdded = previewIdx !== -1;
                     return (
-                      <div className="flex items-center gap-2 flex-shrink-0 flex-wrap justify-end">
+                      <div className="flex items-center gap-2 flex-shrink-0 w-full sm:w-auto justify-end">
                         <button
                           type="button"
                           onClick={() => toggleTemplateSelection(selectedPreview)}
-                          className={`flex items-center gap-1 px-3 py-2 text-xs font-bold rounded-xl border transition-all cursor-pointer ${
+                          className={`flex-1 sm:flex-initial flex items-center justify-center gap-1 px-3 py-2 text-xs font-bold rounded-xl border transition-all cursor-pointer min-h-[38px] touch-manipulation ${
                             isAdded
                               ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600 shadow-xs'
                               : 'bg-blue-50 hover:bg-blue-100 text-blue-700 dark:bg-slate-800 dark:hover:bg-blue-950 dark:text-blue-300 border-blue-300 dark:border-blue-700'
@@ -1240,7 +1246,7 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({
                         <button
                           type="button"
                           onClick={() => handleConfirmSelect(selectedTemplates.length >= 2 && isAdded ? selectedTemplates : selectedPreview, useForUpcoming)}
-                          className="flex items-center gap-1.5 px-4 py-2 bg-blue-600 hover:bg-blue-700 active:scale-95 text-white text-xs sm:text-sm font-bold rounded-xl shadow-md transition-all cursor-pointer"
+                          className="flex-1 sm:flex-initial flex items-center justify-center gap-1.5 px-4 py-2 bg-blue-600 hover:bg-blue-700 active:scale-95 text-white text-xs sm:text-sm font-bold rounded-xl shadow-md transition-all cursor-pointer min-h-[38px] touch-manipulation"
                         >
                           <Check className="w-4 h-4" />
                           <span>{selectedTemplates.length >= 2 && isAdded ? `Apply Combined (${selectedTemplates.length})` : 'Use Template'}</span>
@@ -1251,7 +1257,7 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({
                 </div>
 
                 {/* Preview View Mode Switcher: Structured vs Formatted Report Paper */}
-                <div className="flex items-center justify-between gap-2 mt-2.5 flex-shrink-0">
+                <div className="flex items-center justify-between gap-2 mt-2 flex-shrink-0">
                   <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">Preview format:</span>
                   <div className="inline-flex items-center bg-slate-200/80 dark:bg-slate-800 p-0.5 rounded-lg border border-slate-300/70 dark:border-slate-700">
                     <button

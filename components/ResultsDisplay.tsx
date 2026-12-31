@@ -888,6 +888,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
 
   const handleSelectTemplateToMerge = async (template: ReportTemplate | ReportTemplate[]) => {
     setIsTemplateModalOpen(false);
+    setPreviewTemplateTarget(null);
     setIsMergingTemplate(true);
     setMergeFlexProgress(null);
     const switchCtrl = new AbortController();

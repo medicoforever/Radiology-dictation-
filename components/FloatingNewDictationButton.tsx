@@ -145,7 +145,7 @@ export const FloatingNewDictationButton: React.FC<FloatingNewDictationButtonProp
         bottom: 'max(0.875rem, calc(0.75rem + env(safe-area-inset-bottom, 0px)))',
         right: `${rightPx}px`,
         maxWidth: 'calc(100vw - 2rem)',
-        zIndex: 9999,
+        zIndex: 30,
         WebkitTransform: 'translate3d(0, 0, 0)',
         transform: 'translate3d(0, 0, 0)',
         willChange: 'transform, right',
