@@ -32,6 +32,49 @@
   animation: slideUp 0.22s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
+/* Mobile-first utilities: prevent stray horizontal viewport zoom & smooth scrolling */
+html, body {
+  overflow-x: clip;
+  max-width: 100%;
+  -webkit-text-size-adjust: 100%;
+}
+
+.no-scrollbar,
+.scrollbar-none {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar,
+.scrollbar-none::-webkit-scrollbar {
+  display: none;
+}
+
+/* Ensure tables inside the RTF editor stay horizontally scrollable instead of clipping on mobile */
+#rich-text-format-editor [contenteditable] table {
+  max-width: 100%;
+}
+
+@media (max-width: 639px) {
+  #rich-text-format-editor [contenteditable] table {
+    display: block;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    white-space: nowrap;
+  }
+  #rich-text-format-editor [contenteditable] th,
+  #rich-text-format-editor [contenteditable] td {
+    white-space: normal;
+    min-width: 96px;
+  }
+  /* Prevent awkward iOS auto-zoom when tapping selects/inputs/textareas */
+  input[type="text"],
+  input[type="search"],
+  select,
+  textarea {
+    font-size: 16px;
+  }
+}
+
 /* ==========================================================================
    MULTI-MODE THEMES
    Supported Modes: light, dark, colourful, magical, creative, soothing, sunset, ocean,

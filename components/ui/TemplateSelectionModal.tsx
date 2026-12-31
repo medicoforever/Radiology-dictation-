@@ -3,7 +3,7 @@ import { ReportTemplate } from '../../constants';
 import SearchIcon from '../icons/SearchIcon';
 import CloseIcon from '../icons/CloseIcon';
 import { FileText, Check, Sparkles, Filter, Eye, ArrowUp, ArrowDown } from 'lucide-react';
-import { isTableRowFinding, parseTableRow } from '../../services/docxService';
+import { isTableRowFinding, parseTableRow, findingsToRichHtml } from '../../services/docxService';
 import { getUpcomingTemplate, setUpcomingTemplate, clearUpcomingTemplate, subscribeToUpcomingTemplate, UpcomingTemplateConfig } from '../../services/upcomingTemplateService';
 import { getUserTemplates, getTemplateDisplayId } from '../../services/templateStorage';
 import { getBuiltInTemplateNumber } from '../../services/builtInTemplates';
@@ -16,6 +16,17 @@ export type ModalTemplateItem = ReportTemplate & {
   skillPrompt?: string;
 };
 
+export interface SuggestedTemplatePreviewItem {
+  rank: number;
+  id: string;
+  displayId: string;
+  name: string;
+  modality: string;
+  probability: number;
+  isCustom?: boolean;
+  templateObj: ReportTemplate;
+}
+
 interface TemplateSelectionModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -23,6 +34,8 @@ interface TemplateSelectionModalProps {
   onSelectTemplate: (template: ReportTemplate | ReportTemplate[]) => void;
   onSelectTemplates?: (templates: ReportTemplate[]) => void;
   currentPrompt?: string;
+  initialPreviewTemplate?: ReportTemplate | null;
+  suggestedTemplates?: SuggestedTemplatePreviewItem[];
 }
 
 interface RegionTag {
@@ -86,7 +99,16 @@ const getDisplayBadgeId = (t: ModalTemplateItem): string => {
   return getTemplateDisplayId(t as any) || (t.id || '').replace(/^builtin_/, '').replace('tpl_', '').replace(/^0+/, '') || '1';
 };
 
-const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({ isOpen, onClose, templates, onSelectTemplate, onSelectTemplates, currentPrompt }) => {
+const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({
+  isOpen,
+  onClose,
+  templates,
+  onSelectTemplate,
+  onSelectTemplates,
+  currentPrompt,
+  initialPreviewTemplate = null,
+  suggestedTemplates = [],
+}) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [modalityFilter, setModalityFilter] = useState<'ALL' | 'CUSTOM' | 'CT' | 'MRI' | 'US' | 'DX' | 'OTHER'>('ALL');
   const [regionFilter, setRegionFilter] = useState<string>('ALL');
@@ -94,6 +116,7 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({ isOpen,
   const [selectedPreview, setSelectedPreview] = useState<ModalTemplateItem | null>(null);
   const [selectedTemplates, setSelectedTemplates] = useState<ModalTemplateItem[]>([]);
   const [previewTab, setPreviewTab] = useState<'combined' | string>('combined');
+  const [previewViewMode, setPreviewViewMode] = useState<'structured' | 'report'>('structured');
   const [activeUpcoming, setActiveUpcoming] = useState<UpcomingTemplateConfig | null>(() => getUpcomingTemplate());
   const [useForUpcoming, setUseForUpcoming] = useState<boolean>(false);
   const [mobileTab, setMobileTab] = useState<'list' | 'preview'>('list');
@@ -160,11 +183,24 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({ isOpen,
       setSelectedPreview(null);
       setSelectedTemplates([]);
       setPreviewTab('combined');
+      setPreviewViewMode('structured');
       setUseForUpcoming(false);
       setMobileTab('list');
     } else {
       const currentUp = getUpcomingTemplate();
       setActiveUpcoming(currentUp);
+
+      if (initialPreviewTemplate) {
+        const normInit = getModalTemplateKey(initialPreviewTemplate);
+        const matchInit =
+          allAvailableTemplates.find(t => getModalTemplateKey(t) === normInit) ||
+          initialPreviewTemplate;
+        setSelectedPreview(matchInit);
+        setPreviewTab(getModalTemplateKey(matchInit));
+        setMobileTab('preview');
+        return;
+      }
+
       const sourcePrompt = currentPrompt || currentUp?.promptText || '';
       const activeIds = extractTemplateTagIds(sourcePrompt);
       if (activeIds.length > 0) {
@@ -189,7 +225,7 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({ isOpen,
         }
       }
     }
-  }, [isOpen, currentPrompt, allAvailableTemplates]);
+  }, [isOpen, currentPrompt, allAvailableTemplates, initialPreviewTemplate]);
 
   const toggleTemplateSelection = (template: ModalTemplateItem) => {
     const targetKey = getModalTemplateKey(template);
@@ -311,13 +347,15 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({ isOpen,
   // Set default preview to first filtered template
   useEffect(() => {
     if (filteredTemplates.length > 0) {
-      if (!selectedPreview || !filteredTemplates.some(t => t.name === selectedPreview.name)) {
+      if (!selectedPreview) {
+        setSelectedPreview(filteredTemplates[0]);
+      } else if (!initialPreviewTemplate && !filteredTemplates.some(t => t.name === selectedPreview.name)) {
         setSelectedPreview(filteredTemplates[0]);
       }
-    } else {
+    } else if (!initialPreviewTemplate) {
       setSelectedPreview(null);
     }
-  }, [filteredTemplates, selectedPreview]);
+  }, [filteredTemplates, selectedPreview, initialPreviewTemplate]);
 
   const parseTemplateDetails = (template: ReportTemplate | null) => {
     if (!template) return null;
@@ -372,6 +410,25 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({ isOpen,
     return parseTemplateDetails(selectedPreview);
   }, [selectedPreview]);
 
+  // Formatted paper HTML matching the actual RTF/DOCX report layout
+  const formattedPreviewHtml = useMemo(() => {
+    if (!parsedPreview) return '';
+    const lines: string[] = [];
+    if (parsedPreview.title) lines.push(parsedPreview.title);
+    if (parsedPreview.technique) lines.push(parsedPreview.technique);
+    if (parsedPreview.findings.length > 0) lines.push(...parsedPreview.findings);
+    if (parsedPreview.impression) {
+      const impPoints = parsedPreview.impression
+        .split(/\r?\n|###/)
+        .map(s => s.trim())
+        .filter(Boolean);
+      if (impPoints.length > 0) {
+        lines.push(`IMPRESSION:###${impPoints.join('###')}`);
+      }
+    }
+    return findingsToRichHtml(lines);
+  }, [parsedPreview]);
+
   // Parse combined details when multiple templates are selected
   const parsedCombinedPreview = useMemo(() => {
     if (selectedTemplates.length < 2) return null;
@@ -406,32 +463,71 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({ isOpen,
       aria-labelledby="template-modal-title"
     >
       <div
-        className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl w-full max-w-5xl xl:max-w-6xl 2xl:max-w-7xl flex flex-col h-[92vh] max-h-[900px] overflow-hidden"
+        className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-t-2xl sm:rounded-2xl shadow-2xl w-full max-w-5xl xl:max-w-6xl 2xl:max-w-7xl flex flex-col h-[95dvh] sm:h-[92vh] max-h-[920px] overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <header className="p-4 sm:px-6 border-b border-slate-200 dark:border-slate-800 flex justify-between items-center bg-slate-50/70 dark:bg-slate-950/50 flex-shrink-0">
-          <div>
+        <header className="p-3 sm:p-4 sm:px-6 border-b border-slate-200 dark:border-slate-800 flex justify-between items-center gap-2 bg-slate-50/70 dark:bg-slate-950/50 flex-shrink-0">
+          <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <span className="p-1.5 rounded-lg bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300">
-                <FileText className="w-5 h-5" />
+              <span className="p-1.5 rounded-lg bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300 shrink-0">
+                <FileText className="w-4 h-4 sm:w-5 sm:h-5" />
               </span>
-              <h2 id="template-modal-title" className="text-lg font-bold text-slate-900 dark:text-slate-100">
+              <h2 id="template-modal-title" className="text-base sm:text-lg font-bold text-slate-900 dark:text-slate-100 truncate">
                 Radiology Report Template Library
               </h2>
             </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Click any template to preview &amp; <strong>Use This Template</strong> — or tick <strong>Merge</strong> on 2+ templates ({allAvailableTemplates.length} built-in &amp; custom) to combine them into one report.
+            <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 mt-0.5 line-clamp-2 sm:line-clamp-none">
+              Tap any template to preview &amp; <strong>Use This Template</strong> — or tick <strong>Merge</strong> on 2+ templates ({allAvailableTemplates.length} built-in &amp; custom).
             </p>
           </div>
           <button 
             onClick={onClose} 
-            className="p-1.5 rounded-xl hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 transition-colors" 
+            className="p-2 rounded-xl hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 transition-colors min-w-[40px] min-h-[40px] flex items-center justify-center shrink-0 cursor-pointer" 
             aria-label="Close template selection"
           >
             <CloseIcon className="w-5 h-5" />
           </button>
         </header>
+
+        {/* Suggested Templates Quick-Switcher Strip (compare ranked matches before adding) */}
+        {suggestedTemplates.length > 0 && (
+          <div className="bg-emerald-50/90 dark:bg-emerald-950/40 border-b border-emerald-200 dark:border-emerald-800/70 px-3 sm:px-6 py-2 flex items-center gap-1.5 overflow-x-auto no-scrollbar flex-shrink-0">
+            <span className="text-[11px] font-bold text-emerald-800 dark:text-emerald-300 shrink-0 mr-1 flex items-center gap-1">
+              <Eye className="w-3.5 h-3.5" />
+              <span>Suggested:</span>
+            </span>
+            {suggestedTemplates.map((item) => {
+              const sKey = getModalTemplateKey(item.templateObj);
+              const isPreviewingThis = selectedPreview ? getModalTemplateKey(selectedPreview) === sKey : false;
+              return (
+                <button
+                  key={`sug-sw-${item.rank}-${item.id}`}
+                  type="button"
+                  onClick={() => {
+                    const match = allAvailableTemplates.find(t => getModalTemplateKey(t) === sKey) || item.templateObj;
+                    setSelectedPreview(match);
+                    setPreviewTab(sKey);
+                    setMobileTab('preview');
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-all shrink-0 cursor-pointer border min-h-[34px] touch-manipulation ${
+                    isPreviewingThis
+                      ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
+                      : 'bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 border-emerald-300 dark:border-emerald-700 hover:bg-emerald-100 dark:hover:bg-emerald-900/50'
+                  }`}
+                >
+                  <span className={`font-extrabold ${isPreviewingThis ? 'text-emerald-100' : 'text-emerald-700 dark:text-emerald-300'}`}>
+                    #{item.rank}
+                  </span>
+                  <span className="max-w-[180px] truncate">{item.name}</span>
+                  <span className={`text-[10px] font-bold ${isPreviewingThis ? 'text-emerald-100' : 'text-slate-500 dark:text-slate-400'}`}>
+                    {Math.round(item.probability * 100)}%
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         {/* Active Upcoming Template Banner */}
         {activeUpcoming && (
@@ -754,6 +850,9 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({ isOpen,
                           setSelectedPreview(template);
                           if (selectedTemplates.length >= 2) {
                             setPreviewTab(templateKey);
+                          }
+                          if (typeof window !== 'undefined' && window.innerWidth < 768) {
+                            setMobileTab('preview');
                           }
                         }}
                         onDoubleClick={() => {
@@ -1151,8 +1250,52 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({ isOpen,
                   })()}
                 </div>
 
+                {/* Preview View Mode Switcher: Structured vs Formatted Report Paper */}
+                <div className="flex items-center justify-between gap-2 mt-2.5 flex-shrink-0">
+                  <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">Preview format:</span>
+                  <div className="inline-flex items-center bg-slate-200/80 dark:bg-slate-800 p-0.5 rounded-lg border border-slate-300/70 dark:border-slate-700">
+                    <button
+                      type="button"
+                      onClick={() => setPreviewViewMode('structured')}
+                      className={`px-2.5 py-1 text-[11px] font-bold rounded-md transition-all cursor-pointer ${
+                        previewViewMode === 'structured'
+                          ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      Structured
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewViewMode('report')}
+                      className={`px-2.5 py-1 text-[11px] font-bold rounded-md transition-all cursor-pointer ${
+                        previewViewMode === 'report'
+                          ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      Report Look
+                    </button>
+                  </div>
+                </div>
+
                 {/* Report Content Preview Body */}
-                <div className="flex-1 overflow-y-auto mt-3 pr-1 space-y-4 text-xs font-mono">
+                <div className="flex-1 overflow-y-auto mt-2.5 pr-1 space-y-4 text-xs font-mono">
+                  {previewViewMode === 'report' ? (
+                    <div className="bg-slate-200/80 dark:bg-slate-950/90 p-2.5 sm:p-4 rounded-xl border border-slate-300 dark:border-slate-700 overflow-x-auto">
+                      <div
+                        className="bg-white text-slate-900 rounded-lg border border-slate-300 shadow-sm p-4 sm:p-6 mx-auto max-w-2xl break-words overflow-x-auto"
+                        style={{
+                          fontFamily: "'Times New Roman', Times, serif",
+                          fontSize: '11.5pt',
+                          lineHeight: '1.25',
+                          color: '#0f172a',
+                        }}
+                        dangerouslySetInnerHTML={{ __html: formattedPreviewHtml }}
+                      />
+                    </div>
+                  ) : (
+                    <>
                   {/* Technique */}
                   {parsedPreview.technique && (
                     <div className="bg-white dark:bg-slate-900 p-3 rounded-xl border border-slate-200 dark:border-slate-800">
@@ -1262,6 +1405,8 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({ isOpen,
                       {parsedPreview.impression}
                     </p>
                   </div>
+                    </>
+                  )}
                 </div>
 
                 {/* Bottom Action Footer */}

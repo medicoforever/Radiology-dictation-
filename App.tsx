@@ -3903,7 +3903,7 @@ const App: React.FC = () => {
   };
 
   return (
-    <div className={`min-h-screen w-full bg-gray-50 dark:bg-slate-900 flex flex-col items-center justify-start sm:justify-center p-2 sm:p-4 md:p-6 font-sans transition-colors duration-300 ${!isPowerMode ? 'low-power-active' : ''}`}>
+    <div className={`min-h-screen w-full bg-gray-50 dark:bg-slate-900 flex flex-col items-center justify-start sm:justify-center p-2 pb-24 sm:p-4 sm:pb-6 md:p-6 font-sans transition-colors duration-300 ${!isPowerMode ? 'low-power-active' : ''}`}>
       {!isPowerMode && (
         <style>{`
           .low-power-mode *, .low-power-mode *::before, .low-power-mode *::after {
@@ -4280,9 +4280,9 @@ const App: React.FC = () => {
                 <span>?</span>
               </button>
             </div>
-            <div className="flex flex-col sm:flex-row sm:flex-wrap justify-center items-center gap-3 sm:gap-x-5 sm:gap-y-2.5">
+            <div className="flex flex-col sm:flex-row sm:flex-wrap justify-center items-stretch sm:items-center gap-3 sm:gap-x-5 sm:gap-y-2.5 w-full min-w-0">
               {(status === AppStatus.Idle || isContinuousSessionReady) && (mode === 'single' || mode === 'batch' || mode === 'autonomous') && (
-                  <div className="flex items-center gap-2 w-full sm:w-auto justify-between sm:justify-start">
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-2 w-full sm:w-auto min-w-0">
                       <div className="flex items-center gap-1 whitespace-nowrap">
                         <label htmlFor="model-select" className="text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-300" title="Top models (4 Hydrogen, 3.8 Flash) give highest accuracy; Robotics ER-2 Preview is currently most stable with minimal busy errors">AI Model:</label>
                         <button
@@ -4299,13 +4299,13 @@ const App: React.FC = () => {
                           id="model-select"
                           value={selectedModel}
                           onChange={(e) => handleManualModelSelect(e.target.value)}
-                          className="bg-white border border-slate-300 text-slate-900 text-xs sm:text-sm rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 block p-2 flex-grow sm:flex-grow-0 dark:bg-slate-700 dark:border-slate-600 dark:placeholder-slate-400 dark:text-white font-medium"
+                          className="bg-white border border-slate-300 text-slate-900 text-xs sm:text-sm rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 block p-2 w-full min-w-0 max-w-full sm:w-auto dark:bg-slate-700 dark:border-slate-600 dark:placeholder-slate-400 dark:text-white font-medium truncate"
                       >
                           <TieredModelOptgroups />
                       </select>
                   </div>
               )}
-              <div className="flex items-center gap-2 w-full sm:w-auto justify-between sm:justify-start">
+              <div className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-2 w-full sm:w-auto min-w-0">
                   <div className="flex items-center gap-1 whitespace-nowrap">
                     <label htmlFor="routing-policy-select" className="text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-300" title="Controls how backup models are selected automatically if a model is temporarily busy or reaches its daily limit">
                       {ROUTING_POLICY_FIELD_LABEL}:
@@ -4328,7 +4328,7 @@ const App: React.FC = () => {
                           setModelFallbackPolicy(next);
                           setFallbackPolicy(next);
                       }}
-                      className="bg-white border border-slate-300 text-slate-900 text-xs sm:text-sm rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 block p-2 flex-grow sm:flex-grow-0 dark:bg-slate-700 dark:border-slate-600 dark:text-white font-medium"
+                      className="bg-white border border-slate-300 text-slate-900 text-xs sm:text-sm rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 block p-2 w-full min-w-0 max-w-full sm:w-auto dark:bg-slate-700 dark:border-slate-600 dark:text-white font-medium truncate"
                   >
                       <option value="top_and_medium">{ROUTING_POLICY_LABELS.top_and_medium.optionLabel}</option>
                       <option value="top_only">{ROUTING_POLICY_LABELS.top_only.optionLabel}</option>

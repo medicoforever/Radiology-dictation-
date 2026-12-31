@@ -27,7 +27,11 @@ const DOCX_HEADING_RUN_STYLE = {
   font: 'Times New Roman',
   size: 24,
   bold: true,
-  color: '000000',
+  color: '0F172A',
+};
+
+const DOCX_DEFAULT_PARAGRAPH_SPACING = {
+  spacing: { before: 0, after: 0, line: 240 },
 };
 
 const DOCX_TIMES_12PT_STYLES = {
@@ -36,11 +40,13 @@ const DOCX_TIMES_12PT_STYLES = {
       run: {
         font: 'Times New Roman',
         size: 24,
+        color: '0F172A',
       },
+      paragraph: DOCX_DEFAULT_PARAGRAPH_SPACING,
     },
-    heading1: { run: DOCX_HEADING_RUN_STYLE },
-    heading2: { run: DOCX_HEADING_RUN_STYLE },
-    heading3: { run: DOCX_HEADING_RUN_STYLE },
+    heading1: { run: DOCX_HEADING_RUN_STYLE, paragraph: DOCX_DEFAULT_PARAGRAPH_SPACING },
+    heading2: { run: DOCX_HEADING_RUN_STYLE, paragraph: DOCX_DEFAULT_PARAGRAPH_SPACING },
+    heading3: { run: DOCX_HEADING_RUN_STYLE, paragraph: DOCX_DEFAULT_PARAGRAPH_SPACING },
   },
 };
 
@@ -1319,36 +1325,35 @@ export function generateRtfDocument(htmlOrText: string, title = 'Radiology Repor
         }
 
         if (tag === 'UL' || tag === 'OL') {
-          const lis = el.querySelectorAll('li');
-          lis.forEach(li => {
+          const isOrdered = tag === 'OL';
+          const lis = el.querySelectorAll(':scope > li');
+          lis.forEach((li, liIdx) => {
             let liRuns = '';
             for (let i = 0; i < li.childNodes.length; i++) {
               liRuns += processInlineRuns(li.childNodes[i]);
             }
             const cleanLi = liRuns.replace(/^(?:•|&bull;|&#8226;|[-*]|\s)+/, '').trim();
             if (cleanLi) {
-              paragraphs.push(`\\pard\\fi-360\\li720\\sa20\\sl240\\slmult1\\f0\\fs24\\b\\bullet   ${cleanLi}\\b0\\par`);
+              const marker = isOrdered ? `${liIdx + 1}. ` : '\\bullet   ';
+              const liHasBold = Boolean(li.querySelector('strong, b')) || /font-weight\s*:\s*(?:bold|[6-9]00)/i.test(li.getAttribute('style') || '');
+              paragraphs.push(`\\pard\\fi-360\\li720\\sa20\\sl240\\slmult1\\f0\\fs24${liHasBold ? '\\b' : ''}${marker}${cleanLi}${liHasBold ? '\\b0' : ''}\\par`);
             }
           });
           return;
         }
 
         if (el.classList.contains('impression-section')) {
-          paragraphs.push(`\\pard\\sa80\\sb160\\f0\\b\\ul\\fs24 IMPRESSION:\\ul0\\b0\\par`);
-          const items = el.querySelectorAll('li, p');
-          if (items.length > 0) {
-            items.forEach(item => {
-              const raw = ((item as HTMLElement).innerText || item.textContent || '').trim();
-              if (/^IMPRESSION:?$/i.test(raw)) return; // Header already added
-              let itemRuns = '';
-              for (let i = 0; i < item.childNodes.length; i++) {
-                itemRuns += processInlineRuns(item.childNodes[i]);
-              }
-              const clean = itemRuns.replace(/^(?:•|&bull;|&#8226;|[-*]|\s)+/, '').trim();
-              if (clean) {
-                paragraphs.push(`\\pard\\fi-360\\li720\\sa20\\sl240\\slmult1\\f0\\fs24\\b\\bullet   ${clean}\\b0\\par`);
-              }
-            });
+          const children = Array.from(el.childNodes);
+          const hasHeadingChild = children.some((c) => {
+            if (c.nodeType !== Node.ELEMENT_NODE) return false;
+            const cel = c as HTMLElement;
+            return /^(?:FINAL\s+)?IMPRESSION\b|^OPINION:?$/i.test((cel.textContent || '').trim());
+          });
+          if (!hasHeadingChild) {
+            paragraphs.push(`\\pard\\sa80\\sb160\\f0\\b\\ul\\fs24 IMPRESSION:\\ul0\\b0\\par`);
+          }
+          for (let i = 0; i < children.length; i++) {
+            processBlock(children[i]);
           }
           return;
         }
@@ -1389,7 +1394,7 @@ export function generateRtfDocument(htmlOrText: string, title = 'Radiology Repor
                 }
                 const content = cellRuns.trim();
                 const formatted = isHeader ? `\\b ${content}\\b0 ` : content;
-                rowCells += `\\pard\\intbl\\sl276\\slmult1\\fs22 ${formatted || ' '}\\cell `;
+                rowCells += `\\pard\\intbl\\sl240\\slmult1\\fs24 ${formatted || ' '}\\cell `;
               });
               rowCells += `\\row`;
               paragraphs.push(rowCells);
@@ -1399,16 +1404,24 @@ export function generateRtfDocument(htmlOrText: string, title = 'Radiology Repor
         }
 
         if (tag === 'P') {
-          const rawText = (el.innerText || el.textContent || '').trim();
-          if (/^clinical\s*(profile|history):/i.test(rawText)) {
-            paragraphs.push(`\\pard\\sa40\\sb0\\sl240\\slmult1\\i\\fs24 ${escapeRtf(rawText)}\\i0\\par`);
+          const rawText = (el.innerText || el.textContent || '').replace(/[\u200B\u00A0]/g, '').trim();
+          const pStyle = el.getAttribute('style') || '';
+          const alignCmd = /text-align\s*:\s*center/i.test(pStyle)
+            ? '\\qc'
+            : /text-align\s*:\s*right/i.test(pStyle)
+              ? '\\qr'
+              : /text-align\s*:\s*justify/i.test(pStyle)
+                ? '\\qj'
+                : '';
+          if (!rawText) {
+            paragraphs.push(`\\pard\\sa0\\sb0\\sl240\\slmult1\\fs24\\par`);
           } else {
             let pRuns = '';
             for (let i = 0; i < el.childNodes.length; i++) {
               pRuns += processInlineRuns(el.childNodes[i]);
             }
             if (pRuns.trim()) {
-              paragraphs.push(`\\pard\\sa0\\sb0\\sl240\\slmult1\\fs24 ${pRuns.trim()}\\par`);
+              paragraphs.push(`\\pard${alignCmd}\\sa0\\sb0\\sl240\\slmult1\\fs24 ${pRuns.trim()}\\par`);
             }
           }
           return;
@@ -1427,7 +1440,7 @@ export function generateRtfDocument(htmlOrText: string, title = 'Radiology Repor
       processBlock(tempDiv.childNodes[i]);
     }
 
-    if (!seenH1 && cleanTitle) {
+    if (!seenH1 && paragraphs.length === 0 && cleanTitle) {
       paragraphs.unshift(`\\pard\\qc\\sa180\\sb60\\b\\ul\\fs24 ${escapeRtf(cleanTitle)}\\ul0\\b0\\par`);
     }
   } else {
@@ -1747,11 +1760,31 @@ const DOCX_LIST_NUMBERING_CONFIG = [
       alignment: AlignmentType.LEFT,
       style: {
         paragraph: {
-          indent: { left: 360 * (level + 1), hanging: 180 },
+          indent: { left: 400 + level * 360, hanging: 200 },
         },
         run: {
           font: 'Times New Roman',
           size: 24,
+          color: '0F172A',
+        },
+      },
+    })),
+  },
+  {
+    reference: 'raddoc-bullet-list-bold',
+    levels: [0, 1, 2, 3].map((level) => ({
+      level,
+      format: LevelFormat.BULLET,
+      text: level === 0 ? '\u2022' : level === 1 ? 'o' : '\u25AA',
+      alignment: AlignmentType.LEFT,
+      style: {
+        paragraph: {
+          indent: { left: 400 + level * 360, hanging: 200 },
+        },
+        run: {
+          font: 'Times New Roman',
+          size: 24,
+          bold: true,
           color: '0F172A',
         },
       },
@@ -1766,7 +1799,7 @@ const DOCX_LIST_NUMBERING_CONFIG = [
       alignment: AlignmentType.LEFT,
       style: {
         paragraph: {
-          indent: { left: 360 * (level + 1), hanging: 240 },
+          indent: { left: 400 + level * 360, hanging: 240 },
         },
         run: {
           font: 'Times New Roman',
@@ -1936,7 +1969,7 @@ function parseBorderCss(raw: string | undefined): { style: typeof BorderStyle.SI
   if (!raw) return undefined;
   const lower = raw.trim().toLowerCase();
   if (!lower || lower === 'none' || /^0(?:px|pt)?\b/.test(lower)) return undefined;
-  const tokens = raw.trim().split(/\s+/);
+  const tokens = raw.trim().match(/(?:rgba?\([^)]*\)|\S+)/gi) || [];
   let widthPt = 0.75;
   let color: string | undefined;
   for (const tok of tokens) {
@@ -2093,13 +2126,13 @@ export async function generateDocxFromHtml(html: string, title = 'Radiology Repo
   const doc = parser.parseFromString(html, 'text/html');
   const body = doc.body;
 
-  const hasH1 = !!body.querySelector('h1');
-  if (cleanTitle && !hasH1) {
+  const hasBodyContent = (body.textContent || '').replace(/[\u200B\u00A0]/g, '').trim().length > 0 || Boolean(body.querySelector('table, img, ul, ol'));
+  if (cleanTitle && !hasBodyContent) {
     paragraphs.push(
       new Paragraph({
         heading: HeadingLevel.HEADING_1,
         alignment: AlignmentType.CENTER,
-        spacing: { before: 120, after: 120, line: 240 },
+        spacing: { before: 0, after: 120, line: 240 },
         children: [
           new TextRun({
             text: cleanTitle,
@@ -2130,7 +2163,7 @@ export async function generateDocxFromHtml(html: string, title = 'Radiology Repo
       subScript: styles.subScript || undefined,
       font: styles.font || 'Times New Roman',
       size: styles.size || 24,
-      color: styles.color || (resolvedBold ? '0F172A' : '334155'),
+      color: styles.color || '0F172A',
     });
   }
 
@@ -2219,10 +2252,12 @@ export async function generateDocxFromHtml(html: string, title = 'Radiology Repo
   ) {
     const isOrdered = listEl.tagName.toLowerCase() === 'ol';
     const listStyles = applyElementInlineStyles(listEl, inheritedStyles);
+    const listStyleMap = getInlineStyleMap(listEl);
+    const listMargins = parseMarginTopBottomTwips(listStyleMap);
     const listItems = getDirectListItems(listEl);
     const clampedLevel = Math.min(level, 3);
 
-    listItems.forEach((li) => {
+    listItems.forEach((li, liIdx) => {
       const liStyles = applyElementInlineStyles(li, listStyles);
       const liStyleMap = getInlineStyleMap(li);
       const liMargins = parseMarginTopBottomTwips(liStyleMap);
@@ -2247,17 +2282,24 @@ export async function generateDocxFromHtml(html: string, title = 'Radiology Repo
       const textContent = (inlineFragment.textContent || '').replace(/[\u200B\u00A0]/g, '').trim();
       if (textContent.length > 0) {
         const runs = parseInlineRuns(inlineFragment, liStyles, { isRoot: true, stripLeadingBullet: !isOrdered });
+        const hasBoldRun = Boolean(liStyles.bold) || Boolean(inlineFragment.querySelector('strong, b'));
+        const isFirst = liIdx === 0;
+        const isLast = liIdx === listItems.length - 1;
         if (runs.length > 0) {
           target.push(
             new Paragraph({
               numbering: {
-                reference: isOrdered ? 'raddoc-ordered-list' : 'raddoc-bullet-list',
+                reference: isOrdered
+                  ? 'raddoc-ordered-list'
+                  : hasBoldRun
+                    ? 'raddoc-bullet-list-bold'
+                    : 'raddoc-bullet-list',
                 level: clampedLevel,
               },
               alignment: liAlign,
               spacing: {
-                before: liMargins.before ?? 0,
-                after: liMargins.after ?? 20,
+                before: liMargins.before ?? (isFirst ? (listMargins.before ?? 0) : 0),
+                after: liMargins.after ?? (isLast ? (listMargins.after ?? 20) : 20),
                 line: 240,
               },
               children: runs,
@@ -2290,8 +2332,26 @@ export async function generateDocxFromHtml(html: string, title = 'Radiology Repo
 
     const hasBorderAttr = tableEl.getAttribute('border') !== '0' && tableEl.getAttribute('border') !== null;
     const resolvedBorder = cellBorderParsed || tableBorderParsed || (hasBorderAttr
-      ? { style: BorderStyle.SINGLE, size: 4, color: '000000' }
+      ? { style: BorderStyle.SINGLE, size: 6, color: '000000' }
       : { style: BorderStyle.SINGLE, size: 4, color: 'CBD5E1' });
+
+    // Compute consistent column grid widths summing to 9360 twips (6.5 in printable width on Letter w/ 1in margins)
+    let maxCols = 1;
+    rows.forEach((r) => {
+      let colSum = 0;
+      for (let i = 0; i < r.children.length; i++) {
+        const ch = r.children[i] as HTMLElement;
+        const chTag = ch.tagName.toLowerCase();
+        if (chTag === 'th' || chTag === 'td') {
+          colSum += Math.max(1, parseInt(ch.getAttribute('colspan') || '1', 10) || 1);
+        }
+      }
+      if (colSum > maxCols) maxCols = colSum;
+    });
+    const baseColWidth = Math.floor(9360 / maxCols);
+    const columnWidths = Array.from({ length: maxCols }, (_, idx) =>
+      idx === maxCols - 1 ? 9360 - baseColWidth * (maxCols - 1) : baseColWidth
+    );
 
     const tableRows: TableRow[] = [];
     rows.forEach((r) => {
@@ -2330,6 +2390,24 @@ export async function generateDocxFromHtml(html: string, title = 'Radiology Repo
         const colSpan = colSpanAttr > 1 ? colSpanAttr : undefined;
         const rowSpan = rowSpanAttr > 1 ? rowSpanAttr : undefined;
 
+        // Parse padding from inline CSS if present
+        let padTop = 80;
+        let padBottom = 80;
+        let padLeft = 120;
+        let padRight = 120;
+        if (cStyleMap['padding']) {
+          const pp = cStyleMap['padding'].split(/\s+/).filter(Boolean);
+          if (pp.length === 1) {
+            const v = parseCssLengthToTwips(pp[0]);
+            if (v !== undefined) { padTop = padBottom = padLeft = padRight = v; }
+          } else if (pp.length >= 2) {
+            const v = parseCssLengthToTwips(pp[0]);
+            const h = parseCssLengthToTwips(pp[1]);
+            if (v !== undefined) { padTop = padBottom = v; }
+            if (h !== undefined) { padLeft = padRight = h; }
+          }
+        }
+
         const baseCellStyle = applyElementInlineStyles(
           c,
           isHeader ? { bold: true, color: '0F172A' } : { color: '0F172A' }
@@ -2349,7 +2427,7 @@ export async function generateDocxFromHtml(html: string, title = 'Radiology Repo
                 cellChildren.push(
                   new Paragraph({
                     alignment: cAlign,
-                    spacing: { before: 20, after: 20, line: 240 },
+                    spacing: { before: 0, after: 0, line: 240 },
                     children: [makeTextRun(t, baseCellStyle)],
                   })
                 );
@@ -2369,7 +2447,7 @@ export async function generateDocxFromHtml(html: string, title = 'Radiology Repo
                   cellChildren.push(
                     new Paragraph({
                       alignment: parseAlignment(cel, getInlineStyleMap(cel)) ?? cAlign,
-                      spacing: { before: 20, after: 20, line: 240 },
+                      spacing: { before: 0, after: 0, line: 240 },
                       children: runs,
                     })
                   );
@@ -2382,7 +2460,7 @@ export async function generateDocxFromHtml(html: string, title = 'Radiology Repo
           cellChildren.push(
             new Paragraph({
               alignment: cAlign,
-              spacing: { before: 20, after: 20, line: 240 },
+              spacing: { before: 0, after: 0, line: 240 },
               children: runs.length > 0 ? runs : [new TextRun({ text: ' ', font: 'Times New Roman', size: 24 })],
             })
           );
@@ -2403,7 +2481,7 @@ export async function generateDocxFromHtml(html: string, title = 'Radiology Repo
             verticalAlign: cVAlign,
             columnSpan: colSpan,
             rowSpan: rowSpan,
-            margins: { top: 80, bottom: 80, left: 120, right: 120 },
+            margins: { top: padTop, bottom: padBottom, left: padLeft, right: padRight },
           })
         );
       });
@@ -2414,7 +2492,8 @@ export async function generateDocxFromHtml(html: string, title = 'Radiology Repo
     if (tableRows.length === 0) return null;
 
     return new Table({
-      width: { size: 100, type: WidthType.PERCENTAGE },
+      width: { size: 9360, type: WidthType.DXA },
+      columnWidths,
       borders: {
         top: resolvedBorder,
         bottom: resolvedBorder,
@@ -2427,12 +2506,17 @@ export async function generateDocxFromHtml(html: string, title = 'Radiology Repo
     });
   }
 
-  function processBlockNode(node: Node, inheritedStyles: InlineRunStyle = {}) {
+  function processBlockNode(
+    node: Node,
+    inheritedStyles: InlineRunStyle = {},
+    inheritedAlignment?: (typeof AlignmentType)[keyof typeof AlignmentType]
+  ) {
     if (node.nodeType === Node.TEXT_NODE) {
       const text = (node.textContent || '').trim();
       if (text) {
         paragraphs.push(
           new Paragraph({
+            alignment: inheritedAlignment,
             spacing: { before: 0, after: 0, line: 240 },
             children: parseInlineRuns(node, inheritedStyles),
           })
@@ -2448,7 +2532,7 @@ export async function generateDocxFromHtml(html: string, title = 'Radiology Repo
 
     const styleMap = getInlineStyleMap(el);
     const margins = parseMarginTopBottomTwips(styleMap);
-    const alignment = parseAlignment(el, styleMap);
+    const alignment = parseAlignment(el, styleMap) ?? inheritedAlignment;
     const bottomBorder = parseBorderCss(styleMap['border-bottom']);
 
     // Horizontal rule
@@ -2484,16 +2568,13 @@ export async function generateDocxFromHtml(html: string, title = 'Radiology Repo
               ? HeadingLevel.HEADING_3
               : undefined;
 
-      const defaultBefore = tag === 'h1' ? 120 : tag === 'h2' ? 160 : 120;
-      const defaultAfter = tag === 'h1' ? 120 : tag === 'h2' ? 80 : 60;
-
       paragraphs.push(
         new Paragraph({
           heading: headingLevel,
           alignment: alignment ?? (isH1 ? AlignmentType.CENTER : AlignmentType.LEFT),
           spacing: {
-            before: margins.before ?? defaultBefore,
-            after: margins.after ?? defaultAfter,
+            before: margins.before ?? 0,
+            after: margins.after ?? 0,
             line: 240,
           },
           border: bottomBorder
@@ -2534,12 +2615,12 @@ export async function generateDocxFromHtml(html: string, title = 'Radiology Repo
     // Impression section container — do NOT duplicate IMPRESSION: heading if already present inside
     if (el.classList.contains('impression-section')) {
       const hasImpressionHeading = Array.from(el.querySelectorAll('p, h1, h2, h3, h4, h5, h6, div')).some((child) =>
-        /^IMPRESSION:?$/i.test((child.textContent || '').trim())
+        /^(?:FINAL\s+)?IMPRESSION\b|^OPINION:?$/i.test((child.textContent || '').trim())
       );
       if (!hasImpressionHeading) {
         paragraphs.push(
           new Paragraph({
-            spacing: { before: 120, after: 40, line: 240 },
+            spacing: { before: margins.before ?? 120, after: 40, line: 240 },
             children: [
               new TextRun({
                 text: 'IMPRESSION:',
@@ -2555,7 +2636,7 @@ export async function generateDocxFromHtml(html: string, title = 'Radiology Repo
       }
       const sectionStyle = applyElementInlineStyles(el, inheritedStyles);
       for (let i = 0; i < el.childNodes.length; i++) {
-        processBlockNode(el.childNodes[i], sectionStyle);
+        processBlockNode(el.childNodes[i], sectionStyle, alignment);
       }
       return;
     }
@@ -2591,7 +2672,7 @@ export async function generateDocxFromHtml(html: string, title = 'Radiology Repo
 
     if (hasBlockChildren) {
       for (let i = 0; i < el.childNodes.length; i++) {
-        processBlockNode(el.childNodes[i], blockStyle);
+        processBlockNode(el.childNodes[i], blockStyle, alignment);
       }
       return;
     }
@@ -2601,7 +2682,7 @@ export async function generateDocxFromHtml(html: string, title = 'Radiology Repo
       paragraphs.push(
         new Paragraph({
           spacing: { before: 0, after: 0, line: 240 },
-          children: [],
+          children: [new TextRun({ text: '', font: 'Times New Roman', size: 24 })],
         })
       );
       return;
@@ -2638,6 +2719,7 @@ export async function generateDocxFromHtml(html: string, title = 'Radiology Repo
   }
 
   const documentDoc = new Document({
+    title: cleanTitle || 'Radiology Report',
     styles: DOCX_TIMES_12PT_STYLES,
     numbering: {
       config: DOCX_LIST_NUMBERING_CONFIG,

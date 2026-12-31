@@ -5061,7 +5061,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                                                 onTouchStart={!isCurrentlyActive ? (e) => handleRowTouchStart(e, batch.id, index) : undefined}
                                                                 onTouchMove={!isCurrentlyActive ? (e) => handleRowTouchMove(e, batch.id) : undefined}
                                                                 onTouchEnd={!isCurrentlyActive ? () => handleRowTouchEnd(batch.id) : undefined}
-                                                                className={`finding-item relative group p-3 ${(isReorderingThisBatch || isMergingThisBatch) ? 'pl-16 select-none cursor-grab active:cursor-grabbing' : 'pl-11 cursor-pointer'} pr-28 sm:pr-24 border-l-4 rounded-r-lg transition-all duration-200 ${
+                                                                className={`finding-item relative group p-3 ${(isReorderingThisBatch || isMergingThisBatch) ? 'pl-16 select-none cursor-grab active:cursor-grabbing' : 'pl-11 cursor-pointer'} pr-3 sm:pr-28 border-l-4 rounded-r-lg transition-all duration-200 ${
                                                                     isDragOverTarget
                                                                     ? 'bg-green-100 border-green-500 dark:bg-green-900/30 dark:border-green-500 ring-2 ring-green-200 dark:ring-green-700'
                                                                     : isMergeSource
@@ -5221,26 +5221,26 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                                                             )}
                                                                         </div>
                                                                         {isDictatingThis ? (
-                                                                            <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-2 bg-white dark:bg-slate-800 p-1 rounded-full shadow-lg border border-slate-200 dark:border-slate-700">
+                                                                            <div className="mt-2 sm:mt-0 sm:absolute sm:right-2 sm:top-1/2 sm:-translate-y-1/2 inline-flex items-center gap-2 bg-white dark:bg-slate-800 p-1.5 sm:p-1 rounded-full shadow-lg border border-slate-200 dark:border-slate-700">
                                                                                 <div className="w-3 h-3 bg-red-500 rounded-full animate-ping ml-1"></div>
-                                                                                <button onClick={handleStopDictation} aria-label="Stop dictation" className="p-1 text-slate-600 dark:text-slate-300 hover:text-red-600 rounded-full hover:bg-slate-200 dark:hover:bg-slate-600 transition-colors">
+                                                                                <button onClick={handleStopDictation} aria-label="Stop dictation" className="p-1.5 sm:p-1 text-slate-600 dark:text-slate-300 hover:text-red-600 rounded-full hover:bg-slate-200 dark:hover:bg-slate-600 transition-colors touch-manipulation">
                                                                                     <StopIcon className="w-5 h-5" />
                                                                                 </button>
                                                                             </div>
                                                                         ) : isDictateEditingThis ? (
-                                                                            <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-2 bg-white dark:bg-slate-800 p-1 rounded-full shadow-lg border border-slate-200 dark:border-slate-700">
+                                                                            <div className="mt-2 sm:mt-0 sm:absolute sm:right-2 sm:top-1/2 sm:-translate-y-1/2 inline-flex items-center gap-2 bg-white dark:bg-slate-800 p-1.5 sm:p-1 rounded-full shadow-lg border border-slate-200 dark:border-slate-700">
                                                                                 <div className="w-3 h-3 bg-blue-500 rounded-full animate-ping ml-1"></div>
-                                                                                <button onClick={handleStopDictateEditForBatch} aria-label="Stop dictation edit" className="p-1 text-slate-600 dark:text-slate-300 hover:text-red-600 rounded-full hover:bg-slate-200 dark:hover:bg-slate-600 transition-colors">
+                                                                                <button onClick={handleStopDictateEditForBatch} aria-label="Stop dictation edit" className="p-1.5 sm:p-1 text-slate-600 dark:text-slate-300 hover:text-red-600 rounded-full hover:bg-slate-200 dark:hover:bg-slate-600 transition-colors touch-manipulation">
                                                                                     <StopIcon className="w-5 h-5" />
                                                                                 </button>
                                                                             </div>
                                                                         ) : !isReorderingThisBatch && !isMergingThisBatch && (
                                                                             <div 
                                                                                 onClick={(e) => e.stopPropagation()}
-                                                                                className={`absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1 opacity-100 sm:opacity-0 ${!isMakingSelection && 'sm:group-hover:opacity-100'} focus-within:opacity-100 transition-opacity bg-white/95 dark:bg-slate-800/95 border border-slate-200/80 dark:border-slate-700/80 p-1 rounded-lg shadow-sm z-10`}
+                                                                                className={`mt-2.5 pt-2 border-t border-slate-200/70 dark:border-slate-600/50 sm:mt-0 sm:pt-0 sm:border-0 flex items-center justify-end gap-1 sm:absolute sm:right-2 sm:top-1/2 sm:-translate-y-1/2 opacity-100 sm:opacity-0 ${!isMakingSelection && 'sm:group-hover:opacity-100'} focus-within:opacity-100 transition-opacity sm:bg-white/95 sm:dark:bg-slate-800/95 sm:border sm:border-slate-200/80 sm:dark:border-slate-700/80 sm:p-1 sm:rounded-lg sm:shadow-sm z-10`}
                                                                             >
                                                                                 {hasError && (
-                                                                                    <div className="group/tooltip relative flex items-center">
+                                                                                    <div className="group/tooltip relative flex items-center mr-auto sm:mr-0">
                                                                                     <WarningIcon className={`w-5 h-5 ${iconErrorClasses[highestSeverity!]}`} />
                                                                                     <div className="absolute bottom-full mb-2 -right-1/2 translate-x-1/2 w-64 p-2 text-xs text-white bg-slate-800 rounded-md shadow-lg opacity-0 group-hover/tooltip:opacity-100 transition-opacity pointer-events-none z-10">
                                                                                         <ul className="list-disc list-inside text-left">
@@ -5252,13 +5252,13 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                                                                     </div>
                                                                                     </div>
                                                                                 )}
-                                                                                 <button onClick={() => handleStartEdit(batch.id, index)} aria-label="Edit text" className="p-1.5 sm:p-1 text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 rounded-full hover:bg-slate-200 dark:hover:bg-slate-600 transition-colors touch-manipulation" title="Edit row">
+                                                                                 <button onClick={() => handleStartEdit(batch.id, index)} aria-label="Edit text" className="min-w-[38px] min-h-[38px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2 sm:p-1 text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-800 sm:bg-transparent border border-slate-200/80 dark:border-slate-600/80 sm:border-0 hover:text-blue-600 dark:hover:text-blue-400 rounded-lg sm:rounded-full hover:bg-slate-100 dark:hover:bg-slate-600 transition-colors touch-manipulation" title="Edit row">
                                                                                     <PencilIcon />
                                                                                 </button>
-                                                                                <button onClick={() => handleStartDictation(batch.id, index)} aria-label="Continue dictation" className="p-1.5 sm:p-1 text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 rounded-full hover:bg-slate-200 dark:hover:bg-slate-600 transition-colors touch-manipulation" title="Continue dictation for this row">
+                                                                                <button onClick={() => handleStartDictation(batch.id, index)} aria-label="Continue dictation" className="min-w-[38px] min-h-[38px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2 sm:p-1 text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-800 sm:bg-transparent border border-slate-200/80 dark:border-slate-600/80 sm:border-0 hover:text-blue-600 dark:hover:text-blue-400 rounded-lg sm:rounded-full hover:bg-slate-100 dark:hover:bg-slate-600 transition-colors touch-manipulation" title="Continue dictation for this row">
                                                                                     <MicIcon className="w-5 h-5" />
                                                                                 </button>
-                                                                                <button onClick={() => handleStartDictateEditForBatch(batch.id, index)} aria-label="Dictate changes" className="p-1.5 sm:p-1 text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 rounded-full hover:bg-slate-200 dark:hover:bg-slate-600 transition-colors touch-manipulation" title="Dictate changes to row">
+                                                                                <button onClick={() => handleStartDictateEditForBatch(batch.id, index)} aria-label="Dictate changes" className="min-w-[38px] min-h-[38px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2 sm:p-1 text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-800 sm:bg-transparent border border-slate-200/80 dark:border-slate-600/80 sm:border-0 hover:text-blue-600 dark:hover:text-blue-400 rounded-lg sm:rounded-full hover:bg-slate-100 dark:hover:bg-slate-600 transition-colors touch-manipulation" title="Dictate changes to row">
                                                                                     <MicPencilIcon />
                                                                                 </button>
                                                                                 <button 
@@ -5268,7 +5268,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                                                                     }} 
                                                                                     aria-label="Delete this row" 
                                                                                     title="Delete row"
-                                                                                    className="p-1.5 sm:p-1 text-slate-600 dark:text-slate-300 hover:text-red-600 dark:hover:text-red-400 rounded-full hover:bg-red-100 dark:hover:bg-red-900/40 transition-colors touch-manipulation"
+                                                                                    className="min-w-[38px] min-h-[38px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2 sm:p-1 text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-800 sm:bg-transparent border border-slate-200/80 dark:border-slate-600/80 sm:border-0 hover:text-red-600 dark:hover:text-red-400 rounded-lg sm:rounded-full hover:bg-red-100 dark:hover:bg-red-900/40 transition-colors touch-manipulation"
                                                                                 >
                                                                                     <TrashIcon className="w-5 h-5" />
                                                                                 </button>
@@ -5277,7 +5277,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                                                         {isReorderingThisBatch && (
                                                                             <div 
                                                                                 onClick={(e) => e.stopPropagation()} 
-                                                                                className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1.5 z-20"
+                                                                                className="mt-2 sm:mt-0 flex justify-end sm:absolute sm:right-2 sm:top-1/2 sm:-translate-y-1/2 items-center gap-1.5 z-20"
                                                                             >
                                                                                 <button
                                                                                     type="button"

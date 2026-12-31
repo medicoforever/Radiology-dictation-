@@ -32,6 +32,7 @@ export const FloatingNewDictationButton: React.FC<FloatingNewDictationButtonProp
 }) => {
   const [mounted, setMounted] = useState(false);
   const [rightPx, setRightPx] = useState<number>(16);
+  const [isScrolledPastTop, setIsScrolledPastTop] = useState<boolean>(false);
 
   useEffect(() => {
     setMounted(true);
@@ -56,29 +57,14 @@ export const FloatingNewDictationButton: React.FC<FloatingNewDictationButtonProp
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [status, mode]);
 
-  // Keep floating button anchored in the visible screen (visual viewport) during lateral scrolling
+  // Keep floating button anchored cleanly in the visible viewport & track scroll position
   const updatePosition = useCallback(() => {
     if (typeof window === 'undefined') return;
 
     try {
-      const docWidth = Math.max(
-        document.documentElement.clientWidth || 0,
-        document.documentElement.scrollWidth || 0,
-        document.body.scrollWidth || 0,
-        window.innerWidth || 0
-      );
-
-      const scrollLeft = window.visualViewport
-        ? window.visualViewport.offsetLeft
-        : (window.pageXOffset || document.documentElement.scrollLeft || document.body.scrollLeft || 0);
-
-      const visibleWidth = window.visualViewport
-        ? window.visualViewport.width
-        : window.innerWidth;
-
-      const diff = docWidth - (scrollLeft + visibleWidth);
-      const computedRight = Math.max(16, Math.round(diff + 16));
-      setRightPx(computedRight);
+      const scrollY = window.pageYOffset || document.documentElement.scrollTop || 0;
+      setIsScrolledPastTop(scrollY > 260);
+      setRightPx(16);
     } catch (_) {
       setRightPx(16);
     }
@@ -106,6 +92,11 @@ export const FloatingNewDictationButton: React.FC<FloatingNewDictationButtonProp
 
   // Don't show while actively recording audio or waiting for AI processing
   if (status === AppStatus.Processing || status === AppStatus.Recording || mode === 'live') {
+    return null;
+  }
+
+  // On idle Single Dictation screen, don't cover the big Start Recording button unless scrolled down
+  if (mode === 'single' && status === AppStatus.Idle && !isScrolledPastTop) {
     return null;
   }
 
@@ -143,6 +134,7 @@ export const FloatingNewDictationButton: React.FC<FloatingNewDictationButtonProp
   };
 
   const label = mode === 'batch' ? '+ New Batch Dictation' : '+ New Dictation';
+  const mobileLabel = mode === 'batch' ? '+ Batch' : '+ New';
 
   const buttonContent = (
     <div
@@ -150,7 +142,7 @@ export const FloatingNewDictationButton: React.FC<FloatingNewDictationButtonProp
       className="fixed print:hidden"
       style={{
         position: 'fixed',
-        bottom: 'max(1.25rem, calc(1rem + env(safe-area-inset-bottom, 0px)))',
+        bottom: 'max(0.875rem, calc(0.75rem + env(safe-area-inset-bottom, 0px)))',
         right: `${rightPx}px`,
         maxWidth: 'calc(100vw - 2rem)',
         zIndex: 9999,
@@ -164,7 +156,7 @@ export const FloatingNewDictationButton: React.FC<FloatingNewDictationButtonProp
         type="button"
         onClick={handleClick}
         id="floating-new-dictation-btn"
-        className="group flex items-center gap-2 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 active:from-blue-800 active:to-indigo-800 text-white font-bold py-3 px-4 sm:py-2.5 sm:px-4 rounded-full shadow-[0_8px_25px_rgba(37,99,235,0.45)] hover:shadow-[0_12px_30px_rgba(37,99,235,0.6)] active:scale-95 transition-all duration-200 border-2 border-white/30 dark:border-blue-400/30 cursor-pointer text-xs sm:text-sm select-none"
+        className="group flex items-center gap-1.5 sm:gap-2 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 active:from-blue-800 active:to-indigo-800 text-white font-bold py-2.5 px-3.5 sm:py-2.5 sm:px-4 rounded-full shadow-[0_8px_25px_rgba(37,99,235,0.45)] hover:shadow-[0_12px_30px_rgba(37,99,235,0.6)] active:scale-95 transition-all duration-200 border-2 border-white/30 dark:border-blue-400/30 cursor-pointer text-xs sm:text-sm select-none min-h-[42px]"
         style={{
           touchAction: 'manipulation',
           WebkitTapHighlightColor: 'transparent',
@@ -175,7 +167,8 @@ export const FloatingNewDictationButton: React.FC<FloatingNewDictationButtonProp
         <div className="w-5 h-5 rounded-full bg-white/20 flex items-center justify-center shrink-0 group-hover:scale-110 transition-transform">
           <Mic className="w-3.5 h-3.5 text-white" />
         </div>
-        <span className="whitespace-nowrap font-bold tracking-wide">{label}</span>
+        <span className="sm:hidden whitespace-nowrap font-bold tracking-wide">{mobileLabel}</span>
+        <span className="hidden sm:inline whitespace-nowrap font-bold tracking-wide">{label}</span>
         <span className="hidden md:inline-block text-[10px] bg-blue-900/60 text-blue-100 font-mono px-1.5 py-0.5 rounded-full border border-blue-400/30">
           Alt+N
         </span>

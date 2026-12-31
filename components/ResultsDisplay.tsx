@@ -59,7 +59,7 @@ import { generateDocxFromMarkdown, downloadFile, isTableRowFinding, parseTableRo
 import { stopRepeatingInterruptedAlert } from '../services/soundService';
 import RichTextReportEditor from './RichTextReportEditor';
 import type { DocxTemplateData } from './ui/CustomPromptInput';
-import { CheckSquare, CheckCircle2, FileAudio, FolderDown, RotateCcw, ClipboardPaste, FileText, Trash2, Plus } from 'lucide-react';
+import { CheckSquare, CheckCircle2, FileAudio, FolderDown, RotateCcw, ClipboardPaste, FileText, Trash2, Plus, Eye } from 'lucide-react';
 import QuickMacroInsertPopover from './QuickMacroInsertPopover';
 import PasteTextModal from './PasteTextModal';
 import { 
@@ -809,6 +809,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
 
   // State for Post-Dictation Template Merging
   const [isTemplateModalOpen, setIsTemplateModalOpen] = useState<boolean>(false);
+  const [previewTemplateTarget, setPreviewTemplateTarget] = useState<ReportTemplate | null>(null);
   const [isMergingTemplate, setIsMergingTemplate] = useState<boolean>(false);
   const [mergingTemplateName, setMergingTemplateName] = useState<string | null>(null);
   // Smart Ranked Template Suggester (`gemini-decision-2`, clickable only, never auto-overwrites)
@@ -2681,13 +2682,19 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
 
 
   return (
-    <div className="p-4">
+    <div className="p-2 sm:p-4">
       <TemplateSelectionModal 
         isOpen={isTemplateModalOpen}
-        onClose={() => setIsTemplateModalOpen(false)}
+        onClose={() => {
+          setIsTemplateModalOpen(false);
+          setPreviewTemplateTarget(null);
+        }}
         templates={REPORT_TEMPLATES}
         onSelectTemplate={handleSelectTemplateToMerge}
+        onSelectTemplates={handleSelectTemplateToMerge}
         currentPrompt={customDocx?.templatePrompt || customPrompt}
+        initialPreviewTemplate={previewTemplateTarget}
+        suggestedTemplates={templateSuggestions}
       />
       {copier && copier.visible && (
         <SelectionCopier 
@@ -2818,10 +2825,10 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
       {errorCheckStatus === 'complete' && identifiedErrors.length > 0 && <ErrorLegend />}
 
       {!isLive && audioBlob && (
-        <div className="bg-slate-100 dark:bg-slate-900/50 p-3.5 rounded-xl mb-4 shadow-sm border border-slate-200/80 dark:border-slate-800">
-          <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
-            <div className="flex items-center gap-2 w-full sm:w-auto">
-              <label htmlFor="model-select-reprocess" className="text-sm font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap">Process again with:</label>
+        <div className="bg-slate-100 dark:bg-slate-900/50 p-3 sm:p-3.5 rounded-xl mb-4 shadow-sm border border-slate-200/80 dark:border-slate-800">
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-2 w-full sm:w-auto min-w-0">
+              <label htmlFor="model-select-reprocess" className="text-xs sm:text-sm font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap">Process again with:</label>
               <select 
                   id="model-select-reprocess"
                   value={selectedModel}
@@ -2830,18 +2837,18 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                     clearModelTemporarilyUnavailable(chosen);
                     onModelChange(chosen);
                   }}
-                  className="bg-white border border-slate-300 text-slate-900 text-sm rounded-lg focus:ring-blue-500 focus:border-blue-500 block p-2 w-full sm:w-auto dark:bg-slate-700 dark:border-slate-600 dark:text-white"
+                  className="bg-white border border-slate-300 text-slate-900 text-sm rounded-lg focus:ring-blue-500 focus:border-blue-500 block p-2 w-full min-w-0 max-w-full sm:w-auto dark:bg-slate-700 dark:border-slate-600 dark:text-white"
                   aria-label="Select AI model for reprocessing"
               >
                   <TieredModelOptgroups />
               </select>
             </div>
 
-            <div className="flex items-center gap-2 w-full sm:w-auto justify-end flex-wrap">
+            <div className="grid grid-cols-1 sm:flex sm:flex-wrap items-center gap-2 w-full sm:w-auto sm:justify-end">
               <button
                 type="button"
                 onClick={() => setShowExtraOptions(prev => !prev)}
-                className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition-all border ${
+                className={`flex items-center justify-center gap-1.5 px-3 py-2.5 sm:py-2 rounded-lg text-xs font-semibold transition-all border min-h-[40px] sm:min-h-0 touch-manipulation ${
                   showExtraOptions || extraFiles.length > 0 || (customImages && customImages.length > 0)
                     ? 'bg-blue-50 dark:bg-blue-950/60 border-blue-400 dark:border-blue-700 text-blue-700 dark:text-blue-300'
                     : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700'
@@ -2859,9 +2866,12 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
 
               <button
                 type="button"
-                onClick={() => setIsTemplateModalOpen(true)}
+                onClick={() => {
+                  setPreviewTemplateTarget(null);
+                  setIsTemplateModalOpen(true);
+                }}
                 disabled={isMergingTemplate}
-                className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-2 px-3.5 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:ring-opacity-50 transition-colors w-full sm:w-auto flex-shrink-0 disabled:opacity-50 shadow-xs"
+                className="flex items-center justify-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-2.5 sm:py-2 px-3.5 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:ring-opacity-50 transition-colors w-full sm:w-auto flex-shrink-0 disabled:opacity-50 shadow-xs min-h-[42px] sm:min-h-0 touch-manipulation"
                 title="Select a normal report template and merge with the current dictation findings"
               >
                 <SparklesIcon className="w-3.5 h-3.5 text-yellow-300" />
@@ -2875,52 +2885,73 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                   onReprocess(extraFiles.length > 0 ? extraFiles : undefined);
                   setExtraFiles([]);
                 }}
-                className="bg-blue-600 text-white font-bold py-2 px-4 rounded-lg hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-opacity-50 transition-colors w-full sm:w-auto flex-shrink-0"
+                className="bg-blue-600 text-white font-bold py-2.5 sm:py-2 px-4 rounded-lg hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-opacity-50 transition-colors w-full sm:w-auto flex-shrink-0 min-h-[42px] sm:min-h-0 touch-manipulation"
               >
                 Update Transcript
               </button>
             </div>
           </div>
 
-          {/* Smart Ranked Template Suggester (`gemini-decision-2`, clickable only — never auto-overwrites) */}
+          {/* Smart Ranked Template Suggester (`gemini-decision-2`, preview first before merging — never auto-overwrites) */}
           {!isLive && !isTemplateMergeMode && !isMergingTemplate && dismissedSuggestionKey !== suggestionKey && (isSuggestingTemplates || templateSuggestions.length > 0) && (
-            <div className="mt-2.5 flex flex-wrap items-center gap-1.5 px-2.5 py-2 rounded-lg border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-[11px]">
-              <span className="font-bold text-emerald-800 dark:text-emerald-300 shrink-0 mr-0.5">
-                Suggested templates:
-              </span>
+            <div className="mt-2.5 px-2.5 py-2.5 rounded-xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-xs">
+              <div className="flex items-center justify-between gap-2 mb-2">
+                <span className="font-bold text-emerald-800 dark:text-emerald-300">
+                  Suggested templates <span className="font-normal text-emerald-700/80 dark:text-emerald-400/80 hidden sm:inline">— tap to preview before adding</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setDismissedSuggestionKey(suggestionKey)}
+                  className="px-2 py-1 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 font-bold cursor-pointer rounded-md hover:bg-emerald-100/60 dark:hover:bg-emerald-900/40"
+                  aria-label="Dismiss template suggestions"
+                  title="Dismiss suggestions"
+                >
+                  ×
+                </button>
+              </div>
               {isSuggestingTemplates && templateSuggestions.length === 0 ? (
                 <span className="text-emerald-700/80 dark:text-emerald-400/80 italic">Ranking matching templates...</span>
               ) : (
-                templateSuggestions.map((item) => (
-                  <button
-                    key={`${item.rank}-${item.id}`}
-                    type="button"
-                    onClick={() => handleSelectTemplateToMerge(item.templateObj)}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white dark:bg-slate-800 border border-emerald-300 dark:border-emerald-700 text-slate-800 dark:text-slate-100 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 transition-colors cursor-pointer font-medium shadow-2xs"
-                    title={`Click to merge with ${item.isCustom ? 'custom' : 'built-in'} template #${item.displayId} (${item.modality}) — keeps your Custom Instructions untouched`}
-                  >
-                    <span className="font-extrabold text-emerald-700 dark:text-emerald-300">#{item.rank}</span>
-                    <span>{item.name}</span>
-                    {item.isCustom && (
-                      <span className="px-1 rounded bg-purple-100 dark:bg-purple-900/50 text-purple-700 dark:text-purple-200 text-[9px] font-bold">
-                        Custom
-                      </span>
-                    )}
-                    <span className="text-slate-500 dark:text-slate-400 font-semibold">
-                      {Math.round(item.probability * 100)}%
-                    </span>
-                  </button>
-                ))
+                <div className="grid grid-cols-1 sm:flex sm:flex-wrap items-stretch sm:items-center gap-1.5">
+                  {templateSuggestions.map((item) => (
+                    <div
+                      key={`${item.rank}-${item.id}`}
+                      className="inline-flex items-stretch rounded-xl bg-white dark:bg-slate-800 border border-emerald-300 dark:border-emerald-700 shadow-2xs overflow-hidden max-w-full"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPreviewTemplateTarget(item.templateObj);
+                          setIsTemplateModalOpen(true);
+                        }}
+                        className="flex-1 sm:flex-initial inline-flex items-center gap-1.5 px-2.5 py-2 sm:py-1 text-left text-slate-800 dark:text-slate-100 hover:bg-emerald-50 dark:hover:bg-emerald-900/40 transition-colors cursor-pointer font-medium min-h-[38px] sm:min-h-0 min-w-0 touch-manipulation"
+                        title={`Preview ${item.isCustom ? 'custom' : 'built-in'} template #${item.displayId} (${item.modality}) before merging`}
+                      >
+                        <Eye className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                        <span className="font-extrabold text-emerald-700 dark:text-emerald-300 shrink-0">#{item.rank}</span>
+                        <span className="truncate max-w-[200px] sm:max-w-[240px]">{item.name}</span>
+                        {item.isCustom && (
+                          <span className="px-1 rounded bg-purple-100 dark:bg-purple-900/50 text-purple-700 dark:text-purple-200 text-[9px] font-bold shrink-0">
+                            Custom
+                          </span>
+                        )}
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400 font-semibold shrink-0 ml-auto sm:ml-0">
+                          {Math.round(item.probability * 100)}%
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSelectTemplateToMerge(item.templateObj)}
+                        className="px-2.5 py-2 sm:py-1 border-l border-emerald-200 dark:border-emerald-700/80 bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold transition-colors cursor-pointer shrink-0 flex items-center justify-center min-h-[38px] sm:min-h-0 touch-manipulation"
+                        title={`Directly merge ${item.name} with this dictation`}
+                        aria-label={`Add ${item.name}`}
+                      >
+                        + Add
+                      </button>
+                    </div>
+                  ))}
+                </div>
               )}
-              <button
-                type="button"
-                onClick={() => setDismissedSuggestionKey(suggestionKey)}
-                className="ml-auto px-1.5 py-0.5 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 font-bold cursor-pointer"
-                aria-label="Dismiss template suggestions"
-                title="Dismiss suggestions"
-              >
-                ×
-              </button>
             </div>
           )}
 
@@ -3566,7 +3597,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
               onTouchStart={!isCurrentlyActive ? (e) => handleRowTouchStart(e, index) : undefined}
               onTouchMove={!isCurrentlyActive ? handleRowTouchMove : undefined}
               onTouchEnd={!isCurrentlyActive ? handleRowTouchEnd : undefined}
-              className={`finding-item relative group p-3 ${(reorderMode || mergeMode) ? 'pl-16 select-none cursor-grab active:cursor-grabbing' : 'pl-11 cursor-pointer'} pr-28 sm:pr-24 border-l-4 rounded-r-lg transition-all duration-200 ${
+              className={`finding-item relative group p-3 ${(reorderMode || mergeMode) ? 'pl-16 select-none cursor-grab active:cursor-grabbing' : 'pl-11 cursor-pointer'} pr-3 sm:pr-28 border-l-4 rounded-r-lg transition-all duration-200 ${
                   isDragOverTarget
                   ? 'bg-green-100 border-green-500 dark:bg-green-900/30 dark:border-green-500 ring-2 ring-green-200 dark:ring-green-700'
                   : isClickMergeSource
@@ -3739,26 +3770,26 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                     )}
                   </div>
                   {isDictatingThis ? (
-                     <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-2 bg-white dark:bg-slate-800 p-1 rounded-full shadow-lg border border-slate-200 dark:border-slate-700">
+                     <div className="mt-2 sm:mt-0 sm:absolute sm:right-2 sm:top-1/2 sm:-translate-y-1/2 inline-flex items-center gap-2 bg-white dark:bg-slate-800 p-1.5 sm:p-1 rounded-full shadow-lg border border-slate-200 dark:border-slate-700">
                         <div className="w-3 h-3 bg-red-500 rounded-full animate-ping ml-1"></div>
-                        <button onClick={handleStopRowDictation} aria-label="Stop dictation" className="p-1 text-slate-600 dark:text-slate-300 hover:text-red-600 rounded-full hover:bg-slate-200 dark:hover:bg-slate-600 transition-colors">
+                        <button onClick={handleStopRowDictation} aria-label="Stop dictation" className="p-1.5 sm:p-1 text-slate-600 dark:text-slate-300 hover:text-red-600 rounded-full hover:bg-slate-200 dark:hover:bg-slate-600 transition-colors touch-manipulation">
                             <StopIcon className="w-5 h-5" />
                         </button>
                     </div>
                   ) : isDictateEditingThis ? (
-                     <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-2 bg-white dark:bg-slate-800 p-1 rounded-full shadow-lg border border-slate-200 dark:border-slate-700">
+                     <div className="mt-2 sm:mt-0 sm:absolute sm:right-2 sm:top-1/2 sm:-translate-y-1/2 inline-flex items-center gap-2 bg-white dark:bg-slate-800 p-1.5 sm:p-1 rounded-full shadow-lg border border-slate-200 dark:border-slate-700">
                         <div className="w-3 h-3 bg-blue-500 rounded-full animate-ping ml-1"></div>
-                        <button onClick={handleStopDictateEdit} aria-label="Stop dictation edit" className="p-1 text-slate-600 dark:text-slate-300 hover:text-red-600 rounded-full hover:bg-slate-200 dark:hover:bg-slate-600 transition-colors">
+                        <button onClick={handleStopDictateEdit} aria-label="Stop dictation edit" className="p-1.5 sm:p-1 text-slate-600 dark:text-slate-300 hover:text-red-600 rounded-full hover:bg-slate-200 dark:hover:bg-slate-600 transition-colors touch-manipulation">
                             <StopIcon className="w-5 h-5" />
                         </button>
                     </div>
                   ) : !reorderMode && !mergeMode && (
                     <div 
                       onClick={(e) => e.stopPropagation()} 
-                      className={`absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1 opacity-100 sm:opacity-0 ${!isMakingSelection && 'sm:group-hover:opacity-100'} focus-within:opacity-100 transition-opacity bg-white/95 dark:bg-slate-800/95 border border-slate-200/80 dark:border-slate-700/80 p-1 rounded-lg shadow-sm z-10`}
+                      className={`mt-2.5 pt-2 border-t border-slate-200/70 dark:border-slate-600/50 sm:mt-0 sm:pt-0 sm:border-0 flex items-center justify-end gap-1 sm:absolute sm:right-2 sm:top-1/2 sm:-translate-y-1/2 opacity-100 sm:opacity-0 ${!isMakingSelection && 'sm:group-hover:opacity-100'} focus-within:opacity-100 transition-opacity sm:bg-white/95 sm:dark:bg-slate-800/95 sm:border sm:border-slate-200/80 sm:dark:border-slate-700/80 sm:p-1 sm:rounded-lg sm:shadow-sm z-10`}
                     >
                        {hasError && (
-                            <div className="group/tooltip relative flex items-center">
+                            <div className="group/tooltip relative flex items-center mr-auto sm:mr-0">
                               <WarningIcon className={`w-5 h-5 ${iconErrorClasses[highestSeverity!]}`} />
                               <div className="absolute bottom-full mb-2 -right-1/2 translate-x-1/2 w-64 p-2 text-xs text-white bg-slate-800 rounded-md shadow-lg opacity-0 group-hover/tooltip:opacity-100 transition-opacity pointer-events-none z-10">
                                 <ul className="list-disc list-inside text-left">
@@ -3770,13 +3801,13 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                               </div>
                             </div>
                           )}
-                      <button onClick={() => handleStartEdit(index)} aria-label="Edit text" className="p-1.5 sm:p-1 text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 rounded-full hover:bg-slate-200 dark:hover:bg-slate-600 transition-colors touch-manipulation" title="Edit row">
+                      <button onClick={() => handleStartEdit(index)} aria-label="Edit text" className="min-w-[38px] min-h-[38px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2 sm:p-1 text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-800 sm:bg-transparent border border-slate-200/80 dark:border-slate-600/80 sm:border-0 hover:text-blue-600 dark:hover:text-blue-400 rounded-lg sm:rounded-full hover:bg-slate-100 dark:hover:bg-slate-600 transition-colors touch-manipulation" title="Edit row">
                         <PencilIcon />
                       </button>
-                      <button onClick={() => handleStartRowDictation(index)} aria-label="Continue dictation" className="p-1.5 sm:p-1 text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 rounded-full hover:bg-slate-200 dark:hover:bg-slate-600 transition-colors touch-manipulation" title="Continue dictation for this row">
+                      <button onClick={() => handleStartRowDictation(index)} aria-label="Continue dictation" className="min-w-[38px] min-h-[38px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2 sm:p-1 text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-800 sm:bg-transparent border border-slate-200/80 dark:border-slate-600/80 sm:border-0 hover:text-blue-600 dark:hover:text-blue-400 rounded-lg sm:rounded-full hover:bg-slate-100 dark:hover:bg-slate-600 transition-colors touch-manipulation" title="Continue dictation for this row">
                         <MicIcon className="w-5 h-5" />
                       </button>
-                      <button onClick={() => handleStartDictateEdit(index)} aria-label="Dictate changes" className="p-1.5 sm:p-1 text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 rounded-full hover:bg-slate-200 dark:hover:bg-slate-600 transition-colors touch-manipulation" title="Dictate changes to row">
+                      <button onClick={() => handleStartDictateEdit(index)} aria-label="Dictate changes" className="min-w-[38px] min-h-[38px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2 sm:p-1 text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-800 sm:bg-transparent border border-slate-200/80 dark:border-slate-600/80 sm:border-0 hover:text-blue-600 dark:hover:text-blue-400 rounded-lg sm:rounded-full hover:bg-slate-100 dark:hover:bg-slate-600 transition-colors touch-manipulation" title="Dictate changes to row">
                         <MicPencilIcon />
                       </button>
                       <button 
@@ -3786,7 +3817,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                         }} 
                         aria-label="Delete this row" 
                         title="Delete row"
-                        className="p-1.5 sm:p-1 text-slate-600 dark:text-slate-300 hover:text-red-600 dark:hover:text-red-400 rounded-full hover:bg-red-100 dark:hover:bg-red-900/40 transition-colors touch-manipulation"
+                        className="min-w-[38px] min-h-[38px] sm:min-w-0 sm:min-h-0 flex items-center justify-center p-2 sm:p-1 text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-800 sm:bg-transparent border border-slate-200/80 dark:border-slate-600/80 sm:border-0 hover:text-red-600 dark:hover:text-red-400 rounded-lg sm:rounded-full hover:bg-red-100 dark:hover:bg-red-900/40 transition-colors touch-manipulation"
                       >
                         <TrashIcon className="w-5 h-5" />
                       </button>
@@ -4555,7 +4586,10 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
       </div>
 
       {multiSelectMode && (
-          <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-40 bg-slate-900/95 dark:bg-slate-800/95 text-white rounded-full shadow-2xl border border-slate-700/80 flex items-center gap-2.5 sm:gap-3 px-3.5 sm:px-4 py-2 transition-all duration-300 ease-in-out backdrop-blur-xs">
+          <div
+            className="fixed left-1/2 -translate-x-1/2 z-40 bg-slate-900/95 dark:bg-slate-800/95 text-white rounded-2xl sm:rounded-full shadow-2xl border border-slate-700/80 flex flex-wrap sm:flex-nowrap items-center justify-center gap-2 sm:gap-3 px-3 sm:px-4 py-2 transition-all duration-300 ease-in-out backdrop-blur-xs max-w-[calc(100vw-1rem)] w-max"
+            style={{ bottom: 'max(0.875rem, env(safe-area-inset-bottom, 0px))' }}
+          >
             <div className="flex items-center gap-1.5">
               <CheckSquare className="w-4 h-4 text-blue-400 shrink-0" />
               <p className="text-xs sm:text-sm font-semibold whitespace-nowrap">

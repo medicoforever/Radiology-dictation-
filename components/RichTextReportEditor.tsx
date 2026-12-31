@@ -181,26 +181,41 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
   const handleDownloadHtml = () => {
     if (!editorRef.current) return;
     const title = getExportTitle();
+    const safeTitle = title
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
     const fullHtml = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>${title}</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>${safeTitle}</title>
   <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; padding: 40px; color: #1e293b; line-height: 1.6; max-width: 850px; margin: 0 auto; background: #f8fafc; }
-    .report-card { background: #ffffff; padding: 32px; border-radius: 12px; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.1); border: 1px solid #e2e8f0; }
-    h1 { font-size: 20px; font-weight: 800; color: #0f172a; border-bottom: 2px solid #3b82f6; padding-bottom: 8px; margin-bottom: 20px; text-transform: uppercase; }
-    h2 { font-size: 16px; font-weight: 700; color: #1e40af; margin-top: 24px; margin-bottom: 10px; border-bottom: 1px solid #cbd5e1; padding-bottom: 4px; }
-    h3 { font-size: 14px; font-weight: 600; color: #334155; margin-top: 16px; }
-    p { margin-bottom: 12px; font-size: 14px; }
-    strong { font-weight: 700; color: #0f172a; }
-    .impression-section { margin-top: 24px; padding: 16px; background: #eff6ff; border-left: 4px solid #2563eb; border-radius: 6px; }
-    ul { padding-left: 24px; margin-bottom: 12px; }
-    li { margin-bottom: 6px; font-size: 14px; }
-    table { width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 13.5px; }
-    th, td { border: 1px solid #cbd5e1; padding: 8px 12px; text-align: left; vertical-align: top; }
-    th { background: #f1f5f9; font-weight: 700; color: #0f172a; }
-    tr:nth-child(even) td { background: #f8fafc; }
+    * { box-sizing: border-box; }
+    body { font-family: 'Times New Roman', Times, serif; font-size: 12pt; line-height: 1.2; padding: 24px 16px; color: #0f172a; max-width: 850px; margin: 0 auto; background: #f1f5f9; }
+    .report-card { background: #ffffff; padding: 48px; border-radius: 8px; box-shadow: 0 2px 8px rgba(15,23,42,0.08); border: 1px solid #cbd5e1; overflow-x: auto; }
+    h1 { font-family: 'Times New Roman', Times, serif; font-size: 12pt; font-weight: bold; color: #0f172a; text-align: center; text-decoration: underline; text-transform: uppercase; margin: 0 0 14px 0; line-height: 1.2; }
+    h2 { font-family: 'Times New Roman', Times, serif; font-size: 12pt; font-weight: bold; color: #0f172a; margin: 0; line-height: 1.2; }
+    h3 { font-family: 'Times New Roman', Times, serif; font-size: 12pt; font-weight: bold; color: #0f172a; margin: 0; line-height: 1.2; }
+    p { font-family: 'Times New Roman', Times, serif; font-size: 12pt; margin: 0; line-height: 1.2; }
+    strong { font-weight: bold; }
+    .clinical-profile { font-family: 'Times New Roman', Times, serif; font-size: 12pt; margin: 0 0 14px 0; }
+    .impression-section { font-family: 'Times New Roman', Times, serif; font-size: 12pt; margin: 16px 0 12px 0; }
+    ul, ol { padding-left: 20pt; margin: 2pt 0 4pt 0; }
+    li { font-family: 'Times New Roman', Times, serif; font-size: 12pt; margin: 0 0 1pt 0; line-height: 1.2; }
+    table { width: 100%; border-collapse: collapse; margin: 12px 0; font-family: 'Times New Roman', Times, serif; font-size: 12pt; }
+    th, td { border: 1px solid #000000; padding: 6px 10px; text-align: left; vertical-align: top; }
+    th { background: #f1f5f9; font-weight: bold; color: #0f172a; }
+    @media (max-width: 640px) {
+      body { padding: 12px 8px; }
+      .report-card { padding: 20px 16px; }
+    }
+    @media print {
+      body { background: #ffffff; padding: 0; max-width: none; }
+      .report-card { border: none; box-shadow: none; border-radius: 0; padding: 0; }
+    }
   </style>
 </head>
 <body>
@@ -275,26 +290,30 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
       return;
     }
     const title = getExportTitle();
+    const safeTitle = title
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
     printWindow.document.write(`
       <!DOCTYPE html>
       <html>
         <head>
-          <title>${title}</title>
+          <title>${safeTitle}</title>
           <style>
-            body { font-family: 'Times New Roman', serif; padding: 40px; color: #111; line-height: 1.6; }
-            h1 { font-size: 18pt; text-align: center; text-decoration: underline; margin-bottom: 20px; }
-            h2 { font-size: 14pt; color: #1e3a8a; border-bottom: 1px solid #ccc; padding-bottom: 4px; margin-top: 20px; }
-            h3 { font-size: 13pt; margin-top: 16px; }
-            p { margin-bottom: 12px; }
+            @page { size: 8.5in 11in; margin: 1in; }
+            body { font-family: 'Times New Roman', Times, serif; font-size: 12pt; margin: 0; color: #0f172a; line-height: 1.2; }
+            h1 { font-size: 12pt; font-weight: bold; text-align: center; text-decoration: underline; text-transform: uppercase; margin: 0 0 14px 0; }
+            h2, h3 { font-size: 12pt; font-weight: bold; color: #0f172a; margin: 0; }
+            p { margin: 0; line-height: 1.2; }
             strong { font-weight: bold; }
-            .clinical-profile { background: #f1f5f9; padding: 10px; border-left: 3px solid #0284c7; font-style: italic; }
-            .impression-section { margin-top: 20px; padding: 12px; background: #eff6ff; border: 1px solid #bfdbfe; }
-            ul { padding-left: 20px; }
-            li { margin-bottom: 6px; }
-            table { width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 10pt; }
-            th, td { border: 1px solid #cbd5e1; padding: 6px 10px; text-align: left; }
+            .clinical-profile { margin: 0 0 14px 0; }
+            .impression-section { margin: 16px 0 12px 0; }
+            ul, ol { padding-left: 20pt; margin: 2pt 0 4pt 0; }
+            li { margin: 0 0 1pt 0; line-height: 1.2; }
+            table { width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 12pt; }
+            th, td { border: 1px solid #000000; padding: 6px 10px; text-align: left; }
             th { background: #f1f5f9; font-weight: bold; }
-            tr:nth-child(even) td { background: #f8fafc; }
           </style>
         </head>
         <body>
@@ -369,79 +388,79 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
         </div>
 
         {/* Top Header Actions */}
-        <div className="flex flex-wrap items-center gap-1.5 self-stretch sm:self-auto justify-end">
+        <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-1.5 self-stretch sm:self-auto w-full sm:w-auto sm:justify-end">
           {hasMultiPatients && (
             <>
               <button
                 type="button"
                 onClick={handleDownloadAllSeparateHtmls}
-                className="flex items-center gap-1 px-2.5 py-1.5 bg-emerald-800/90 hover:bg-emerald-900 text-white font-bold text-xs rounded-lg shadow-sm transition-all cursor-pointer"
+                className="flex items-center justify-center gap-1 px-2.5 py-2 sm:py-1.5 min-h-[38px] sm:min-h-0 bg-emerald-800/90 hover:bg-emerald-900 text-white font-bold text-xs rounded-lg shadow-sm transition-all cursor-pointer touch-manipulation"
                 title="Download a separate HTML file for each patient report"
               >
-                <DownloadIcon className="w-3.5 h-3.5" />
-                All HTMLs ({patientSegments.length})
+                <DownloadIcon className="w-3.5 h-3.5 shrink-0" />
+                <span>All HTMLs ({patientSegments.length})</span>
               </button>
               <button
                 type="button"
                 onClick={handleDownloadAllSeparateRtfs}
-                className="flex items-center gap-1 px-2.5 py-1.5 bg-indigo-900/90 hover:bg-indigo-950 text-white font-bold text-xs rounded-lg shadow-sm transition-all cursor-pointer"
+                className="flex items-center justify-center gap-1 px-2.5 py-2 sm:py-1.5 min-h-[38px] sm:min-h-0 bg-indigo-900/90 hover:bg-indigo-950 text-white font-bold text-xs rounded-lg shadow-sm transition-all cursor-pointer touch-manipulation"
                 title="Download a separate RTF file for each patient report"
               >
-                <DownloadIcon className="w-3.5 h-3.5" />
-                All RTFs ({patientSegments.length})
+                <DownloadIcon className="w-3.5 h-3.5 shrink-0" />
+                <span>All RTFs ({patientSegments.length})</span>
               </button>
             </>
           )}
           <button
             type="button"
             onClick={handleCopyRichText}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-white text-blue-800 hover:bg-blue-50 font-bold text-xs rounded-lg shadow-sm transition-all cursor-pointer active:scale-95"
+            className="flex items-center justify-center gap-1 px-2 sm:px-3 py-2 sm:py-1.5 min-h-[38px] sm:min-h-0 bg-white text-blue-800 hover:bg-blue-50 font-bold text-[11px] sm:text-xs rounded-lg shadow-sm transition-all cursor-pointer active:scale-95 touch-manipulation whitespace-nowrap"
             title="Copy formatted rich text to paste into PACS, RIS, or MS Word with bolding intact and zero boxes"
           >
-            <CopyIcon className="w-3.5 h-3.5 text-blue-700" />
-            {copyStatus || 'Copy Rich Text'}
+            <CopyIcon className="w-3.5 h-3.5 text-blue-700 shrink-0" />
+            <span>{copyStatus || 'Copy Rich Text'}</span>
           </button>
           <button
             type="button"
             onClick={handleCopyHtml}
-            className="flex items-center gap-1 px-2.5 py-1.5 bg-blue-100 hover:bg-white text-blue-900 font-bold text-xs rounded-lg shadow-sm transition-all cursor-pointer"
+            className="flex items-center justify-center gap-1 px-2 sm:px-2.5 py-2 sm:py-1.5 min-h-[38px] sm:min-h-0 bg-blue-100 hover:bg-white text-blue-900 font-bold text-[11px] sm:text-xs rounded-lg shadow-sm transition-all cursor-pointer touch-manipulation whitespace-nowrap"
             title="Copy clean HTML markup of the merged template"
           >
-            <CopyIcon className="w-3.5 h-3.5 text-blue-800" />
-            Copy HTML
+            <CopyIcon className="w-3.5 h-3.5 text-blue-800 shrink-0" />
+            <span>Copy HTML</span>
           </button>
           <button
             type="button"
             onClick={handleDownloadHtml}
-            className="flex items-center gap-1 px-2.5 py-1.5 bg-emerald-700/90 hover:bg-emerald-800 text-white font-bold text-xs rounded-lg shadow-sm transition-all cursor-pointer"
+            className="flex items-center justify-center gap-1 px-2 sm:px-2.5 py-2 sm:py-1.5 min-h-[38px] sm:min-h-0 bg-emerald-700/90 hover:bg-emerald-800 text-white font-bold text-[11px] sm:text-xs rounded-lg shadow-sm transition-all cursor-pointer touch-manipulation whitespace-nowrap"
             title="Download formatted report as standalone HTML (.html) file"
           >
-            <DownloadIcon className="w-3.5 h-3.5" />
-            HTML (.html)
+            <DownloadIcon className="w-3.5 h-3.5 shrink-0" />
+            <span>HTML (.html)</span>
           </button>
           <button
             type="button"
             onClick={handleDownloadWordDoc}
             disabled={isExportingDocx}
-            className="flex items-center gap-1 px-2.5 py-1.5 bg-blue-800/80 hover:bg-blue-900 text-white font-bold text-xs rounded-lg shadow-sm transition-all cursor-pointer disabled:opacity-50"
+            className="flex items-center justify-center gap-1 px-2 sm:px-2.5 py-2 sm:py-1.5 min-h-[38px] sm:min-h-0 bg-blue-800/80 hover:bg-blue-900 text-white font-bold text-[11px] sm:text-xs rounded-lg shadow-sm transition-all cursor-pointer disabled:opacity-50 touch-manipulation whitespace-nowrap"
             title="Download authentic Microsoft Word document (.docx) - opens cleanly without corruption on Android, iOS, Windows, and Mac"
           >
-            <DownloadIcon className="w-3.5 h-3.5" />
-            {isExportingDocx ? 'Generating...' : 'Word (.docx)'}
+            <DownloadIcon className="w-3.5 h-3.5 shrink-0" />
+            <span>{isExportingDocx ? 'Generating...' : 'Word (.docx)'}</span>
           </button>
           <button
             type="button"
             onClick={handleDownloadRtf}
-            className="flex items-center gap-1 px-2.5 py-1.5 bg-indigo-800/80 hover:bg-indigo-900 text-white font-bold text-xs rounded-lg shadow-sm transition-all cursor-pointer"
+            className="flex items-center justify-center gap-1 px-2 sm:px-2.5 py-2 sm:py-1.5 min-h-[38px] sm:min-h-0 bg-indigo-800/80 hover:bg-indigo-900 text-white font-bold text-[11px] sm:text-xs rounded-lg shadow-sm transition-all cursor-pointer touch-manipulation whitespace-nowrap"
             title="Download standard Rich Text Format (.rtf) file"
           >
-            <DownloadIcon className="w-3.5 h-3.5" />
-            RTF (.rtf)
+            <DownloadIcon className="w-3.5 h-3.5 shrink-0" />
+            <span>RTF (.rtf)</span>
           </button>
           <button
             type="button"
             onClick={handlePrint}
-            className="px-2 py-1.5 bg-white/15 hover:bg-white/25 text-white font-semibold text-xs rounded-lg transition-all cursor-pointer"
+            className="flex items-center justify-center gap-1 px-2 sm:px-2.5 py-2 sm:py-1.5 min-h-[38px] sm:min-h-0 bg-white/15 hover:bg-white/25 text-white font-semibold text-[11px] sm:text-xs rounded-lg transition-all cursor-pointer touch-manipulation whitespace-nowrap"
             title="Print or Save as PDF"
           >
             🖨️ Print
@@ -450,12 +469,12 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
       </div>
 
       {hasMultiPatients && (
-        <div className="bg-blue-50/90 dark:bg-slate-800/95 border-b border-blue-200 dark:border-slate-700 px-4 py-2 flex flex-wrap items-center gap-1.5">
-          <span className="text-[11px] font-bold text-blue-900 dark:text-blue-200 mr-1">Patient View:</span>
+        <div className="bg-blue-50/90 dark:bg-slate-800/95 border-b border-blue-200 dark:border-slate-700 px-3 sm:px-4 py-2 flex items-center gap-1.5 overflow-x-auto no-scrollbar sm:flex-wrap">
+          <span className="text-[11px] font-bold text-blue-900 dark:text-blue-200 mr-1 shrink-0">Patient View:</span>
           <button
             type="button"
             onClick={() => setActivePatientIndex(null)}
-            className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+            className={`px-2.5 py-1.5 sm:py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer shrink-0 ${
               activePatientIndex === null
                 ? 'bg-blue-600 text-white shadow-2xs'
                 : 'bg-white dark:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-600 hover:bg-blue-100/60'
@@ -468,7 +487,7 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
               key={seg.id || `rtf-pt-${idx}`}
               type="button"
               onClick={() => setActivePatientIndex(idx)}
-              className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+              className={`px-2.5 py-1.5 sm:py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer shrink-0 ${
                 activePatientIndex === idx
                   ? 'bg-blue-600 text-white shadow-2xs'
                   : 'bg-white dark:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-600 hover:bg-blue-100/60'
@@ -481,12 +500,12 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
       )}
 
       {/* Formatting Toolbar */}
-      <div className="bg-slate-50 dark:bg-slate-800/90 border-b border-slate-200 dark:border-slate-700 px-4 py-2.5 flex flex-wrap items-center gap-2 select-none">
+      <div className="bg-slate-50 dark:bg-slate-800/90 border-b border-slate-200 dark:border-slate-700 px-3 sm:px-4 py-2 flex items-center gap-2 overflow-x-auto no-scrollbar sm:flex-wrap select-none">
         {/* Style selection */}
         <select
           onChange={(e) => executeCommand('formatBlock', e.target.value)}
           defaultValue="p"
-          className="text-xs bg-white dark:bg-slate-700 border border-slate-300 dark:border-slate-600 rounded-md px-2 py-1 text-slate-700 dark:text-slate-200 font-medium focus:outline-none focus:ring-1 focus:ring-blue-500 cursor-pointer"
+          className="text-xs bg-white dark:bg-slate-700 border border-slate-300 dark:border-slate-600 rounded-md px-2 h-9 sm:h-7 max-w-[116px] sm:max-w-none text-slate-700 dark:text-slate-200 font-medium focus:outline-none focus:ring-1 focus:ring-blue-500 cursor-pointer shrink-0"
           title="Change text style"
         >
           <option value="p">Paragraph</option>
@@ -495,14 +514,14 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
           <option value="h3">Heading 3 (Subheading)</option>
         </select>
 
-        <div className="h-5 w-px bg-slate-300 dark:bg-slate-600 mx-1 hidden sm:block" />
+        <div className="h-5 w-px bg-slate-300 dark:bg-slate-600 mx-0.5 hidden sm:block" />
 
         {/* Text formatting: Bold, Italic, Underline */}
-        <div className="flex items-center rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-700 overflow-hidden shadow-xs">
+        <div className="flex items-center rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-700 overflow-hidden shadow-xs shrink-0">
           <button
             type="button"
             onClick={() => executeCommand('bold')}
-            className="w-7 h-7 flex items-center justify-center font-bold text-sm text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-600 active:bg-blue-100"
+            className="w-9 h-9 sm:w-7 sm:h-7 flex items-center justify-center font-bold text-sm text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-600 active:bg-blue-100 touch-manipulation"
             title="Bold (Ctrl+B)"
           >
             B
@@ -510,7 +529,7 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
           <button
             type="button"
             onClick={() => executeCommand('italic')}
-            className="w-7 h-7 flex items-center justify-center italic text-sm text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-600 active:bg-blue-100 border-l border-slate-200 dark:border-slate-600"
+            className="w-9 h-9 sm:w-7 sm:h-7 flex items-center justify-center italic text-sm text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-600 active:bg-blue-100 border-l border-slate-200 dark:border-slate-600 touch-manipulation"
             title="Italic (Ctrl+I)"
           >
             I
@@ -518,21 +537,21 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
           <button
             type="button"
             onClick={() => executeCommand('underline')}
-            className="w-7 h-7 flex items-center justify-center underline text-sm text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-600 active:bg-blue-100 border-l border-slate-200 dark:border-slate-600"
+            className="w-9 h-9 sm:w-7 sm:h-7 flex items-center justify-center underline text-sm text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-600 active:bg-blue-100 border-l border-slate-200 dark:border-slate-600 touch-manipulation"
             title="Underline (Ctrl+U)"
           >
             U
           </button>
         </div>
 
-        <div className="h-5 w-px bg-slate-300 dark:bg-slate-600 mx-1 hidden sm:block" />
+        <div className="h-5 w-px bg-slate-300 dark:bg-slate-600 mx-0.5 hidden sm:block" />
 
         {/* Alignment */}
-        <div className="flex items-center rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-700 overflow-hidden shadow-xs">
+        <div className="flex items-center rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-700 overflow-hidden shadow-xs shrink-0">
           <button
             type="button"
             onClick={() => executeCommand('justifyLeft')}
-            className="px-2 h-7 flex items-center justify-center text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-600"
+            className="px-2.5 sm:px-2 h-9 sm:h-7 flex items-center justify-center text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-600 touch-manipulation"
             title="Align Left"
           >
             ⇤
@@ -540,7 +559,7 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
           <button
             type="button"
             onClick={() => executeCommand('justifyCenter')}
-            className="px-2 h-7 flex items-center justify-center text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-600 border-l border-slate-200 dark:border-slate-600"
+            className="px-2.5 sm:px-2 h-9 sm:h-7 flex items-center justify-center text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-600 border-l border-slate-200 dark:border-slate-600 touch-manipulation"
             title="Align Center"
           >
             ⇥⇤
@@ -548,21 +567,21 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
           <button
             type="button"
             onClick={() => executeCommand('justifyRight')}
-            className="px-2 h-7 flex items-center justify-center text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-600 border-l border-slate-200 dark:border-slate-600"
+            className="px-2.5 sm:px-2 h-9 sm:h-7 flex items-center justify-center text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-600 border-l border-slate-200 dark:border-slate-600 touch-manipulation"
             title="Align Right"
           >
             ⇥
           </button>
         </div>
 
-        <div className="h-5 w-px bg-slate-300 dark:bg-slate-600 mx-1 hidden sm:block" />
+        <div className="h-5 w-px bg-slate-300 dark:bg-slate-600 mx-0.5 hidden sm:block" />
 
         {/* Lists */}
-        <div className="flex items-center rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-700 overflow-hidden shadow-xs">
+        <div className="flex items-center rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-700 overflow-hidden shadow-xs shrink-0">
           <button
             type="button"
             onClick={() => executeCommand('insertUnorderedList')}
-            className="px-2.5 h-7 flex items-center justify-center text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-600"
+            className="px-2.5 h-9 sm:h-7 flex items-center justify-center text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-600 whitespace-nowrap touch-manipulation"
             title="Bullet List"
           >
             • List
@@ -570,7 +589,7 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
           <button
             type="button"
             onClick={() => executeCommand('insertOrderedList')}
-            className="px-2.5 h-7 flex items-center justify-center text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-600 border-l border-slate-200 dark:border-slate-600"
+            className="px-2.5 h-9 sm:h-7 flex items-center justify-center text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-600 border-l border-slate-200 dark:border-slate-600 whitespace-nowrap touch-manipulation"
             title="Numbered List"
           >
             1. List
@@ -578,52 +597,54 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
         </div>
 
         {/* Table insert */}
-        <div className="flex items-center rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-700 overflow-hidden shadow-xs">
+        <div className="flex items-center rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-700 overflow-hidden shadow-xs shrink-0">
           <button
             type="button"
             onClick={handleInsertTable}
-            className="px-2.5 h-7 flex items-center justify-center gap-1 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-600"
+            className="px-2.5 h-9 sm:h-7 flex items-center justify-center gap-1 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-600 whitespace-nowrap touch-manipulation"
             title="Insert Measurement/Report Table"
           >
             <span className="text-sm">⊞</span> Table
           </button>
         </div>
 
-        <QuickMacroInsertPopover
-          compact
-          buttonLabel="Macro"
-          onOpenManagerModal={onOpenMacrosModal}
-          onInsertMacroFindings={(expandedLines) => {
-            if (onUpdateFindings) {
-              if (hasMultiPatients && activePatientIndex !== null) {
-                const updatedSegments = patientSegments.map((seg, idx) =>
-                  idx === activePatientIndex
-                    ? { ...seg, findings: [...seg.findings, ...expandedLines] }
-                    : seg
-                );
-                onUpdateFindings(joinMultiPatientFindings(updatedSegments));
-              } else {
-                onUpdateFindings([...findings, ...expandedLines]);
+        <div className="shrink-0">
+          <QuickMacroInsertPopover
+            compact
+            buttonLabel="Macro"
+            onOpenManagerModal={onOpenMacrosModal}
+            onInsertMacroFindings={(expandedLines) => {
+              if (onUpdateFindings) {
+                if (hasMultiPatients && activePatientIndex !== null) {
+                  const updatedSegments = patientSegments.map((seg, idx) =>
+                    idx === activePatientIndex
+                      ? { ...seg, findings: [...seg.findings, ...expandedLines] }
+                      : seg
+                  );
+                  onUpdateFindings(joinMultiPatientFindings(updatedSegments));
+                } else {
+                  onUpdateFindings([...findings, ...expandedLines]);
+                }
+              } else if (editorRef.current) {
+                const htmlSnippet = expandedLines
+                  .map(line => `<p><strong>${line.replace(/^BOLD::/i, '')}</strong></p>`)
+                  .join('');
+                editorRef.current.focus();
+                document.execCommand('insertHTML', false, htmlSnippet);
+                handleInput();
               }
-            } else if (editorRef.current) {
-              const htmlSnippet = expandedLines
-                .map(line => `<p><strong>${line.replace(/^BOLD::/i, '')}</strong></p>`)
-                .join('');
-              editorRef.current.focus();
-              document.execCommand('insertHTML', false, htmlSnippet);
-              handleInput();
-            }
-          }}
-        />
+            }}
+          />
+        </div>
 
-        <div className="h-5 w-px bg-slate-300 dark:bg-slate-600 mx-1 hidden sm:block" />
+        <div className="h-5 w-px bg-slate-300 dark:bg-slate-600 mx-0.5 hidden sm:block" />
 
         {/* Undo / Redo & Clear */}
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
             onClick={() => executeCommand('undo')}
-            className="w-7 h-7 flex items-center justify-center text-xs text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-700 border border-slate-300 dark:border-slate-600 rounded-md hover:bg-slate-100 dark:hover:bg-slate-600"
+            className="w-9 h-9 sm:w-7 sm:h-7 flex items-center justify-center text-xs text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-700 border border-slate-300 dark:border-slate-600 rounded-md hover:bg-slate-100 dark:hover:bg-slate-600 touch-manipulation"
             title="Undo (Ctrl+Z)"
           >
             ↶
@@ -631,7 +652,7 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
           <button
             type="button"
             onClick={() => executeCommand('redo')}
-            className="w-7 h-7 flex items-center justify-center text-xs text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-700 border border-slate-300 dark:border-slate-600 rounded-md hover:bg-slate-100 dark:hover:bg-slate-600"
+            className="w-9 h-9 sm:w-7 sm:h-7 flex items-center justify-center text-xs text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-700 border border-slate-300 dark:border-slate-600 rounded-md hover:bg-slate-100 dark:hover:bg-slate-600 touch-manipulation"
             title="Redo (Ctrl+Y)"
           >
             ↷
@@ -639,7 +660,7 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
           <button
             type="button"
             onClick={() => executeCommand('removeFormat')}
-            className="px-2 h-7 flex items-center justify-center text-xs text-slate-500 dark:text-slate-400 bg-white dark:bg-slate-700 border border-slate-300 dark:border-slate-600 rounded-md hover:bg-slate-100 dark:hover:bg-slate-600"
+            className="px-2.5 h-9 sm:h-7 flex items-center justify-center text-xs text-slate-500 dark:text-slate-400 bg-white dark:bg-slate-700 border border-slate-300 dark:border-slate-600 rounded-md hover:bg-slate-100 dark:hover:bg-slate-600 touch-manipulation"
             title="Clear Formatting"
           >
             Tx
@@ -647,25 +668,25 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
         </div>
 
         {/* Sync status */}
-        <div className="ml-auto flex items-center gap-2">
+        <div className="ml-auto flex items-center gap-2 shrink-0 pl-1">
           {!isSynced && onUpdateFindings && (
             <button
               type="button"
               onClick={handleSyncBackToFindings}
-              className="text-xs font-semibold px-2.5 py-1 bg-amber-100 hover:bg-amber-200 text-amber-900 dark:bg-amber-900/40 dark:text-amber-200 rounded-md border border-amber-300 dark:border-amber-700 transition-colors"
+              className="text-xs font-semibold px-2.5 py-1.5 sm:py-1 bg-amber-100 hover:bg-amber-200 text-amber-900 dark:bg-amber-900/40 dark:text-amber-200 rounded-md border border-amber-300 dark:border-amber-700 transition-colors whitespace-nowrap"
               title="Apply edits back to the findings cards below"
             >
               Sync to Findings
             </button>
           )}
-          <span className="text-[11px] text-slate-500 dark:text-slate-400">
-            {wordCount} words • {charCount} chars
+          <span className="text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+            {wordCount}w • {charCount}c
           </span>
         </div>
       </div>
 
       {/* Editable Document Canvas - Styled as bright mode document paper in both light and dark themes */}
-      <div className="w-full p-4 sm:p-6 bg-slate-200/90 dark:bg-slate-950/90 min-h-[380px] max-h-[750px] overflow-y-auto overflow-x-hidden block">
+      <div className="w-full p-2.5 sm:p-6 bg-slate-200/90 dark:bg-slate-950/90 min-h-[300px] sm:min-h-[380px] max-h-[70vh] sm:max-h-[750px] overflow-y-auto overflow-x-auto block">
         <div
           ref={editorRef}
           contentEditable
@@ -686,15 +707,15 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
               }
             }
           }}
-          className="w-full max-w-4xl mx-auto bg-white text-slate-900 border border-slate-300 rounded-xl p-6 sm:p-10 shadow-lg focus:outline-none focus:ring-2 focus:ring-blue-500 font-serif leading-relaxed text-sm sm:text-base selection:bg-blue-200 selection:text-blue-900 break-words"
+          className="w-full max-w-4xl mx-auto bg-white text-slate-900 border border-slate-300 rounded-xl p-4 sm:p-10 shadow-lg focus:outline-none focus:ring-2 focus:ring-blue-500 font-serif text-sm sm:text-base selection:bg-blue-200 selection:text-blue-900 break-words overflow-x-auto"
           style={{ 
-            minHeight: '380px', 
+            minHeight: '300px', 
             height: 'auto',
             backgroundColor: '#ffffff', 
             color: '#0f172a',
             fontFamily: "'Times New Roman', Times, serif",
             fontSize: '12pt',
-            lineHeight: '1.5',
+            lineHeight: '1.2',
             boxSizing: 'border-box',
           }}
         />
