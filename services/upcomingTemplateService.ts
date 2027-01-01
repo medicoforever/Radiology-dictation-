@@ -31,6 +31,30 @@ export const getUpcomingTemplate = (): UpcomingTemplateConfig | null => {
   return safeLocalStorage.getItem<UpcomingTemplateConfig | null>(UPCOMING_TEMPLATE_KEY, null);
 };
 
+const MAX_LOCALSTORAGE_DOCX_B64_CHARS = 1_500_000;
+
+function persistUpcomingConfigSafely(config: UpcomingTemplateConfig): void {
+  const b64Len = config.docxData?.data?.length || 0;
+  if (b64Len > MAX_LOCALSTORAGE_DOCX_B64_CHARS) {
+    // Avoid blowing the ~5MB browser localStorage quota with large embedded logos/images.
+    // In-memory listeners receive the full config; persisted metadata omits the raw base64.
+    const slim: UpcomingTemplateConfig = {
+      ...config,
+      docxData: config.docxData ? { ...config.docxData, data: '' } : undefined,
+    };
+    safeLocalStorage.setItem(UPCOMING_TEMPLATE_KEY, slim);
+    return;
+  }
+  const ok = safeLocalStorage.setItem(UPCOMING_TEMPLATE_KEY, config);
+  if (!ok && config.docxData?.data) {
+    const slim: UpcomingTemplateConfig = {
+      ...config,
+      docxData: { ...config.docxData, data: '' },
+    };
+    safeLocalStorage.setItem(UPCOMING_TEMPLATE_KEY, slim);
+  }
+}
+
 export const setUpcomingTemplate = async (template: ReportTemplate | ReportTemplate[] | any): Promise<UpcomingTemplateConfig> => {
   if (Array.isArray(template)) {
     if (template.length === 1) {
@@ -96,7 +120,7 @@ export const setUpcomingTemplate = async (template: ReportTemplate | ReportTempl
       ...(combinedSkill ? { skillPrompt: combinedSkill } : {}),
     };
 
-    safeLocalStorage.setItem(UPCOMING_TEMPLATE_KEY, config);
+    persistUpcomingConfigSafely(config);
 
     listeners.forEach((listener) => {
       try {
@@ -153,7 +177,7 @@ export const setUpcomingTemplate = async (template: ReportTemplate | ReportTempl
     ...(singleSkill ? { skillPrompt: singleSkill } : {}),
   };
 
-  safeLocalStorage.setItem(UPCOMING_TEMPLATE_KEY, config);
+  persistUpcomingConfigSafely(config);
 
   listeners.forEach((listener) => {
     try {

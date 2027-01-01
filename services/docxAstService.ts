@@ -25,6 +25,66 @@ export interface AstInsertion {
   bold?: boolean;
 }
 
+export interface AstMergeOptions {
+  /** When true, preserves exact template fonts, sizes, colors, greeting, header tables, and footer lines. */
+  preserveCustomStyle?: boolean;
+  /** When true, removes unmatched baseline paragraphs absent from displayFindings. Defaults to !preserveCustomStyle. */
+  reconcileRemovedNodes?: boolean;
+}
+
+export interface DocxTextStyle {
+  color?: string; // 6-digit uppercase hex without '#'
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  font?: string;
+  sizePt?: number;
+  align?: 'left' | 'center' | 'right' | 'justify';
+}
+
+export interface DocxRoleColors {
+  greetingColor?: string;
+  titleColor?: string;
+  headingColor?: string;
+  bodyColor?: string;
+  impressionHeaderColor?: string;
+  impressionTextColor?: string;
+  footerColor?: string;
+}
+
+export interface DocxStyleProfile {
+  sourceDocxName?: string;
+  defaultFont?: string;
+  defaultSizePt?: number;
+  marginsPt?: { top: number; right: number; bottom: number; left: number };
+  hasXmlHeader: boolean;
+  hasXmlFooter: boolean;
+  headerHtml?: string;
+  footerHtml?: string;
+  hasTopHeaderTable: boolean;
+  topHeaderTableHtml?: string;
+  topHeaderTableRows?: string[][];
+  greetingText?: string;
+  footerLines?: string[];
+  roleColors: DocxRoleColors;
+  lineStyles: Record<string, DocxTextStyle>;
+}
+
+export function normalizeStyleKey(text: string): string {
+  return (text || '')
+    .replace(/^BOLD::/i, '')
+    .replace(/^UNDERLINE::/i, '')
+    .replace(/^UNITALIC::/i, '')
+    .replace(/^NOITALIC::/i, '')
+    .replace(/\[STYLE:[^\]]+\]/gi, '')
+    .replace(/[*_~`#]+/g, '')
+    .replace(/[\u200b\u00a0]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '');
+}
+
 function getElementText(el: Element): string {
   const tTags = el.getElementsByTagName('w:t');
   let txt = '';
@@ -46,6 +106,19 @@ function getDirectChildren(parent: Element, localName: string): Element[] {
     }
   }
   return result;
+}
+
+function isVisualFooterLine(text: string): boolean {
+  const clean = (text || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return false;
+  return (
+    /^(?:RADIOLOGISTS?\b[\s,./-]*){1,}$/i.test(clean) ||
+    /\bRADIOLOGIST\s+RADIOLOGIST\b/i.test(clean) ||
+    /^[-_*]{3,}$/.test(clean) ||
+    /^(?:disclaimer|electronically\s+signed|correlate\s+clinically\s+and\s+with\s+other\s+investigations|note\s*:\s*this\s+report)/i.test(clean) ||
+    /^thanks\s+for\s+(?:your\s+)?(?:kind\s+)?refer/i.test(clean) ||
+    /^(?:END\s+OF\s+REPORT|SIGNATURE)\b/i.test(clean)
+  );
 }
 
 /**
@@ -86,6 +159,7 @@ export async function buildDocumentAstFromDocx(docxBase64: string): Promise<{
   const impressionSlotIds: string[] = [];
 
   let nodeIndex = 0;
+  let tableCounter = 0;
   let inImpressionSection = false;
   let currentSection = 'header';
 
@@ -115,9 +189,14 @@ export async function buildDocumentAstFromDocx(docxBase64: string): Promise<{
         inImpressionSection = true;
         currentSection = 'impression';
       } else if (inImpressionSection) {
-        pType = 'impression_item';
-        if (txt && !txt.includes('MD') && !txt.includes('RADIOLOGIST') && !txt.includes('Page ')) {
-          impressionSlotIds.push(nodeId);
+        if (isVisualFooterLine(txt)) {
+          inImpressionSection = false;
+          currentSection = 'footer';
+        } else {
+          pType = 'impression_item';
+          if (txt && !/\bMD\b/.test(txt) && !txt.includes('RADIOLOGIST') && !txt.includes('Page ')) {
+            impressionSlotIds.push(nodeId);
+          }
         }
       } else if (upper.startsWith('*CLINICAL PROFILE') || upper.startsWith('CLINICAL PROFILE:')) {
         pType = 'clinical_profile';
@@ -146,7 +225,7 @@ export async function buildDocumentAstFromDocx(docxBase64: string): Promise<{
       });
       nodeIndex++;
     } else if (tag === 'tbl') {
-      const tblIndex = ast.filter(x => x.type === 'table_cell').length > 0 ? 1 : 0;
+      const tblIndex = tableCounter++;
       const rows = getDirectChildren(el, 'tr');
       const headerLabels: string[] = [];
 
@@ -252,39 +331,86 @@ export async function applyAstMutationsToDocx(
   impressionSlotIds: string[] = [],
   impressionHeaderId?: string,
   insertedFindings?: (string | AstInsertion)[],
-  displayFindings?: string[]
+  displayFindings?: string[],
+  options?: AstMergeOptions
 ): Promise<Blob> {
-  const ensureBoldOnRun = (run: Element, makeBold: boolean) => {
+  const preserveCustomStyle = Boolean(options?.preserveCustomStyle);
+  const reconcileRemovedNodes =
+    options?.reconcileRemovedNodes !== undefined ? options.reconcileRemovedNodes : !preserveCustomStyle;
+  const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+
+  const setBoldOnRun = (run: Element, makeBold: boolean, forceOff = false) => {
     let rPr = run.getElementsByTagName('w:rPr')[0];
     if (makeBold) {
       if (!rPr) {
-        rPr = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:rPr');
+        rPr = xmlDoc.createElementNS(W_NS, 'w:rPr');
         run.insertBefore(rPr, run.firstChild);
       }
-      let bTag = rPr.getElementsByTagName('w:b')[0];
-      if (!bTag) {
-        bTag = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:b');
-        rPr.appendChild(bTag);
+      if (!rPr.getElementsByTagName('w:b')[0]) {
+        rPr.appendChild(xmlDoc.createElementNS(W_NS, 'w:b'));
       }
+      if (!rPr.getElementsByTagName('w:bCs')[0]) {
+        rPr.appendChild(xmlDoc.createElementNS(W_NS, 'w:bCs'));
+      }
+    } else if (forceOff && rPr) {
+      const bTags = Array.from(rPr.getElementsByTagName('w:b'));
+      for (const b of bTags) b.parentNode?.removeChild(b);
+      const bCsTags = Array.from(rPr.getElementsByTagName('w:bCs'));
+      for (const bCs of bCsTags) bCs.parentNode?.removeChild(bCs);
     }
   };
 
-  const applyTextToParagraphRuns = (p: Element, rawText: string, defaultBold?: boolean) => {
-    const allRuns: Element[] = [];
-    for (let i = 0; i < p.childNodes.length; i++) {
-      if (p.childNodes[i].nodeName === 'w:r' || (p.childNodes[i] as Element).localName === 'r') {
-        allRuns.push(p.childNodes[i] as Element);
+  const ensureBoldOnRun = (run: Element, makeBold: boolean) => setBoldOnRun(run, makeBold, false);
+
+  const runHasBold = (el: Element | null | undefined): boolean => {
+    if (!el) return false;
+    const rPr = el.localName === 'rPr' || el.nodeName === 'w:rPr' ? el : el.getElementsByTagName('w:rPr')[0];
+    if (!rPr) return false;
+    const bTag = rPr.getElementsByTagName('w:b')[0];
+    if (!bTag) return false;
+    const val = (bTag.getAttribute('w:val') || bTag.getAttributeNS(W_NS, 'val') || '').toLowerCase();
+    return val !== '0' && val !== 'false' && val !== 'off';
+  };
+
+  const extractFirstRunRPr = (p: Element | null | undefined): Element | null => {
+    if (!p) return null;
+    const runs = getDirectChildren(p, 'r');
+    for (const r of runs) {
+      const t = getElementText(r);
+      if (t.trim().length > 0) {
+        const rPr = r.getElementsByTagName('w:rPr')[0];
+        if (rPr) return rPr.cloneNode(true) as Element;
       }
     }
-    // Option B: If the table cell or paragraph is completely empty (0 runs), auto-create run inheriting parent styles!
+    const firstRPr = runs[0]?.getElementsByTagName('w:rPr')[0];
+    if (firstRPr) return firstRPr.cloneNode(true) as Element;
+    const pPrRPr = p.getElementsByTagName('w:pPr')[0]?.getElementsByTagName('w:rPr')[0];
+    return pPrRPr ? (pPrRPr.cloneNode(true) as Element) : null;
+  };
+
+  const setParagraphTextClearTrailing = (run: Element, text: string) => {
+    let tTags = run.getElementsByTagName('w:t');
+    if (tTags.length === 0) {
+      const newT = xmlDoc.createElementNS(W_NS, 'w:t');
+      run.appendChild(newT);
+      tTags = run.getElementsByTagName('w:t');
+    }
+    tTags[0].textContent = text;
+    tTags[0].setAttribute('xml:space', 'preserve');
+    for (let j = 1; j < tTags.length; j++) tTags[j].textContent = '';
+  };
+
+  const applyTextToParagraphRuns = (p: Element, rawText: string, defaultBold?: boolean) => {
+    const allRuns = getDirectChildren(p, 'r');
+    // If the table cell or paragraph is completely empty (0 runs), auto-create run inheriting parent styles!
     if (allRuns.length === 0) {
-      const newRun = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:r');
+      const newRun = xmlDoc.createElementNS(W_NS, 'w:r');
       const pPr = p.getElementsByTagName('w:pPr')[0];
       const pRPr = pPr?.getElementsByTagName('w:rPr')[0];
       if (pRPr) {
         newRun.appendChild(pRPr.cloneNode(true));
       }
-      const newT = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:t');
+      const newT = xmlDoc.createElementNS(W_NS, 'w:t');
       newRun.appendChild(newT);
       p.appendChild(newRun);
       allRuns.push(newRun);
@@ -298,12 +424,7 @@ export async function applyAstMutationsToDocx(
 
       if (prefix) {
         ensureBoldOnRun(firstRun, !!defaultBold);
-        const tTags = firstRun.getElementsByTagName('w:t');
-        if (tTags.length > 0) {
-          tTags[0].textContent = prefix;
-          tTags[0].setAttribute('xml:space', 'preserve');
-          for (let j = 1; j < tTags.length; j++) tTags[j].textContent = '';
-        }
+        setParagraphTextClearTrailing(firstRun, prefix);
 
         let secondRun: Element;
         if (allRuns.length > 1) {
@@ -313,44 +434,85 @@ export async function applyAstMutationsToDocx(
           firstRun.parentNode?.insertBefore(secondRun, firstRun.nextSibling);
         }
         ensureBoldOnRun(secondRun, true);
-        const secondTTags = secondRun.getElementsByTagName('w:t');
-        if (secondTTags.length > 0) {
-          secondTTags[0].textContent = boldText;
-          secondTTags[0].setAttribute('xml:space', 'preserve');
-          for (let j = 1; j < secondTTags.length; j++) secondTTags[j].textContent = '';
-        }
+        setParagraphTextClearTrailing(secondRun, boldText);
 
         for (let j = 2; j < allRuns.length; j++) {
           const laterTags = allRuns[j].getElementsByTagName('w:t');
           for (let k = 0; k < laterTags.length; k++) laterTags[k].textContent = '';
         }
       } else {
-        ensureBoldOnRun(firstRun, true);
-        const tTags = firstRun.getElementsByTagName('w:t');
-        if (tTags.length > 0) {
-          tTags[0].textContent = boldText;
-          tTags[0].setAttribute('xml:space', 'preserve');
-          for (let j = 1; j < tTags.length; j++) tTags[j].textContent = '';
+        // Preserve mixed-run label:value colors when the text starts with the same label as run 0 (e.g. "Liver:" blue + value black)
+        const r0Text = getElementText(firstRun);
+        if (allRuns.length > 1 && r0Text.includes(':') && boldText.includes(':')) {
+          const r0Label = r0Text.slice(0, r0Text.indexOf(':') + 1);
+          const newColonIdx = boldText.indexOf(':');
+          const newLabel = boldText.slice(0, newColonIdx + 1);
+          if (r0Label.trim().toLowerCase() === newLabel.trim().toLowerCase()) {
+            const newRest = boldText.slice(newColonIdx + 1);
+            ensureBoldOnRun(firstRun, true);
+            setParagraphTextClearTrailing(firstRun, newLabel);
+            ensureBoldOnRun(allRuns[1], true);
+            setParagraphTextClearTrailing(allRuns[1], newRest);
+            for (let j = 2; j < allRuns.length; j++) {
+              const laterTags = allRuns[j].getElementsByTagName('w:t');
+              for (let k = 0; k < laterTags.length; k++) laterTags[k].textContent = '';
+            }
+            return;
+          }
         }
+        ensureBoldOnRun(firstRun, true);
+        setParagraphTextClearTrailing(firstRun, boldText);
         for (let j = 1; j < allRuns.length; j++) {
           const laterTags = allRuns[j].getElementsByTagName('w:t');
           for (let k = 0; k < laterTags.length; k++) laterTags[k].textContent = '';
         }
       }
     } else {
-      ensureBoldOnRun(firstRun, !!defaultBold);
-      const tTags = firstRun.getElementsByTagName('w:t');
-      if (tTags.length > 0) {
-        tTags[0].textContent = rawText;
-        tTags[0].setAttribute('xml:space', 'preserve');
-        for (let j = 1; j < tTags.length; j++) tTags[j].textContent = '';
+      // Preserve mixed-run colors (e.g. blue/bold "Liver:" + black regular body) when original label matches
+      const r0Text = getElementText(firstRun);
+      if (allRuns.length > 1 && r0Text.includes(':') && rawText.includes(':')) {
+        const r0Label = r0Text.slice(0, r0Text.indexOf(':') + 1);
+        const newColonIdx = rawText.indexOf(':');
+        const newLabel = rawText.slice(0, newColonIdx + 1);
+        if (r0Label.trim().toLowerCase() === newLabel.trim().toLowerCase()) {
+          const newRest = rawText.slice(newColonIdx + 1);
+          ensureBoldOnRun(firstRun, !!defaultBold);
+          setParagraphTextClearTrailing(firstRun, newLabel);
+          ensureBoldOnRun(allRuns[1], !!defaultBold);
+          setParagraphTextClearTrailing(allRuns[1], newRest);
+          for (let j = 2; j < allRuns.length; j++) {
+            const laterTags = allRuns[j].getElementsByTagName('w:t');
+            for (let k = 0; k < laterTags.length; k++) laterTags[k].textContent = '';
+          }
+          return;
+        }
       }
+      ensureBoldOnRun(firstRun, !!defaultBold);
+      setParagraphTextClearTrailing(firstRun, rawText);
       for (let j = 1; j < allRuns.length; j++) {
         const laterTags = allRuns[j].getElementsByTagName('w:t');
         for (let k = 0; k < laterTags.length; k++) laterTags[k].textContent = '';
       }
     }
   };
+
+  // Capture a clean default body paragraph rPr/pPr before mutations for custom style cloning
+  let templateBodyRPr: Element | null = null;
+  let templateBodyPPr: Element | null = null;
+  if (preserveCustomStyle) {
+    for (const [nid, pEl] of pMap) {
+      if (!nid.startsWith('node_') || nid === 'node_0') continue;
+      if (nid === impressionHeaderId || impressionSlotIds.includes(nid)) continue;
+      const t = getElementText(pEl).trim();
+      if (!t || isVisualFooterLine(t) || t.endsWith(':')) continue;
+      if (t.length > 25) {
+        templateBodyRPr = extractFirstRunRPr(pEl);
+        const pPr = pEl.getElementsByTagName('w:pPr')[0];
+        templateBodyPPr = pPr ? (pPr.cloneNode(true) as Element) : null;
+        break;
+      }
+    }
+  }
 
   // 1. Apply Paragraph and Table Cell mutations with clean DOM node removal for cleared paragraphs
   for (const mut of mutations) {
@@ -360,6 +522,9 @@ export async function applyAstMutationsToDocx(
     if (pMap.has(nid)) {
       const p = pMap.get(nid)!;
       if (!cleanText) {
+        if (preserveCustomStyle && isVisualFooterLine(getElementText(p))) {
+          continue;
+        }
         // Remove the superseded/contradicted paragraph element and its trailing spacer cleanly from DOM
         let next = p.nextSibling;
         while (next && next.nodeType !== 1) next = next.nextSibling;
@@ -406,41 +571,64 @@ export async function applyAstMutationsToDocx(
       });
     }
 
-    const createCleanBodyParagraph = (rawText: string, isBold: boolean): Element => {
-      const p = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:p');
-      const pPr = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:pPr');
-      const spacing = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:spacing');
-      spacing.setAttributeNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:after', '0');
-      spacing.setAttributeNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:line', '240');
-      spacing.setAttributeNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:lineRule', 'auto');
-      pPr.appendChild(spacing);
+    const createCleanBodyParagraph = (rawText: string, isBold: boolean, anchorEl?: Element | null): Element => {
+      const p = xmlDoc.createElementNS(W_NS, 'w:p');
+      let pPr: Element;
+      let rPr: Element;
 
-      const rPr = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:rPr');
-      const rFonts = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:rFonts');
-      rFonts.setAttributeNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:ascii', 'Times New Roman');
-      rFonts.setAttributeNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:hAnsi', 'Times New Roman');
-      rFonts.setAttributeNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:cs', 'Times New Roman');
-      rPr.appendChild(rFonts);
-
-      const sz = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:sz');
-      sz.setAttributeNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:val', '24');
-      rPr.appendChild(sz);
-      const szCs = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:szCs');
-      szCs.setAttributeNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:val', '24');
-      rPr.appendChild(szCs);
-
-      if (isBold) {
-        const b = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:b');
-        rPr.appendChild(b);
-        const bCs = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:bCs');
-        rPr.appendChild(bCs);
+      const anchorPPr = preserveCustomStyle && anchorEl ? anchorEl.getElementsByTagName('w:pPr')[0] : null;
+      const clonedPPr = anchorPPr || (preserveCustomStyle ? templateBodyPPr : null);
+      if (clonedPPr) {
+        pPr = clonedPPr.cloneNode(true) as Element;
+        // Strip embedded rPr inside pPr so run-level rPr controls bold cleanly
+        const oldPPrRPr = pPr.getElementsByTagName('w:rPr')[0];
+        if (oldPPrRPr) oldPPrRPr.parentNode?.removeChild(oldPPrRPr);
+        // Strip list numbering if cloning from a heading
+        const oldNumPr = pPr.getElementsByTagName('w:numPr')[0];
+        if (oldNumPr && anchorEl && getElementText(anchorEl).trim().endsWith(':')) {
+          oldNumPr.parentNode?.removeChild(oldNumPr);
+        }
+      } else {
+        pPr = xmlDoc.createElementNS(W_NS, 'w:pPr');
+        const spacing = xmlDoc.createElementNS(W_NS, 'w:spacing');
+        spacing.setAttributeNS(W_NS, 'w:after', '0');
+        spacing.setAttributeNS(W_NS, 'w:line', '240');
+        spacing.setAttributeNS(W_NS, 'w:lineRule', 'auto');
+        pPr.appendChild(spacing);
       }
+
+      const anchorRPr =
+        preserveCustomStyle && anchorEl && !getElementText(anchorEl).trim().endsWith(':')
+          ? extractFirstRunRPr(anchorEl)
+          : null;
+      const clonedRPr = anchorRPr || (preserveCustomStyle ? templateBodyRPr : null);
+      if (clonedRPr) {
+        rPr = clonedRPr.cloneNode(true) as Element;
+        // Strip underline inherited from headings/titles
+        const uTags = Array.from(rPr.getElementsByTagName('w:u'));
+        for (const u of uTags) u.parentNode?.removeChild(u);
+      } else {
+        rPr = xmlDoc.createElementNS(W_NS, 'w:rPr');
+        const rFonts = xmlDoc.createElementNS(W_NS, 'w:rFonts');
+        rFonts.setAttributeNS(W_NS, 'w:ascii', 'Times New Roman');
+        rFonts.setAttributeNS(W_NS, 'w:hAnsi', 'Times New Roman');
+        rFonts.setAttributeNS(W_NS, 'w:cs', 'Times New Roman');
+        rPr.appendChild(rFonts);
+        const sz = xmlDoc.createElementNS(W_NS, 'w:sz');
+        sz.setAttributeNS(W_NS, 'w:val', '24');
+        rPr.appendChild(sz);
+        const szCs = xmlDoc.createElementNS(W_NS, 'w:szCs');
+        szCs.setAttributeNS(W_NS, 'w:val', '24');
+        rPr.appendChild(szCs);
+      }
+
       pPr.appendChild(rPr);
       p.appendChild(pPr);
 
-      const r = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:r');
+      const r = xmlDoc.createElementNS(W_NS, 'w:r');
       r.appendChild(rPr.cloneNode(true));
-      const t = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:t');
+      setBoldOnRun(r, isBold, !isBold && preserveCustomStyle);
+      const t = xmlDoc.createElementNS(W_NS, 'w:t');
       t.textContent = rawText;
       t.setAttribute('xml:space', 'preserve');
       r.appendChild(t);
@@ -465,12 +653,12 @@ export async function applyAstMutationsToDocx(
 
       if (!rawText) continue;
 
-      const newP = createCleanBodyParagraph(rawText, isBold);
-
       let anchorEl: Element | null = null;
       if (afterNodeId && pMap.has(afterNodeId)) {
         anchorEl = pMap.get(afterNodeId)!;
       }
+
+      const newP = createCleanBodyParagraph(rawText, isBold, anchorEl);
 
       if (anchorEl && anchorEl.parentNode) {
         // Check if anchorEl is followed by an empty spacer paragraph in the template
@@ -479,10 +667,10 @@ export async function applyAstMutationsToDocx(
         const nextIsBlank = next && ((next as Element).localName === 'p' || (next as Element).nodeName === 'w:p') && !getElementText(next as Element).trim();
 
         // Create a matching spacer paragraph
-        const spacerP = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:p');
-        const spacerPPr = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:pPr');
-        const spacerSpacing = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:spacing');
-        spacerSpacing.setAttributeNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:after', '0');
+        const spacerP = xmlDoc.createElementNS(W_NS, 'w:p');
+        const spacerPPr = xmlDoc.createElementNS(W_NS, 'w:pPr');
+        const spacerSpacing = xmlDoc.createElementNS(W_NS, 'w:spacing');
+        spacerSpacing.setAttributeNS(W_NS, 'w:after', '0');
         spacerPPr.appendChild(spacerSpacing);
         spacerP.appendChild(spacerPPr);
 
@@ -496,7 +684,7 @@ export async function applyAstMutationsToDocx(
           anchorEl.parentNode.insertBefore(newP, spacerP.nextSibling);
         }
       } else if (headerEl && headerEl.parentNode) {
-        const spacerP = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:p');
+        const spacerP = xmlDoc.createElementNS(W_NS, 'w:p');
         headerEl.parentNode.insertBefore(spacerP, headerEl);
         headerEl.parentNode.insertBefore(newP, headerEl);
       }
@@ -523,53 +711,69 @@ export async function applyAstMutationsToDocx(
 
     const slotElements = impressionSlotIds.map(id => pMap.get(id)).filter(Boolean) as Element[];
 
-    // 1. Detect if any template slot has native bullet list formatting (numPr / ListParagraph)
+    // Capture original impression slot styling (e.g., #0000FF blue, bold, Calibri/Georgia) BEFORE removing slots!
     let masterNumPr: Element | null = null;
     let masterPStyle: Element | null = null;
+    let templateImpPPr: Element | null = null;
+    let templateImpRPr: Element | null = null;
+    let templateImpIsBold = true;
+
     for (const p of slotElements) {
       const pPr = p.getElementsByTagName('w:pPr')[0];
       if (pPr) {
+        if (!templateImpPPr) {
+          templateImpPPr = pPr.cloneNode(true) as Element;
+          const oldInnerRPr = templateImpPPr.getElementsByTagName('w:rPr')[0];
+          if (oldInnerRPr) oldInnerRPr.parentNode?.removeChild(oldInnerRPr);
+        }
         const numPr = pPr.getElementsByTagName('w:numPr')[0];
         if (numPr && !masterNumPr) {
           masterNumPr = numPr;
         }
         const pStyle = pPr.getElementsByTagName('w:pStyle')[0];
         if (pStyle && !masterPStyle) {
-          const val = pStyle.getAttribute('w:val') || pStyle.getAttributeNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'val') || '';
+          const val = pStyle.getAttribute('w:val') || pStyle.getAttributeNS(W_NS, 'val') || '';
           if (val.toLowerCase().includes('list') || val.toLowerCase().includes('bullet')) {
             masterPStyle = pStyle;
           }
         }
       }
+      if (!templateImpRPr) {
+        const candidateRPr = extractFirstRunRPr(p);
+        if (candidateRPr) {
+          templateImpRPr = candidateRPr;
+          templateImpIsBold = runHasBold(candidateRPr);
+        }
+      }
     }
 
-    const formatBulletParagraph = (p: Element, rawBullet: string) => {
+    // Fallback: if no slot had explicit rPr, check headerEl's non-heading run or clone templateBodyRPr
+    if (!templateImpRPr && preserveCustomStyle) {
+      const headerElRPr = extractFirstRunRPr(headerEl);
+      if (templateBodyRPr) {
+        templateImpRPr = templateBodyRPr.cloneNode(true) as Element;
+      } else if (headerElRPr) {
+        templateImpRPr = headerElRPr.cloneNode(true) as Element;
+      }
+      if (templateImpRPr) {
+        templateImpIsBold = runHasBold(templateImpRPr) || true;
+      }
+    }
+
+    const formatBulletParagraph = (p: Element, rawBullet: string, isSingleLineNormal = false) => {
       const cleanBullet = rawBullet.replace(/^BOLD::\s*/, '').replace(/^[\s\u00a0\u200b\u2022\u2023\u2043\u2219\u25cf\u25cb\u25e6\u2013\u2014\-\u2022\*\d\.]+/gu, '').trim();
 
       let pPr = p.getElementsByTagName('w:pPr')[0];
       if (!pPr) {
-        pPr = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:pPr');
+        pPr = xmlDoc.createElementNS(W_NS, 'w:pPr');
         p.insertBefore(pPr, p.firstChild);
       }
 
-      // Ensure bold on all runs in the impression bullet paragraph
+      // Ensure bold on runs unless custom template slot explicitly had non-bold styling
+      const shouldBold = preserveCustomStyle ? (templateImpIsBold || rawBullet.startsWith('BOLD::')) : true;
       const rTags = p.getElementsByTagName('w:r');
       for (let r_i = 0; r_i < rTags.length; r_i++) {
-        let rPr = rTags[r_i].getElementsByTagName('w:rPr')[0];
-        if (!rPr) {
-          rPr = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:rPr');
-          rTags[r_i].insertBefore(rPr, rTags[r_i].firstChild);
-        }
-        let bTag = rPr.getElementsByTagName('w:b')[0];
-        if (!bTag) {
-          bTag = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:b');
-          rPr.appendChild(bTag);
-        }
-        let bCsTag = rPr.getElementsByTagName('w:bCs')[0];
-        if (!bCsTag) {
-          bCsTag = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:bCs');
-          rPr.appendChild(bCsTag);
-        }
+        setBoldOnRun(rTags[r_i], shouldBold, false);
       }
 
       if (masterNumPr || masterPStyle) {
@@ -578,8 +782,8 @@ export async function applyAstMutationsToDocx(
         if (!pStyle && masterPStyle) {
           pPr.insertBefore(masterPStyle.cloneNode(true), pPr.firstChild);
         } else if (!pStyle) {
-          pStyle = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:pStyle');
-          pStyle.setAttributeNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:val', 'ListParagraph');
+          pStyle = xmlDoc.createElementNS(W_NS, 'w:pStyle');
+          pStyle.setAttributeNS(W_NS, 'w:val', 'ListParagraph');
           pPr.insertBefore(pStyle, pPr.firstChild);
         }
 
@@ -588,13 +792,10 @@ export async function applyAstMutationsToDocx(
           pPr.appendChild(masterNumPr.cloneNode(true));
         }
 
-        // Native list renders bullet point natively; write pure text without bullet glyph
-        const tTags = p.getElementsByTagName('w:t');
-        if (tTags.length > 0) {
-          tTags[0].textContent = cleanBullet;
-          tTags[0].setAttribute('xml:space', 'preserve');
-          for (let j = 1; j < tTags.length; j++) tTags[j].textContent = '';
-        }
+        setParagraphTextClearTrailing(rTags[0], cleanBullet);
+      } else if (preserveCustomStyle && isSingleLineNormal) {
+        // Single-line normal summary in custom template: keep flush with template indentation (no forced bullet)
+        setParagraphTextClearTrailing(rTags[0], cleanBullet);
       } else {
         // Uniform Manual Bullet with clean Hanging Indent (Left: 720 / Hanging: 360)
         const oldNumPr = pPr.getElementsByTagName('w:numPr')[0];
@@ -602,25 +803,58 @@ export async function applyAstMutationsToDocx(
 
         let ind = pPr.getElementsByTagName('w:ind')[0];
         if (!ind) {
-          ind = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:ind');
-          ind.setAttributeNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:left', '720');
-          ind.setAttributeNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:hanging', '360');
+          ind = xmlDoc.createElementNS(W_NS, 'w:ind');
+          ind.setAttributeNS(W_NS, 'w:left', '720');
+          ind.setAttributeNS(W_NS, 'w:hanging', '360');
           pPr.appendChild(ind);
         } else {
-          ind.setAttributeNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:left', '720');
-          ind.setAttributeNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:hanging', '360');
+          ind.setAttributeNS(W_NS, 'w:left', '720');
+          ind.setAttributeNS(W_NS, 'w:hanging', '360');
         }
 
-        const tTags = p.getElementsByTagName('w:t');
-        if (tTags.length > 0) {
-          tTags[0].textContent = `•  ${cleanBullet}`;
-          tTags[0].setAttribute('xml:space', 'preserve');
-          for (let j = 1; j < tTags.length; j++) tTags[j].textContent = '';
-        }
+        setParagraphTextClearTrailing(rTags[0], `•  ${cleanBullet}`);
       }
     };
 
+    const buildImpressionParagraph = (cleanBullet: string, isSingleLineNormal: boolean): Element => {
+      const newP = xmlDoc.createElementNS(W_NS, 'w:p');
+      if (templateImpPPr) {
+        newP.appendChild(templateImpPPr.cloneNode(true));
+      }
+      const newR = xmlDoc.createElementNS(W_NS, 'w:r');
+      let newRPr: Element;
+      if (templateImpRPr) {
+        newRPr = templateImpRPr.cloneNode(true) as Element;
+        // Never accidentally underline every bullet if fallback came from IMPRESSION: header
+        const uTags = Array.from(newRPr.getElementsByTagName('w:u'));
+        for (const u of uTags) u.parentNode?.removeChild(u);
+      } else {
+        newRPr = xmlDoc.createElementNS(W_NS, 'w:rPr');
+        const rFonts = xmlDoc.createElementNS(W_NS, 'w:rFonts');
+        rFonts.setAttributeNS(W_NS, 'w:ascii', 'Times New Roman');
+        rFonts.setAttributeNS(W_NS, 'w:hAnsi', 'Times New Roman');
+        rFonts.setAttributeNS(W_NS, 'w:cs', 'Times New Roman');
+        newRPr.appendChild(rFonts);
+        const sz = xmlDoc.createElementNS(W_NS, 'w:sz');
+        sz.setAttributeNS(W_NS, 'w:val', '24');
+        newRPr.appendChild(sz);
+        const szCs = xmlDoc.createElementNS(W_NS, 'w:szCs');
+        szCs.setAttributeNS(W_NS, 'w:val', '24');
+        newRPr.appendChild(szCs);
+        newRPr.appendChild(xmlDoc.createElementNS(W_NS, 'w:b'));
+        newRPr.appendChild(xmlDoc.createElementNS(W_NS, 'w:bCs'));
+      }
+      newR.appendChild(newRPr);
+      const newT = xmlDoc.createElementNS(W_NS, 'w:t');
+      newR.appendChild(newT);
+      newP.appendChild(newR);
+
+      formatBulletParagraph(newP, cleanBullet, isSingleLineNormal);
+      return newP;
+    };
+
     // Clean up old slot elements and intermediate empty spacer paragraphs after headerEl
+    // STOP at visual footer lines or tables so RADIOLOGIST/disclaimer footers are NEVER wiped!
     if (headerEl && headerEl.parentNode) {
       const parent = headerEl.parentNode;
       const toRemove: Element[] = [];
@@ -628,9 +862,15 @@ export async function applyAstMutationsToDocx(
       while (sib) {
         if (sib.nodeType === 1) {
           const el = sib as Element;
-          if (el.localName === 'p' || el.nodeName === 'w:p') {
+          const tag = el.localName || el.nodeName.replace(/^w:/, '');
+          if (tag === 'tbl' || tag === 'sectPr') {
+            break;
+          }
+          if (tag === 'p') {
             const txt = getElementText(el).trim();
-            // Remove if it is in slotElements or an empty spacer paragraph after header
+            if (txt && isVisualFooterLine(txt)) {
+              break;
+            }
             if (slotElements.includes(el) || !txt) {
               toRemove.push(el);
             }
@@ -644,41 +884,14 @@ export async function applyAstMutationsToDocx(
         }
       }
 
+      const validImpItems = impressionItems
+        .map(raw => raw.replace(/^BOLD::\s*/, '').replace(/^[\s\u00a0\u200b\u2022\u2023\u2043\u2219\u25cf\u25cb\u25e6\u2013\u2014\-\u2022\*\d\.]+/gu, '').trim())
+        .filter(Boolean);
+      const singleFlush = validImpItems.length === 1;
+
       let lastInserted: Element = headerEl;
-      for (let i = 0; i < impressionItems.length; i++) {
-        const rawItem = impressionItems[i];
-        const cleanBullet = rawItem.replace(/^BOLD::\s*/, '').replace(/^[\s\u00a0\u200b\u2022\u2023\u2043\u2219\u25cf\u25cb\u25e6\u2013\u2014\-\u2022\*\d\.]+/gu, '').trim();
-        if (!cleanBullet) continue;
-
-        const newP = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:p');
-        const newR = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:r');
-        const newRPr = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:rPr');
-        
-        const rFonts = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:rFonts');
-        rFonts.setAttributeNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:ascii', 'Times New Roman');
-        rFonts.setAttributeNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:hAnsi', 'Times New Roman');
-        rFonts.setAttributeNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:cs', 'Times New Roman');
-        newRPr.appendChild(rFonts);
-
-        const sz = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:sz');
-        sz.setAttributeNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:val', '24');
-        newRPr.appendChild(sz);
-        const szCs = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:szCs');
-        szCs.setAttributeNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:val', '24');
-        newRPr.appendChild(szCs);
-
-        // Always bold impression bullet text
-        const b = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:b');
-        newRPr.appendChild(b);
-        const bCs = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:bCs');
-        newRPr.appendChild(bCs);
-
-        newR.appendChild(newRPr);
-        const newT = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:t');
-        newR.appendChild(newT);
-        newP.appendChild(newR);
-
-        formatBulletParagraph(newP, cleanBullet);
+      for (const cleanBullet of validImpItems) {
+        const newP = buildImpressionParagraph(cleanBullet, singleFlush);
         parent.insertBefore(newP, lastInserted.nextSibling);
         lastInserted = newP;
       }
@@ -687,17 +900,16 @@ export async function applyAstMutationsToDocx(
       const body = xmlDoc.getElementsByTagName('w:body')[0];
       if (body) {
         const sectPr = body.getElementsByTagName('w:sectPr')[0];
-        
-        const headP = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:p');
-        const headR = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:r');
-        const headRPr = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:rPr');
-        const headB = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:b');
-        const headU = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:u');
-        headU.setAttributeNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:val', 'single');
-        headRPr.appendChild(headB);
-        headRPr.appendChild(headU);
+
+        const headP = xmlDoc.createElementNS(W_NS, 'w:p');
+        const headR = xmlDoc.createElementNS(W_NS, 'w:r');
+        const headRPr = templateBodyRPr ? (templateBodyRPr.cloneNode(true) as Element) : xmlDoc.createElementNS(W_NS, 'w:rPr');
+        if (!headRPr.getElementsByTagName('w:b')[0]) headRPr.appendChild(xmlDoc.createElementNS(W_NS, 'w:b'));
+        const headU = xmlDoc.createElementNS(W_NS, 'w:u');
+        headU.setAttributeNS(W_NS, 'w:val', 'single');
+        if (!headRPr.getElementsByTagName('w:u')[0]) headRPr.appendChild(headU);
         headR.appendChild(headRPr);
-        const headT = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:t');
+        const headT = xmlDoc.createElementNS(W_NS, 'w:t');
         headT.textContent = 'IMPRESSION:';
         headR.appendChild(headT);
         headP.appendChild(headR);
@@ -708,36 +920,25 @@ export async function applyAstMutationsToDocx(
           body.appendChild(headP);
         }
 
-        let lastInserted: Element = headP;
-        for (let i = 0; i < impressionItems.length; i++) {
-          const cleanBullet = impressionItems[i].replace(/^[\s\u00a0\u200b\u2022\u2023\u2043\u2219\u25cf\u25cb\u25e6\u2013\u2014\-\u2022\*\d\.]+/gu, '').trim();
-          const p = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:p');
-          const r = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:r');
-          const t = xmlDoc.createElementNS('http://schemas.openxmlformats.org/wordprocessingml/2006/main', 'w:t');
-          t.textContent = cleanBullet;
-          t.setAttribute('xml:space', 'preserve');
-          r.appendChild(t);
-          p.appendChild(r);
+        const validImpItems = impressionItems
+          .map(raw => raw.replace(/^BOLD::\s*/, '').replace(/^[\s\u00a0\u200b\u2022\u2023\u2043\u2219\u25cf\u25cb\u25e6\u2013\u2014\-\u2022\*\d\.]+/gu, '').trim())
+          .filter(Boolean);
+        const singleFlush = validImpItems.length === 1;
 
-          formatBulletParagraph(p, cleanBullet);
-
+        for (const cleanBullet of validImpItems) {
+          const p = buildImpressionParagraph(cleanBullet, singleFlush);
           if (sectPr) {
             body.insertBefore(p, sectPr);
           } else {
             body.appendChild(p);
           }
-          lastInserted = p;
         }
       }
     }
   }
 
-
-  // 2.5 Post-Mutation DOM Reconciliation:
-  // Remove baseline template paragraph nodes that Gemini excluded from display_findings,
-  // so the downloaded DOCX matches the HTML screen output.
-  // This only REMOVES nodes — never creates or re-styles — so template styling is 100% preserved.
-  if (displayFindings && displayFindings.length > 0) {
+  // 2.5 Post-Mutation DOM Reconciliation (opt-in; disabled by default when preserveCustomStyle=true)
+  if (reconcileRemovedNodes && displayFindings && displayFindings.length > 0) {
     const displayTextsNorm = new Set<string>();
     for (const df of displayFindings) {
       const cleaned = (df || '').replace(/^BOLD::\s*/, '').trim();
@@ -750,33 +951,27 @@ export async function applyAstMutationsToDocx(
     const mutatedNodeIds = new Set(mutations.map(m => m.node_id));
 
     for (const [nodeId, pEl] of pMap) {
-      // Only process canonical node_ keys (skip p_ legacy aliases to avoid double-processing)
       if (!nodeId.startsWith('node_')) continue;
-      // Protect the title node
       if (nodeId === 'node_0') continue;
-      // Skip nodes already handled by mutations
       if (mutatedNodeIds.has(nodeId)) continue;
-      // Skip nodes already removed from DOM (e.g. by new_text: "" mutations)
       if (!pEl.parentNode) continue;
-      // Skip impression header and slot nodes (handled separately by impression logic)
       if (nodeId === impressionHeaderId) continue;
       if (impressionSlotIds.includes(nodeId)) continue;
 
       const nodeText = getElementText(pEl).trim();
-      if (!nodeText) continue; // empty spacer paragraph, keep
+      if (!nodeText) continue;
 
       const upper = nodeText.toUpperCase();
-      // Protect structural elements that should never be reconciliation-removed
       if (upper.startsWith('IMPRESSION') || upper.startsWith('CONCLUSION')) continue;
       if (upper.startsWith('CLINICAL PROFILE') || upper.startsWith('*CLINICAL PROFILE')) continue;
       if (upper.startsWith('TECHNIQUE') || upper.startsWith('SCANNING TECHNIQUE') || upper.startsWith('PROTOCOL')) continue;
-      if (upper.startsWith('SERIAL ')) continue; // technique description lines
-      if (nodeText.endsWith(':')) continue; // section headings
+      if (upper.startsWith('SERIAL ')) continue;
+      if (nodeText.endsWith(':')) continue;
+      if (isVisualFooterLine(nodeText)) continue;
 
       const normNodeText = nodeText.toLowerCase().replace(/[^a-z0-9]/g, '');
       if (!normNodeText) continue;
 
-      // If Gemini excluded this node's text from display_findings, remove it and its trailing spacer from DOCX DOM
       if (!displayTextsNorm.has(normNodeText)) {
         let next = pEl.nextSibling;
         while (next && next.nodeType !== 1) next = next.nextSibling;
@@ -790,7 +985,7 @@ export async function applyAstMutationsToDocx(
 
   // 2.8. Normalize Paragraph Spacing & Collapse Consecutive Empty Spacers
   const bodyEl = xmlDoc.getElementsByTagName('w:body')[0];
-  if (bodyEl) {
+  if (bodyEl && !preserveCustomStyle) {
     const toRemoveEmptyP: Element[] = [];
     let prevWasEmpty = false;
 
@@ -823,7 +1018,8 @@ export async function applyAstMutationsToDocx(
 
   // 3. Serialize modified DOM back into DOCX zip
   const serializer = new XMLSerializer();
-  const modifiedDocXml = normalizeDocxXmlPart(serializer.serializeToString(xmlDoc), true);
+  const shouldNormalizeFonts = !preserveCustomStyle;
+  const modifiedDocXml = normalizeDocxXmlPart(serializer.serializeToString(xmlDoc), shouldNormalizeFonts);
 
   const updatedEntries = new Map<string, Uint8Array>();
   for (const [name, entry] of zipEntries) {
@@ -832,8 +1028,8 @@ export async function applyAstMutationsToDocx(
       updatedEntries.set(name, updatedBytes);
     } else if (name === 'word/styles.xml' || /^word\/(header|footer)\d*\.xml$/i.test(name)) {
       const rawXml = new TextDecoder().decode(entry.data);
-      const shouldNormalizeFonts = name === 'word/styles.xml';
-      const normalizedXml = normalizeDocxXmlPart(rawXml, shouldNormalizeFonts);
+      const normalizeThisPart = name === 'word/styles.xml' && shouldNormalizeFonts;
+      const normalizedXml = normalizeDocxXmlPart(rawXml, normalizeThisPart);
       updatedEntries.set(name, new TextEncoder().encode(normalizedXml));
     } else {
       updatedEntries.set(name, entry.data);
@@ -849,7 +1045,8 @@ export async function applyAstMutationsToDocx(
  */
 export async function mergeFindingsIntoDocxWithAstEngine(
   templateBase64: string,
-  findings: string[]
+  findings: string[],
+  options?: AstMergeOptions
 ): Promise<Blob> {
   const { ast, xmlDoc, zipEntries, pMap, cellMap, impressionHeaderId, impressionSlotIds } = await buildDocumentAstFromDocx(templateBase64);
 
@@ -888,19 +1085,28 @@ export async function mergeFindingsIntoDocxWithAstEngine(
         const parts = trimmed.split('###').slice(1);
         for (const p of parts) {
           const cleanP = p.replace(/^BOLD::\s*/, '').replace(/^[\s\u00a0\u200b\u2022\u2023\u2043\u2219\u25cf\u25cb\u25e6\u2013\u2014\-\u2022\*\d\.]+/gu, '').trim();
-          if (cleanP) impressionItems.push(cleanP);
+          if (cleanP && !isVisualFooterLine(cleanP)) impressionItems.push(cleanP);
         }
       } else {
         // Fallback: extract text after "IMPRESSION:" / "CONCLUSION:" directly (handles colon-separated format)
         const textAfter = trimmed.replace(/^(IMPRESSION|CONCLUSION):\s*(BOLD::)?\s*/i, '').trim();
-        if (textAfter) impressionItems.push(textAfter);
+        if (textAfter && !isVisualFooterLine(textAfter)) impressionItems.push(textAfter);
       }
       continue;
     }
 
     if (isInImpression) {
+      if (isVisualFooterLine(trimmed)) {
+        isInImpression = false;
+        continue;
+      }
       const cleanP = trimmed.replace(/^BOLD::\s*/, '').replace(/^[\s\u00a0\u200b\u2022\u2023\u2043\u2219\u25cf\u25cb\u25e6\u2013\u2014\-\u2022\*\d\.]+/gu, '').trim();
       if (cleanP) impressionItems.push(cleanP);
+      continue;
+    }
+
+    // Never duplicate greeting / RADIOLOGIST footer lines that already exist in the original DOCX
+    if (options?.preserveCustomStyle && isVisualFooterLine(trimmed)) {
       continue;
     }
 
@@ -977,11 +1183,22 @@ function extractMedicalKeywords(text: string): Set<string> {
 }
 
   let activeReportSection = 'header';
+  const templateHasClinicalProfile = paragraphNodes.some(n => n.type === 'clinical_profile');
 
   // Pass 1: Exact / Colon-Key / Word Overlap Matching
   for (const finding of paragraphFindings) {
     const isBold = finding.startsWith('BOLD::') || finding.includes('BOLD::');
     const cleanFinding = finding.replace(/^BOLD::\s*/, '').trim();
+
+    // Avoid injecting an empty "*Clinical Profile:*" placeholder when the custom template lacks one
+    if (
+      options?.preserveCustomStyle &&
+      !templateHasClinicalProfile &&
+      /^\*?\s*clinical\s*(?:profile|history)\s*:\s*\*?$/i.test(cleanFinding)
+    ) {
+      continue;
+    }
+
     const isHeading = cleanFinding.endsWith(':');
     if (isHeading) {
       activeReportSection = cleanFinding.toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -998,6 +1215,7 @@ function extractMedicalKeywords(text: string): Set<string> {
 
       const nText = node.current_text.trim();
       if (!nText) continue;
+      if (options?.preserveCustomStyle && isVisualFooterLine(nText)) continue;
       const isNodeHeading = node.type === 'section_heading' || nText.endsWith(':');
 
       // Section Isolation: Narrative findings inside a section cannot match nodes in previous/other sections
@@ -1077,6 +1295,602 @@ function extractMedicalKeywords(text: string): Set<string> {
     impressionSlotIds,
     impressionHeaderId,
     insertions,
-    findings
+    findings,
+    options
   );
 }
+
+// --- Style Profile Extraction (colors, fonts, margins, XML headers/footers, logos, top header table) ---
+
+const W_NS_READ = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+
+function attrW(el: Element | null | undefined, localName: string): string | undefined {
+  if (!el) return undefined;
+  const v =
+    el.getAttribute(`w:${localName}`) ||
+    el.getAttributeNS(W_NS_READ, localName) ||
+    el.getAttribute(localName);
+  return v && v.trim() ? v.trim() : undefined;
+}
+
+function normalizeHexColor(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw.replace(/^#/, '').trim().toUpperCase();
+  if (!cleaned || cleaned === 'AUTO' || cleaned === 'NONE' || cleaned === 'TRANSPARENT') return undefined;
+  if (/^[0-9A-F]{6}$/.test(cleaned)) return cleaned;
+  if (/^[0-9A-F]{3}$/.test(cleaned)) {
+    return `${cleaned[0]}${cleaned[0]}${cleaned[1]}${cleaned[1]}${cleaned[2]}${cleaned[2]}`;
+  }
+  return undefined;
+}
+
+function escapeXmlHtml(text: string): string {
+  return (text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function uint8ToBase64Local(bytes: Uint8Array): string {
+  if (typeof btoa === 'function') {
+    const chunkSize = 0x8000;
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+    }
+    return btoa(binary);
+  }
+  // Node fallback
+  return Buffer.from(bytes).toString('base64');
+}
+
+function imageMimeFromPath(path: string): string {
+  const lower = path.toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  if (lower.endsWith('.bmp')) return 'image/bmp';
+  return 'application/octet-stream';
+}
+
+function parseBoolToggle(el: Element | null | undefined): boolean | undefined {
+  if (!el) return undefined;
+  const val = (attrW(el, 'val') || '').toLowerCase();
+  if (val === '0' || val === 'false' || val === 'off' || val === 'none') return false;
+  return true;
+}
+
+function parseRPrStyle(
+  rPr: Element | null | undefined,
+  themeFonts: { major?: string; minor?: string }
+): DocxTextStyle {
+  const out: DocxTextStyle = {};
+  if (!rPr) return out;
+
+  const colorEl = rPr.getElementsByTagName('w:color')[0];
+  const color = normalizeHexColor(attrW(colorEl, 'val'));
+  if (color) out.color = color;
+
+  const bEl = rPr.getElementsByTagName('w:b')[0];
+  const bold = parseBoolToggle(bEl);
+  if (bold !== undefined) out.bold = bold;
+
+  const iEl = rPr.getElementsByTagName('w:i')[0];
+  const italic = parseBoolToggle(iEl);
+  if (italic !== undefined) out.italic = italic;
+
+  const uEl = rPr.getElementsByTagName('w:u')[0];
+  const underline = parseBoolToggle(uEl);
+  if (underline !== undefined) out.underline = underline;
+
+  const szEl = rPr.getElementsByTagName('w:sz')[0];
+  const szVal = attrW(szEl, 'val');
+  if (szVal) {
+    const halfPts = parseFloat(szVal);
+    if (Number.isFinite(halfPts) && halfPts > 0) out.sizePt = halfPts / 2;
+  }
+
+  const rFonts = rPr.getElementsByTagName('w:rFonts')[0];
+  if (rFonts) {
+    const rawFont = attrW(rFonts, 'ascii') || attrW(rFonts, 'hAnsi') || attrW(rFonts, 'cs');
+    if (rawFont) {
+      out.font = rawFont;
+    } else {
+      const asciiTheme = (attrW(rFonts, 'asciiTheme') || attrW(rFonts, 'hAnsiTheme') || '').toLowerCase();
+      if (asciiTheme.includes('major') && themeFonts.major) out.font = themeFonts.major;
+      else if (asciiTheme.includes('minor') && themeFonts.minor) out.font = themeFonts.minor;
+    }
+  }
+
+  return out;
+}
+
+function parseJcAlign(p: Element): DocxTextStyle['align'] | undefined {
+  const pPr = p.getElementsByTagName('w:pPr')[0];
+  const jc = pPr?.getElementsByTagName('w:jc')[0];
+  const val = (attrW(jc, 'val') || '').toLowerCase();
+  if (val === 'center') return 'center';
+  if (val === 'right' || val === 'end') return 'right';
+  if (val === 'both' || val === 'distribute') return 'justify';
+  if (val === 'left' || val === 'start') return 'left';
+  return undefined;
+}
+
+function buildRelMediaMap(
+  relsPath: string,
+  zipEntries: Map<string, ZipEntry>,
+  parser: DOMParser,
+  decoder: TextDecoder
+): Map<string, string> {
+  const map = new Map<string, string>();
+  const entry = zipEntries.get(relsPath);
+  if (!entry) return map;
+  try {
+    const relsDoc = parser.parseFromString(decoder.decode(entry.data), 'application/xml');
+    const rels = Array.from(relsDoc.getElementsByTagName('Relationship'));
+    for (const rel of rels) {
+      const id = rel.getAttribute('Id');
+      const target = rel.getAttribute('Target');
+      const type = (rel.getAttribute('Type') || '').toLowerCase();
+      if (!id || !target) continue;
+      if (!type.includes('image') && !/\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(target)) continue;
+      const normalizedTarget = target.startsWith('/')
+        ? target.slice(1)
+        : target.startsWith('word/')
+          ? target
+          : `word/${target.replace(/^\.\//, '')}`;
+      const mediaEntry = zipEntries.get(normalizedTarget);
+      if (mediaEntry) {
+        const mime = imageMimeFromPath(normalizedTarget);
+        const b64 = uint8ToBase64Local(mediaEntry.data);
+        map.set(id, `data:${mime};base64,${b64}`);
+      }
+    }
+  } catch {
+    // ignore malformed rels
+  }
+  return map;
+}
+
+function renderOoxmlParagraphToHtml(
+  p: Element,
+  themeFonts: { major?: string; minor?: string },
+  mediaMap: Map<string, string>,
+  defaultFont?: string,
+  defaultSizePt?: number
+): string {
+  const align = parseJcAlign(p);
+  const pStyleParts: string[] = ['margin: 0', 'padding: 0', 'line-height: 1.2'];
+  if (align) pStyleParts.push(`text-align: ${align}`);
+  if (defaultFont) pStyleParts.push(`font-family: '${escapeXmlHtml(defaultFont)}', serif`);
+  if (defaultSizePt) pStyleParts.push(`font-size: ${defaultSizePt}pt`);
+
+  const runHtmls: string[] = [];
+  const children = Array.from(p.childNodes);
+  for (const ch of children) {
+    if (ch.nodeType !== 1) continue;
+    const el = ch as Element;
+    const tag = el.localName || el.nodeName.replace(/^w:/, '');
+    if (tag !== 'r') continue;
+
+    // Embedded images (DrawingML <a:blip r:embed="..."> or VML <v:imagedata r:id="...">)
+    const blips = Array.from(el.getElementsByTagName('a:blip'));
+    for (const blip of blips) {
+      const rEmbed =
+        blip.getAttribute('r:embed') ||
+        blip.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'embed');
+      if (rEmbed && mediaMap.has(rEmbed)) {
+        runHtmls.push(
+          `<img src="${mediaMap.get(rEmbed)}" alt="logo" style="max-height: 60px; width: auto; vertical-align: middle; display: inline-block; margin-right: 6px;" />`
+        );
+      }
+    }
+    const vImgs = Array.from(el.getElementsByTagName('v:imagedata'));
+    for (const vi of vImgs) {
+      const rId =
+        vi.getAttribute('r:id') ||
+        vi.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id');
+      if (rId && mediaMap.has(rId)) {
+        runHtmls.push(
+          `<img src="${mediaMap.get(rId)}" alt="logo" style="max-height: 60px; width: auto; vertical-align: middle; display: inline-block; margin-right: 6px;" />`
+        );
+      }
+    }
+
+    const text = getElementText(el);
+    if (!text) continue;
+
+    const rStyle = parseRPrStyle(el.getElementsByTagName('w:rPr')[0], themeFonts);
+    const spanStyles: string[] = [];
+    if (rStyle.color) spanStyles.push(`color: #${rStyle.color}`);
+    if (rStyle.font) spanStyles.push(`font-family: '${escapeXmlHtml(rStyle.font)}', serif`);
+    if (rStyle.sizePt) spanStyles.push(`font-size: ${rStyle.sizePt}pt`);
+    if (rStyle.bold) spanStyles.push('font-weight: bold');
+    if (rStyle.italic) spanStyles.push('font-style: italic');
+    if (rStyle.underline) spanStyles.push('text-decoration: underline');
+
+    const escaped = escapeXmlHtml(text);
+    runHtmls.push(spanStyles.length > 0 ? `<span style="${spanStyles.join('; ')}">${escaped}</span>` : escaped);
+  }
+
+  if (runHtmls.length === 0) return '';
+  return `<p style="${pStyleParts.join('; ')}">${runHtmls.join('')}</p>`;
+}
+
+function renderOoxmlTableToHtml(
+  tbl: Element,
+  themeFonts: { major?: string; minor?: string },
+  mediaMap: Map<string, string>,
+  defaultFont?: string,
+  defaultSizePt?: number
+): { html: string; rows: string[][] } {
+  const tblPr = getDirectChildren(tbl, 'tblPr')[0];
+  const bordersEl = tblPr?.getElementsByTagName('w:tblBorders')[0];
+  const borderSample =
+    bordersEl?.getElementsByTagName('w:top')[0] ||
+    bordersEl?.getElementsByTagName('w:insideH')[0] ||
+    bordersEl?.getElementsByTagName('w:bottom')[0];
+  const borderVal = (attrW(borderSample, 'val') || '').toLowerCase();
+  const hasVisibleBorder = borderVal !== 'none' && borderVal !== 'nil';
+  const borderColor = normalizeHexColor(attrW(borderSample, 'color')) || '000000';
+  const cellBorderCss = hasVisibleBorder ? `1px solid #${borderColor}` : 'none';
+
+  const trs = getDirectChildren(tbl, 'tr');
+  const htmlRows: string[] = [];
+  const plainRows: string[][] = [];
+
+  for (const tr of trs) {
+    const tcs = getDirectChildren(tr, 'tc');
+    const htmlCells: string[] = [];
+    const plainCells: string[] = [];
+
+    for (const tc of tcs) {
+      const tcPr = getDirectChildren(tc, 'tcPr')[0];
+      const gridSpanVal = parseInt(attrW(tcPr?.getElementsByTagName('w:gridSpan')[0], 'val') || '1', 10);
+      const colspanAttr = Number.isFinite(gridSpanVal) && gridSpanVal > 1 ? ` colspan="${gridSpanVal}"` : '';
+      const shdFill = normalizeHexColor(attrW(tcPr?.getElementsByTagName('w:shd')[0], 'fill'));
+      const bgCss = shdFill && shdFill !== 'FFFFFF' ? `background-color: #${shdFill}; ` : '';
+
+      const pEls = getDirectChildren(tc, 'p');
+      const pHtmls = pEls
+        .map(p => renderOoxmlParagraphToHtml(p, themeFonts, mediaMap, defaultFont, defaultSizePt))
+        .filter(Boolean);
+      const cellText = pEls.map(p => getElementText(p).trim()).filter(Boolean).join(' ');
+      plainCells.push(cellText);
+
+      htmlCells.push(
+        `<td${colspanAttr} style="border: ${cellBorderCss}; ${bgCss}padding: 3px 6px; vertical-align: top; text-align: left;">${pHtmls.join('') || '&nbsp;'}</td>`
+      );
+    }
+
+    if (htmlCells.length > 0) {
+      htmlRows.push(`<tr>${htmlCells.join('')}</tr>`);
+      plainRows.push(plainCells);
+    }
+  }
+
+  const tableStyle = `width: 100%; border-collapse: collapse; margin: 0 0 8px 0;${defaultFont ? ` font-family: '${escapeXmlHtml(defaultFont)}', serif;` : ''}${defaultSizePt ? ` font-size: ${defaultSizePt}pt;` : ''}`;
+  return {
+    html: htmlRows.length > 0 ? `<table style="${tableStyle}">${htmlRows.join('')}</table>` : '',
+    rows: plainRows,
+  };
+}
+
+function isPatientHeaderTableText(rows: string[][]): boolean {
+  const joined = rows.flat().join(' ').toUpperCase();
+  if (!joined.trim()) return false;
+  let hits = 0;
+  if (/\bNAME\b|\bPATIENT\b/.test(joined)) hits++;
+  if (/\bAGE\b|\bSEX\b|\bGENDER\b/.test(joined)) hits++;
+  if (/\bDATE\b/.test(joined)) hits++;
+  if (/\bREF\b|\bREFERRED\b|\bDOCTOR\b/.test(joined)) hits++;
+  if (/\bID\b|\bUHID\b|\bMRN\b|\bSTUDY\b/.test(joined)) hits++;
+  return hits >= 2;
+}
+
+/**
+ * Extracts a lightweight, lossless style profile directly from the uploaded .docx ZIP:
+ * - Default font & size (from styles.xml + theme1.xml)
+ * - Page margins (from w:sectPr/w:pgMar)
+ * - Word XML headers/footers (word/header*.xml, word/footer*.xml) with embedded images as data URIs
+ * - Visual top patient-demographics header table (doc.tables[0])
+ * - Visual greeting & footer lines (e.g. "Thanks for your reference.", "RADIOLOGIST...")
+ * - Role colors (greeting, title, heading, body, impression header, impression text, footer)
+ * - Per-line normalized style map for exact HTML/Editor/RTF fidelity
+ */
+export async function extractDocxStyleProfile(
+  docxBase64: string,
+  sourceDocxName?: string
+): Promise<DocxStyleProfile> {
+  const profile: DocxStyleProfile = {
+    sourceDocxName,
+    hasXmlHeader: false,
+    hasXmlFooter: false,
+    hasTopHeaderTable: false,
+    roleColors: {},
+    lineStyles: {},
+  };
+
+  if (!docxBase64) return profile;
+
+  const bytes = base64ToUint8Array(docxBase64);
+  const zipEntries = await parseZip(bytes.buffer as ArrayBuffer);
+  const decoder = new TextDecoder('utf-8');
+  const parser = new DOMParser();
+
+  // 1. Theme fonts fallback
+  const themeFonts: { major?: string; minor?: string } = {};
+  const themeEntry = zipEntries.get('word/theme/theme1.xml');
+  if (themeEntry) {
+    try {
+      const themeDoc = parser.parseFromString(decoder.decode(themeEntry.data), 'application/xml');
+      const majorEl = themeDoc.getElementsByTagName('a:majorFont')[0]?.getElementsByTagName('a:latin')[0];
+      const minorEl = themeDoc.getElementsByTagName('a:minorFont')[0]?.getElementsByTagName('a:latin')[0];
+      const maj = majorEl?.getAttribute('typeface');
+      const min = minorEl?.getAttribute('typeface');
+      if (maj) themeFonts.major = maj;
+      if (min) themeFonts.minor = min;
+    } catch {
+      // ignore
+    }
+  }
+
+  // 2. Default font, size, color from word/styles.xml
+  const stylesEntry = zipEntries.get('word/styles.xml');
+  let normalColor: string | undefined;
+  if (stylesEntry) {
+    try {
+      const stylesDoc = parser.parseFromString(decoder.decode(stylesEntry.data), 'application/xml');
+      const docDefRPr = stylesDoc
+        .getElementsByTagName('w:docDefaults')[0]
+        ?.getElementsByTagName('w:rPrDefault')[0]
+        ?.getElementsByTagName('w:rPr')[0];
+      if (docDefRPr) {
+        const s = parseRPrStyle(docDefRPr, themeFonts);
+        if (s.font) profile.defaultFont = s.font;
+        if (s.sizePt) profile.defaultSizePt = s.sizePt;
+        if (s.color) normalColor = s.color;
+      }
+      const styleEls = Array.from(stylesDoc.getElementsByTagName('w:style'));
+      for (const st of styleEls) {
+        if (attrW(st, 'styleId') === 'Normal' || attrW(st, 'default') === '1') {
+          const rPr = st.getElementsByTagName('w:rPr')[0];
+          const s = parseRPrStyle(rPr, themeFonts);
+          if (s.font && !profile.defaultFont) profile.defaultFont = s.font;
+          if (s.sizePt && !profile.defaultSizePt) profile.defaultSizePt = s.sizePt;
+          if (s.color && !normalColor) normalColor = s.color;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  if (!profile.defaultFont && themeFonts.minor) {
+    profile.defaultFont = themeFonts.minor;
+  }
+
+  // 3. Parse word/document.xml
+  const docEntry = zipEntries.get('word/document.xml');
+  if (!docEntry) return profile;
+  const docXml = parser.parseFromString(decoder.decode(docEntry.data), 'application/xml');
+  const body = docXml.getElementsByTagName('w:body')[0];
+  if (!body) return profile;
+
+  const docMediaMap = buildRelMediaMap('word/_rels/document.xml.rels', zipEntries, parser, decoder);
+
+  // Page margins from sectPr
+  const sectPr = body.getElementsByTagName('w:sectPr')[0];
+  const pgMar = sectPr?.getElementsByTagName('w:pgMar')[0];
+  if (pgMar) {
+    const toPt = (name: string, fallbackTwips: number) => {
+      const v = parseFloat(attrW(pgMar, name) || String(fallbackTwips));
+      return Number.isFinite(v) ? Math.round((v / 20) * 10) / 10 : fallbackTwips / 20;
+    };
+    profile.marginsPt = {
+      top: toPt('top', 1440),
+      right: toPt('right', 1440),
+      bottom: toPt('bottom', 1440),
+      left: toPt('left', 1440),
+    };
+  }
+
+  // 4. Parse word/header*.xml and word/footer*.xml with embedded logos
+  const headerKeys = Array.from(zipEntries.keys())
+    .filter(k => /^word\/header\d*\.xml$/i.test(k))
+    .sort();
+  const footerKeys = Array.from(zipEntries.keys())
+    .filter(k => /^word\/footer\d*\.xml$/i.test(k))
+    .sort();
+
+  const renderPartHtml = (partPath: string): string => {
+    const partEntry = zipEntries.get(partPath);
+    if (!partEntry) return '';
+    const partBase = partPath.split('/').pop() || partPath;
+    const partMedia = buildRelMediaMap(`word/_rels/${partBase}.rels`, zipEntries, parser, decoder);
+    const partDoc = parser.parseFromString(decoder.decode(partEntry.data), 'application/xml');
+    const root = partDoc.documentElement;
+    if (!root) return '';
+    const parts: string[] = [];
+    for (let i = 0; i < root.childNodes.length; i++) {
+      const ch = root.childNodes[i];
+      if (ch.nodeType !== 1) continue;
+      const el = ch as Element;
+      const tag = el.localName || el.nodeName.replace(/^w:/, '');
+      if (tag === 'p') {
+        const html = renderOoxmlParagraphToHtml(el, themeFonts, partMedia, profile.defaultFont, profile.defaultSizePt);
+        if (html) parts.push(html);
+      } else if (tag === 'tbl') {
+        const tbl = renderOoxmlTableToHtml(el, themeFonts, partMedia, profile.defaultFont, profile.defaultSizePt);
+        if (tbl.html) parts.push(tbl.html);
+      }
+    }
+    return parts.join('');
+  };
+
+  const headerHtmlParts = headerKeys.map(renderPartHtml).filter(h => h.replace(/<[^>]+>/g, '').trim().length > 0 || h.includes('<img'));
+  if (headerHtmlParts.length > 0) {
+    profile.hasXmlHeader = true;
+    profile.headerHtml = headerHtmlParts.join('');
+  }
+
+  const footerHtmlParts = footerKeys.map(renderPartHtml).filter(h => h.replace(/<[^>]+>/g, '').trim().length > 0 || h.includes('<img'));
+  if (footerHtmlParts.length > 0) {
+    profile.hasXmlFooter = true;
+    profile.footerHtml = footerHtmlParts.join('');
+  }
+
+  // 5. Inspect body tables & paragraphs for visual header table, greeting, footer lines, colors & lineStyles
+  const bodyColorCounts = new Map<string, number>();
+  const fontCounts = new Map<string, number>();
+  const footerLines: string[] = [];
+  let inImpression = false;
+  let seenTitle = false;
+  let seenFirstTable = false;
+
+  for (let i = 0; i < body.childNodes.length; i++) {
+    const ch = body.childNodes[i];
+    if (ch.nodeType !== 1) continue;
+    const el = ch as Element;
+    const tag = el.localName || el.nodeName.replace(/^w:/, '');
+
+    if (tag === 'tbl') {
+      if (!seenFirstTable && !seenTitle) {
+        const tbl = renderOoxmlTableToHtml(el, themeFonts, docMediaMap, profile.defaultFont, profile.defaultSizePt);
+        if (tbl.html && isPatientHeaderTableText(tbl.rows)) {
+          profile.hasTopHeaderTable = true;
+          profile.topHeaderTableHtml = tbl.html;
+          profile.topHeaderTableRows = tbl.rows;
+          seenFirstTable = true;
+        }
+      }
+      continue;
+    }
+
+    if (tag !== 'p') continue;
+    const rawText = getElementText(el).trim();
+    if (!rawText) continue;
+
+    // Pick dominant text-bearing run style
+    const runs = getDirectChildren(el, 'r');
+    let dominantStyle: DocxTextStyle = {};
+    let longestLen = -1;
+    for (const r of runs) {
+      const rt = getElementText(r);
+      const trimmedLen = rt.trim().length;
+      if (trimmedLen === 0) continue;
+      const rs = parseRPrStyle(r.getElementsByTagName('w:rPr')[0], themeFonts);
+      if (rs.font) {
+        fontCounts.set(rs.font, (fontCounts.get(rs.font) || 0) + trimmedLen);
+      }
+      if (trimmedLen > longestLen) {
+        longestLen = trimmedLen;
+        dominantStyle = rs;
+      }
+    }
+    if (!dominantStyle.color && normalColor) dominantStyle.color = normalColor;
+    if (!dominantStyle.font && profile.defaultFont) dominantStyle.font = profile.defaultFont;
+    if (!dominantStyle.sizePt && profile.defaultSizePt) dominantStyle.sizePt = profile.defaultSizePt;
+    const align = parseJcAlign(el);
+    if (align) dominantStyle.align = align;
+
+    // Store in lineStyles map
+    const normKey = normalizeStyleKey(rawText);
+    if (normKey && !profile.lineStyles[normKey]) {
+      profile.lineStyles[normKey] = dominantStyle;
+    }
+
+    // Role classification
+    const upper = rawText.toUpperCase();
+    if (/^thanks\s+for\s+(?:your\s+)?(?:kind\s+)?refer/i.test(rawText)) {
+      if (!profile.greetingText) profile.greetingText = rawText;
+      if (dominantStyle.color && !profile.roleColors.greetingColor) {
+        profile.roleColors.greetingColor = dominantStyle.color;
+      }
+      continue;
+    }
+
+    if (/^(?:RADIOLOGISTS?\b[\s,./-]*){1,}$/i.test(rawText) || /\bRADIOLOGIST\s+RADIOLOGIST\b/i.test(rawText)) {
+      footerLines.push(rawText);
+      if (dominantStyle.color && !profile.roleColors.footerColor) {
+        profile.roleColors.footerColor = dominantStyle.color;
+      }
+      inImpression = false;
+      continue;
+    }
+
+    if (upper === 'IMPRESSION:' || upper.startsWith('IMPRESSION:') || upper === 'CONCLUSION:' || upper.startsWith('CONCLUSION:') || upper === 'OPINION:') {
+      inImpression = true;
+      if (dominantStyle.color && !profile.roleColors.impressionHeaderColor) {
+        profile.roleColors.impressionHeaderColor = dominantStyle.color;
+      }
+      // If impression header and value share one paragraph across multiple runs, extract value run's color!
+      if (runs.length > 1 && rawText.includes(':')) {
+        const afterColonRun = runs.slice(1).find(r => getElementText(r).trim().length > 2);
+        if (afterColonRun) {
+          const valStyle = parseRPrStyle(afterColonRun.getElementsByTagName('w:rPr')[0], themeFonts);
+          if (valStyle.color && !profile.roleColors.impressionTextColor) {
+            profile.roleColors.impressionTextColor = valStyle.color;
+          }
+        }
+      }
+      continue;
+    }
+
+    if (inImpression) {
+      if (/^(?:disclaimer|electronically\s+signed|note\s*:)/i.test(rawText) || /^[-_*]{3,}$/.test(rawText)) {
+        footerLines.push(rawText);
+        inImpression = false;
+        continue;
+      }
+      if (dominantStyle.color && !profile.roleColors.impressionTextColor) {
+        profile.roleColors.impressionTextColor = dominantStyle.color;
+      }
+      continue;
+    }
+
+    if (!seenTitle && rawText.length < 110 && !rawText.endsWith('.') && !upper.startsWith('CLINICAL') && !upper.startsWith('TECHNIQUE')) {
+      seenTitle = true;
+      if (dominantStyle.color && !profile.roleColors.titleColor) {
+        profile.roleColors.titleColor = dominantStyle.color;
+      }
+      continue;
+    }
+
+    if (rawText.endsWith(':') && rawText.length < 70) {
+      if (dominantStyle.color && !profile.roleColors.headingColor) {
+        profile.roleColors.headingColor = dominantStyle.color;
+      }
+      continue;
+    }
+
+    if (dominantStyle.color) {
+      bodyColorCounts.set(dominantStyle.color, (bodyColorCounts.get(dominantStyle.color) || 0) + rawText.length);
+    }
+  }
+
+  if (footerLines.length > 0) {
+    profile.footerLines = footerLines;
+  }
+
+  // Pick dominant body color & font
+  let maxBodyChars = 0;
+  for (const [hex, chars] of bodyColorCounts) {
+    if (chars > maxBodyChars) {
+      maxBodyChars = chars;
+      profile.roleColors.bodyColor = hex;
+    }
+  }
+  let maxFontChars = 0;
+  for (const [font, chars] of fontCounts) {
+    if (chars > maxFontChars) {
+      maxFontChars = chars;
+      profile.defaultFont = font;
+    }
+  }
+
+  return profile;
+}
+

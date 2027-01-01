@@ -66,7 +66,7 @@ export function stripTemplateTagsFromCustomInstructions(prompt?: string): string
     .replace(/^Use the normal "[^"]+" report template\.[^\n]*$/gim, '')
     .replace(/^Use the attached DOCX report template \([^)]+\)\.[^\n]*$/gim, '')
     .replace(/\[TEMPLATE INSTRUCTIONS FOR "[^"]+"\]:[^\n]*/gi, '')
-    .replace(/=== AUTHORITATIVE RADIOLOGY CONSULTANT SKILL:[\s\S]*$/i, '')
+    .replace(/=== AUTHORITATIVE RADIOLOGY CONSULTANT SKILL:[\s\S]*?(?=\n(?:Additional User Custom Instructions|CRITICAL TEMPLATE MERGE|CRITICAL MULTI-TEMPLATE|DOCTOR'S PREVIOUSLY DICTATED)|$)/i, '')
     .split('\n')
     .map(l => l.trim())
     .filter(Boolean);

@@ -1,5 +1,6 @@
 // @ts-ignore
 import mammoth from 'mammoth';
+import type { DocxStyleProfile, DocxTextStyle } from './docxAstService';
 import {
   Document,
   Paragraph,
@@ -21,6 +22,42 @@ export interface ParsedDocxResult {
   text: string;
   html: string;
   fileSize: number;
+}
+
+function normStyleLookupKey(text: string): string {
+  return (text || '')
+    .replace(/^BOLD::/i, '')
+    .replace(/^UNDERLINE::/i, '')
+    .replace(/^UNITALIC::/i, '')
+    .replace(/^NOITALIC::/i, '')
+    .replace(/\[STYLE:[^\]]+\]/gi, '')
+    .replace(/[*_~`#]+/g, '')
+    .replace(/[\u200b\u00a0]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '');
+}
+
+function lookupLineStyle(styleProfile: DocxStyleProfile | undefined, text: string): DocxTextStyle | undefined {
+  if (!styleProfile) return undefined;
+  const key = normStyleLookupKey(text);
+  if (!key) return undefined;
+  return styleProfile.lineStyles[key];
+}
+
+function formatCssFont(font?: string): string {
+  const clean = (font || 'Times New Roman').replace(/['"]/g, '').trim();
+  return `'${clean}', serif`;
+}
+
+function isGreetingLine(text: string): boolean {
+  return /^thanks\s+for\s+(?:your\s+)?(?:kind\s+)?refer/i.test((text || '').replace(/^BOLD::/i, '').trim());
+}
+
+function isRadiologistFooterLine(text: string): boolean {
+  const clean = (text || '').replace(/^BOLD::/i, '').replace(/\s+/g, ' ').trim();
+  return /^(?:RADIOLOGISTS?\b[\s,./-]*){1,}$/i.test(clean) || /\bRADIOLOGIST\s+RADIOLOGIST\b/i.test(clean);
 }
 
 const DOCX_HEADING_RUN_STYLE = {
@@ -656,21 +693,41 @@ export function isPureCorrelationOrRecommendation(str: string): boolean {
          /^(?:clinical\s+review|clinical\s+follow-up)(?:\s+as\s+indicated)?$/i.test(s);
 }
 
-export function formatImpressionOutput(title: string, points: string[]): { plain: string; html: string } {
+export function formatImpressionOutput(
+  title: string,
+  points: string[],
+  styleOpts?: {
+    headerColor?: string;
+    textColor?: string;
+    font?: string;
+    sizePt?: number;
+    boldText?: boolean;
+  }
+): { plain: string; html: string } {
   const cleanTitle = title.trim().toUpperCase() || 'IMPRESSION:';
   const cleanPoints = points.map(p => p.replace(/^BOLD::/i, '').trim()).filter(Boolean);
 
-  const pStyle = "font-family: 'Times New Roman', serif; font-size: 12pt; margin: 0; margin-top: 0; margin-bottom: 0; padding: 0; line-height: normal; mso-line-height-rule: exactly;";
+  const fontCss = formatCssFont(styleOpts?.font);
+  const sizeCss = `${styleOpts?.sizePt || 12}pt`;
+  const hColorCss = styleOpts?.headerColor ? ` color: #${styleOpts.headerColor.replace(/^#/, '')};` : '';
+  const tColorCss = styleOpts?.textColor ? ` color: #${styleOpts.textColor.replace(/^#/, '')};` : '';
+  const fontAttr = (styleOpts?.font || 'Times New Roman').replace(/['"]/g, '');
+  const boldWrap = (inner: string) =>
+    styleOpts?.boldText === false
+      ? `<span style="font-family: ${fontCss}; font-size: ${sizeCss};${tColorCss}">${inner}</span>`
+      : `<strong style="font-family: ${fontCss}; font-size: ${sizeCss};${tColorCss}">${inner}</strong>`;
+
+  const pStyle = `font-family: ${fontCss}; font-size: ${sizeCss}; margin: 0; margin-top: 0; margin-bottom: 0; padding: 0; line-height: normal; mso-line-height-rule: exactly;`;
 
   if (cleanPoints.length === 0) {
     return {
       plain: cleanTitle,
-      html: `<p style="${pStyle}"><strong style="font-family: 'Times New Roman', serif; font-size: 12pt; text-decoration: underline;">${cleanTitle}</strong></p>`
+      html: `<p style="${pStyle}"><strong style="font-family: ${fontCss}; font-size: ${sizeCss}; text-decoration: underline;${hColorCss}">${cleanTitle}</strong></p>`
     };
   }
 
   const plainLines = [cleanTitle];
-  const htmlParts: string[] = [`<p style="${pStyle}"><strong style="font-family: 'Times New Roman', serif; font-size: 12pt; text-decoration: underline;">${cleanTitle}</strong></p>`];
+  const htmlParts: string[] = [`<p style="${pStyle}"><strong style="font-family: ${fontCss}; font-size: ${sizeCss}; text-decoration: underline;${hColorCss}">${cleanTitle}</strong></p>`];
 
   let currentUlItems: string[] = [];
 
@@ -678,7 +735,7 @@ export function formatImpressionOutput(title: string, points: string[]): { plain
     if (currentUlItems.length > 0) {
       htmlParts.push(
         `<ul style="list-style-type: disc; margin: 2pt 0 4pt 0; padding-left: 20pt;">` +
-        currentUlItems.map(item => `<li style="font-family: 'Times New Roman', serif; font-size: 12pt; margin: 0; margin-bottom: 1pt; line-height: normal;"><strong style="font-family: 'Times New Roman', serif; font-size: 12pt;"><font face="Times New Roman" size="3">${escapeHtml(item)}</font></strong></li>`).join('') +
+        currentUlItems.map(item => `<li style="font-family: ${fontCss}; font-size: ${sizeCss}; margin: 0; margin-bottom: 1pt; line-height: normal;${tColorCss}">${boldWrap(`<font face="${escapeHtml(fontAttr)}" size="3">${escapeHtml(item)}</font>`)}</li>`).join('') +
         `</ul>`
       );
       currentUlItems = [];
@@ -703,7 +760,7 @@ export function formatImpressionOutput(title: string, points: string[]): { plain
     if (isExplicitNoBullet) {
       flushUl();
       plainLines.push(textWithoutBullet);
-      htmlParts.push(`<p style="font-family: 'Times New Roman', serif; font-size: 12pt;"><strong style="font-family: 'Times New Roman', serif; font-size: 12pt;">${escapeHtml(textWithoutBullet)}</strong></p>`);
+      htmlParts.push(`<p style="font-family: ${fontCss}; font-size: ${sizeCss};${tColorCss}">${boldWrap(escapeHtml(textWithoutBullet))}</p>`);
       return;
     }
 
@@ -712,7 +769,7 @@ export function formatImpressionOutput(title: string, points: string[]): { plain
     if (isStandaloneCorrelation) {
       flushUl();
       plainLines.push(textWithoutBullet);
-      htmlParts.push(`<p style="font-family: 'Times New Roman', serif; font-size: 12pt;"><strong style="font-family: 'Times New Roman', serif; font-size: 12pt;">${escapeHtml(textWithoutBullet)}</strong></p>`);
+      htmlParts.push(`<p style="font-family: ${fontCss}; font-size: ${sizeCss};${tColorCss}">${boldWrap(escapeHtml(textWithoutBullet))}</p>`);
       return;
     }
 
@@ -721,11 +778,19 @@ export function formatImpressionOutput(title: string, points: string[]): { plain
     if (isLeadIn) {
       flushUl();
       plainLines.push(textWithoutBullet);
-      htmlParts.push(`<p style="font-family: 'Times New Roman', serif; font-size: 12pt;"><strong style="font-family: 'Times New Roman', serif; font-size: 12pt;">${escapeHtml(textWithoutBullet)}</strong></p>`);
+      htmlParts.push(`<p style="font-family: ${fontCss}; font-size: ${sizeCss};${tColorCss}">${boldWrap(escapeHtml(textWithoutBullet))}</p>`);
       return;
     }
 
-    // 4. Clinical finding (even with "Suggested clinical correlation..." appended) -> ALWAYS INCLUDE BULLET POINT
+    // 4. Single-line normal summary in a styled custom template -> flush with template (no forced bullet)
+    if (styleOpts?.textColor && cleanPoints.length === 1) {
+      flushUl();
+      plainLines.push(textWithoutBullet);
+      htmlParts.push(`<p style="font-family: ${fontCss}; font-size: ${sizeCss};${tColorCss}">${boldWrap(escapeHtml(textWithoutBullet))}</p>`);
+      return;
+    }
+
+    // 5. Clinical finding (even with "Suggested clinical correlation..." appended) -> ALWAYS INCLUDE BULLET POINT
     plainLines.push(`• ${textWithoutBullet}`);
     currentUlItems.push(textWithoutBullet);
   });
@@ -984,10 +1049,34 @@ export function findingsToStandardHtml(findings: string[]): { html: string; plai
   };
 }
 
-export function sanitizeHtmlForClipboard(html: string): string {
+export function sanitizeHtmlForClipboard(html: string, preserveColors = false): string {
   if (!html) return '';
 
-  const CLIPBOARD_STYLE = `<style>
+  const CLIPBOARD_STYLE = preserveColors
+    ? `<style>
+p {
+  margin: 0 !important;
+  margin-top: 0 !important;
+  margin-bottom: 0 !important;
+  padding: 0 !important;
+  line-height: normal !important;
+  mso-para-margin: 0 !important;
+  mso-para-margin-top: 0 !important;
+  mso-para-margin-bottom: 0 !important;
+  mso-line-height-rule: exactly;
+}
+ul, ol {
+  margin-top: 2pt !important;
+  margin-bottom: 2pt !important;
+  padding-left: 20pt !important;
+}
+li {
+  margin-top: 0 !important;
+  margin-bottom: 1pt !important;
+  line-height: normal !important;
+}
+</style>`
+    : `<style>
 p, li, ul, ol, span, strong, em, b, u, div, font {
   font-family: 'Times New Roman', Times, serif !important;
   font-size: 12pt !important;
@@ -1022,19 +1111,35 @@ li {
     const toRemove = temp.querySelectorAll('script, style, meta, link');
     toRemove.forEach(el => el.remove());
 
+    const extractInlineColorFont = (el: Element): string => {
+      if (!preserveColors) return '';
+      const sm = getInlineStyleMap(el);
+      const keep: string[] = [];
+      if (sm['color']) keep.push(`color: ${sm['color']}`);
+      if (sm['font-family']) keep.push(`font-family: ${sm['font-family']}`);
+      if (sm['font-size']) keep.push(`font-size: ${sm['font-size']}`);
+      if (sm['background-color']) keep.push(`background-color: ${sm['background-color']}`);
+      return keep.length > 0 ? `${keep.join('; ')}; ` : '';
+    };
+
     const headings = temp.querySelectorAll('h1, h2, h3, h4');
     headings.forEach(h => {
       const p = document.createElement('p');
       const text = h.textContent?.trim() || '';
+      const extraCss = extractInlineColorFont(h);
+      const sm = preserveColors ? getInlineStyleMap(h) : {};
+      const fontCss = preserveColors && sm['font-family'] ? sm['font-family'] : "'Times New Roman', serif";
+      const sizeCss = preserveColors && sm['font-size'] ? sm['font-size'] : '12pt';
+      const colorCss = preserveColors && sm['color'] ? ` color: ${sm['color']};` : '';
       if (/^IMPRESSION/i.test(text)) {
-        p.innerHTML = `<strong style="font-family: 'Times New Roman', serif; font-size: 12pt;"><u style="font-family: 'Times New Roman', serif; font-size: 12pt;">${escapeHtml(text)}</u></strong>`;
-        p.setAttribute('style', "font-family: 'Times New Roman', serif; font-size: 12pt; margin: 0; margin-top: 0; margin-bottom: 8pt; padding: 0; line-height: normal;");
+        p.innerHTML = `<strong style="font-family: ${fontCss}; font-size: ${sizeCss};${colorCss}"><u style="font-family: ${fontCss}; font-size: ${sizeCss};${colorCss}">${escapeHtml(text)}</u></strong>`;
+        p.setAttribute('style', `${extraCss}font-family: ${fontCss}; font-size: ${sizeCss}; margin: 0; margin-top: 0; margin-bottom: 8pt; padding: 0; line-height: normal;`);
       } else if (h.tagName.toLowerCase() === 'h1' || text === text.toUpperCase()) {
-        p.setAttribute('style', "text-align:center; font-family: 'Times New Roman', serif; font-size: 12pt; margin: 0; margin-top: 0; margin-bottom: 6pt; padding: 0; line-height: normal;");
-        p.innerHTML = `<strong style="font-family: 'Times New Roman', serif; font-size: 12pt;"><u style="font-family: 'Times New Roman', serif; font-size: 12pt;">${escapeHtml(text)}</u></strong>`;
+        p.setAttribute('style', `${extraCss}text-align:center; font-family: ${fontCss}; font-size: ${sizeCss}; margin: 0; margin-top: 0; margin-bottom: 6pt; padding: 0; line-height: normal;`);
+        p.innerHTML = `<strong style="font-family: ${fontCss}; font-size: ${sizeCss};${colorCss}"><u style="font-family: ${fontCss}; font-size: ${sizeCss};${colorCss}">${escapeHtml(text)}</u></strong>`;
       } else {
-        p.setAttribute('style', "font-family: 'Times New Roman', serif; font-size: 12pt; margin: 0; margin-top: 0; margin-bottom: 8pt; padding: 0; line-height: normal;");
-        p.innerHTML = `<strong style="font-family: 'Times New Roman', serif; font-size: 12pt;">${escapeHtml(text)}</strong>`;
+        p.setAttribute('style', `${extraCss}font-family: ${fontCss}; font-size: ${sizeCss}; margin: 0; margin-top: 0; margin-bottom: 8pt; padding: 0; line-height: normal;`);
+        p.innerHTML = `<strong style="font-family: ${fontCss}; font-size: ${sizeCss};${colorCss}">${escapeHtml(text)}</strong>`;
       }
       h.replaceWith(p);
     });
@@ -1044,6 +1149,10 @@ li {
       const hasBlockChildren = wrap.querySelector('p, ul, ol, table');
       if (!hasBlockChildren) {
         const p = document.createElement('p');
+        if (preserveColors) {
+          const st = wrap.getAttribute('style');
+          if (st) p.setAttribute('style', st);
+        }
         p.innerHTML = wrap.innerHTML;
         wrap.replaceWith(p);
       } else {
@@ -1066,7 +1175,12 @@ li {
 
         currentBulletGroup.forEach(p => {
           const li = document.createElement('li');
-          li.setAttribute('style', "font-family: 'Times New Roman', serif; font-size: 12pt; margin-bottom: 3pt; line-height: 1.4;");
+          const extraCss = extractInlineColorFont(p);
+          const sm = preserveColors ? getInlineStyleMap(p) : {};
+          const fontCss = preserveColors && sm['font-family'] ? sm['font-family'] : "'Times New Roman', serif";
+          const sizeCss = preserveColors && sm['font-size'] ? sm['font-size'] : '12pt';
+          const colorCss = preserveColors && sm['color'] ? ` color: ${sm['color']};` : '';
+          li.setAttribute('style', `${extraCss}font-family: ${fontCss}; font-size: ${sizeCss}; margin-bottom: 3pt; line-height: 1.4;`);
           let inner = p.innerHTML.trim();
           inner = inner.replace(/^(?:<strong>|<b>)?(?:\s*•\s*|\s*&bull;\s*|\s*&#8226;\s*|\s*[-*]\s*)+/i, (m) => {
             return m.toLowerCase().includes('strong') ? '<strong>' : (m.toLowerCase().includes('b') ? '<b>' : '');
@@ -1075,7 +1189,9 @@ li {
           const textOnly = inner.replace(/^<font[^>]*>/i, '').replace(/<\/font>$/i, '')
                                 .replace(/^<strong[^>]*>/i, '').replace(/<\/strong>$/i, '')
                                 .replace(/^<b[^>]*>/i, '').replace(/<\/b>$/i, '');
-          li.innerHTML = `<strong style="font-family: 'Times New Roman', serif; font-size: 12pt;"><font face="Times New Roman" size="3">${textOnly}</font></strong>`;
+          li.innerHTML = preserveColors
+            ? `<strong style="font-family: ${fontCss}; font-size: ${sizeCss};${colorCss}">${textOnly}</strong>`
+            : `<strong style="font-family: 'Times New Roman', serif; font-size: 12pt;"><font face="Times New Roman" size="3">${textOnly}</font></strong>`;
           ul.appendChild(li);
           p.remove();
         });
@@ -1103,13 +1219,20 @@ li {
 
       const items = list.querySelectorAll('li');
       items.forEach(li => {
+        const extraCss = extractInlineColorFont(li);
+        const sm = preserveColors ? getInlineStyleMap(li) : {};
+        const fontCss = preserveColors && sm['font-family'] ? sm['font-family'] : "'Times New Roman', serif";
+        const sizeCss = preserveColors && sm['font-size'] ? sm['font-size'] : '12pt';
+        const colorCss = preserveColors && sm['color'] ? ` color: ${sm['color']};` : '';
         let cleanLi = li.innerHTML.trim().replace(/^(?:•|&bull;|&#8226;|[-*]|\s)+/, '').trim();
         cleanLi = cleanLi.replace(/^<(strong|b)>\s*(?:•|&bull;|&#8226;|[-*])\s*/i, '<$1>');
         const textOnly = cleanLi.replace(/^<font[^>]*>/i, '').replace(/<\/font>$/i, '')
                                 .replace(/^<strong[^>]*>/i, '').replace(/<\/strong>$/i, '')
                                 .replace(/^<b[^>]*>/i, '').replace(/<\/b>$/i, '');
-        li.innerHTML = `<strong style="font-family: 'Times New Roman', serif; font-size: 12pt;"><font face="Times New Roman" size="3">${textOnly}</font></strong>`;
-        li.setAttribute('style', "font-family: 'Times New Roman', serif; font-size: 12pt; margin-bottom: 3pt; line-height: 1.4;");
+        li.innerHTML = preserveColors
+          ? `<strong style="font-family: ${fontCss}; font-size: ${sizeCss};${colorCss}">${textOnly}</strong>`
+          : `<strong style="font-family: 'Times New Roman', serif; font-size: 12pt;"><font face="Times New Roman" size="3">${textOnly}</font></strong>`;
+        li.setAttribute('style', `${extraCss}font-family: ${fontCss}; font-size: ${sizeCss}; margin-bottom: 3pt; line-height: 1.4;`);
         li.removeAttribute('class');
         li.removeAttribute('id');
       });
@@ -1125,7 +1248,18 @@ li {
                                .replace(/&bull;\s*•/g, '• ');
       const s = p.getAttribute('style') || '';
       const isCentered = s.includes('text-align:center') || s.includes('text-align: center');
-      p.setAttribute('style', `${isCentered ? 'text-align:center; ' : ''}font-family: 'Times New Roman', serif; font-size: 12pt; margin: 0; margin-top: 0; margin-bottom: 0; padding: 0; line-height: normal; mso-line-height-rule: exactly;`);
+      const isRight = s.includes('text-align:right') || s.includes('text-align: right');
+      const isJustify = s.includes('text-align:justify') || s.includes('text-align: justify');
+      const alignCss = isCentered ? 'text-align:center; ' : isRight ? 'text-align:right; ' : isJustify ? 'text-align:justify; ' : '';
+      if (preserveColors) {
+        const sm = getInlineStyleMap(p);
+        const fontCss = sm['font-family'] || "'Times New Roman', serif";
+        const sizeCss = sm['font-size'] || '12pt';
+        const colorCss = sm['color'] ? `color: ${sm['color']}; ` : '';
+        p.setAttribute('style', `${alignCss}${colorCss}font-family: ${fontCss}; font-size: ${sizeCss}; margin: 0; margin-top: 0; margin-bottom: 0; padding: 0; line-height: normal; mso-line-height-rule: exactly;`);
+      } else {
+        p.setAttribute('style', `${alignCss}font-family: 'Times New Roman', serif; font-size: 12pt; margin: 0; margin-top: 0; margin-bottom: 0; padding: 0; line-height: normal; mso-line-height-rule: exactly;`);
+      }
     });
 
     const allEls = temp.querySelectorAll('*');
@@ -1133,7 +1267,7 @@ li {
       el.removeAttribute('class');
       el.removeAttribute('id');
       const tag = el.tagName.toLowerCase();
-      if (tag !== 'p' && tag !== 'table' && tag !== 'th' && tag !== 'td' && tag !== 'ul' && tag !== 'ol' && tag !== 'li' && tag !== 'strong' && tag !== 'font' && tag !== 'span' && tag !== 'em' && tag !== 'u' && tag !== 'b') {
+      if (tag !== 'p' && tag !== 'table' && tag !== 'th' && tag !== 'td' && tag !== 'ul' && tag !== 'ol' && tag !== 'li' && tag !== 'strong' && tag !== 'font' && tag !== 'span' && tag !== 'em' && tag !== 'u' && tag !== 'b' && tag !== 'img') {
         el.removeAttribute('style');
       }
     });
@@ -1152,14 +1286,46 @@ li {
 
 /**
  * Converts findings array into clean HTML suitable for rich text editor and Word/RTF.
- * Guaranteed border-free with clean inline styles and no border-inducing CSS.
+ * When `styleProfile` is provided (from an uploaded .docx template), preserves exact original
+ * colors (e.g. #FF0000 red greeting/title/IMPRESSION:, #0000FF blue normal impression),
+ * font family/size, XML header/footer bands, top patient header table, and RADIOLOGIST footer line.
  */
-export function findingsToRichHtml(findings: string[]): string {
+export function findingsToRichHtml(findings: string[], styleProfile?: DocxStyleProfile): string {
   if (!findings || findings.length === 0) return '';
+
+  const fontName = styleProfile?.defaultFont || 'Times New Roman';
+  const fontCss = formatCssFont(fontName);
+  const sizePt = styleProfile?.defaultSizePt || 12;
+  const sizeCss = `${sizePt}pt`;
+  const rc = styleProfile?.roleColors;
+
+  const colorHex = (c?: string, fallback = '#0f172a') => (c ? `#${c.replace(/^#/, '')}` : fallback);
+  const titleColor = colorHex(rc?.titleColor, '#0f172a');
+  const headingColor = colorHex(rc?.headingColor || rc?.titleColor, '#0f172a');
+  const bodyColor = colorHex(rc?.bodyColor, '#334155');
+  const greetingColor = colorHex(rc?.greetingColor || rc?.titleColor, '#0f172a');
+  const footerColor = colorHex(rc?.footerColor, '#0f172a');
+  const impHeaderColor = rc?.impressionHeaderColor;
+  const impTextColor = rc?.impressionTextColor;
 
   const htmlParts: string[] = [];
   let isFirst = true;
   let sectionStartIdx = 0;
+  let hasRenderedFooterLine = false;
+  let hasRenderedGreeting = false;
+
+  const joinedFindingsUpper = findings.join(' ').toUpperCase();
+  const findingsAlreadyContainHeaderTable =
+    /\bNAME\b/.test(joinedFindingsUpper) &&
+    /\bAGE\b|\bSEX\b/.test(joinedFindingsUpper) &&
+    findings.some(f => f.includes('|') || f.includes('<table'));
+
+  if (styleProfile?.hasXmlHeader && styleProfile.headerHtml) {
+    htmlParts.push(`<div class="docx-template-header" style="margin-bottom: 10pt; font-family: ${fontCss}; font-size: ${sizeCss};">${styleProfile.headerHtml}</div>`);
+  }
+  if (styleProfile?.hasTopHeaderTable && styleProfile.topHeaderTableHtml && !findingsAlreadyContainHeaderTable) {
+    htmlParts.push(`<div class="docx-header-table" style="margin-bottom: 10pt; font-family: ${fontCss}; font-size: ${sizeCss};">${styleProfile.topHeaderTableHtml}</div>`);
+  }
 
   for (let idx = 0; idx < findings.length; idx++) {
     const finding = findings[idx];
@@ -1169,10 +1335,42 @@ export function findingsToRichHtml(findings: string[]): string {
     // 0. Patient separator (resets per-patient <h1> title tracking)
     if (isPatientHeaderLine(trimmed)) {
       const cleanTitle = trimmed.replace(/^BOLD::/i, '').trim();
-      htmlParts.push(`<h2 style="margin-top: 24px; margin-bottom: 12px; font-size: 12pt; font-weight: bold; border-bottom: 2px solid #3b82f6; padding-bottom: 4px; color: #1d4ed8; font-family: 'Times New Roman', serif;">${escapeHtml(cleanTitle)}</h2>`);
+      htmlParts.push(`<h2 style="margin-top: 24px; margin-bottom: 12px; font-size: ${sizeCss}; font-weight: bold; border-bottom: 2px solid #3b82f6; padding-bottom: 4px; color: #1d4ed8; font-family: ${fontCss};">${escapeHtml(cleanTitle)}</h2>`);
       isFirst = true;
       sectionStartIdx = idx + 1;
       continue;
+    }
+
+    // 0.5 Greeting line (e.g. "Thanks for your reference.")
+    if (isGreetingLine(trimmed)) {
+      const lineStyle = lookupLineStyle(styleProfile, trimmed);
+      const cleanGreet = trimmed.replace(/^BOLD::/i, '').trim();
+      const gColor = lineStyle?.color ? `#${lineStyle.color}` : greetingColor;
+      const gBold = lineStyle?.bold ?? (styleProfile ? true : false);
+      const gFont = lineStyle?.font ? formatCssFont(lineStyle.font) : fontCss;
+      const gSize = lineStyle?.sizePt ? `${lineStyle.sizePt}pt` : sizeCss;
+      htmlParts.push(`<p style="margin: 0 0 8pt 0; color: ${gColor}; font-family: ${gFont}; font-size: ${gSize};${gBold ? ' font-weight: bold;' : ''}${lineStyle?.italic ? ' font-style: italic;' : ''}">${gBold ? `<strong>${escapeHtml(cleanGreet)}</strong>` : escapeHtml(cleanGreet)}</p>`);
+      hasRenderedGreeting = true;
+      continue;
+    }
+
+    // 0.6 RADIOLOGIST visual footer line
+    if (isRadiologistFooterLine(trimmed)) {
+      const lineStyle = lookupLineStyle(styleProfile, trimmed);
+      const cleanFoot = trimmed.replace(/^BOLD::/i, '').trim();
+      const fColor = lineStyle?.color ? `#${lineStyle.color}` : footerColor;
+      const fFont = lineStyle?.font ? formatCssFont(lineStyle.font) : fontCss;
+      const fSize = lineStyle?.sizePt ? `${lineStyle.sizePt}pt` : sizeCss;
+      htmlParts.push(`<p class="docx-footer-line" style="margin: 18pt 0 0 0; color: ${fColor}; font-family: ${fFont}; font-size: ${fSize}; font-weight: bold; white-space: pre-wrap;"><strong>${escapeHtml(cleanFoot)}</strong></p>`);
+      hasRenderedFooterLine = true;
+      continue;
+    }
+
+    // Insert template greeting if the DOCX has one and the AI omitted it
+    if (styleProfile?.greetingText && !hasRenderedGreeting && isFirst && idx === sectionStartIdx && !isGreetingLine(trimmed)) {
+      const gColor = greetingColor;
+      htmlParts.push(`<p style="margin: 0 0 8pt 0; color: ${gColor}; font-family: ${fontCss}; font-size: ${sizeCss}; font-weight: bold;"><strong>${escapeHtml(styleProfile.greetingText)}</strong></p>`);
+      hasRenderedGreeting = true;
     }
 
     // Check if line 0 or section start has "Clinical profile:" glued to the scan title
@@ -1182,9 +1380,13 @@ export function findingsToRichHtml(findings: string[]): string {
         const titleText = matchGlued[1].trim().replace(/^BOLD::/i, '').replace(/[*_]+$/g, '').trim();
         let profText = matchGlued[2].trim().replace(/^BOLD::/i, '').trim();
         profText = profText ? cleanClinicalProfileText(`Clinical Profile: ${profText}`) : '';
-        htmlParts.push(`<h1 style="margin-bottom: 14px; font-size: 12pt; font-weight: bold; text-align: center; text-decoration: underline; color: #0f172a; font-family: 'Times New Roman', serif; text-transform: uppercase;">${escapeHtml(titleText)}</h1>`);
+        const tLineStyle = lookupLineStyle(styleProfile, titleText);
+        const tColor = tLineStyle?.color ? `#${tLineStyle.color}` : titleColor;
+        const tFont = tLineStyle?.font ? formatCssFont(tLineStyle.font) : fontCss;
+        const tSize = tLineStyle?.sizePt ? `${tLineStyle.sizePt}pt` : sizeCss;
+        htmlParts.push(`<h1 style="margin-bottom: 14px; font-size: ${tSize}; font-weight: bold; text-align: center; text-decoration: underline; color: ${tColor}; font-family: ${tFont}; text-transform: uppercase;">${escapeHtml(titleText)}</h1>`);
         const profStyle = parseClinicalProfileStyle(profText || 'Clinical Profile: Routine evaluation.');
-        htmlParts.push(`<p class="clinical-profile" style="margin-bottom: 14px; color: #334155; font-family: 'Times New Roman', serif; font-size: 12pt;">${clinicalProfileStyleToHtml(profStyle).replace(/^<p[^>]*>|<\/p>$/g, '')}</p>`);
+        htmlParts.push(`<p class="clinical-profile" style="margin-bottom: 14px; color: ${bodyColor}; font-family: ${fontCss}; font-size: ${sizeCss};">${clinicalProfileStyleToHtml(profStyle).replace(/^<p[^>]*>|<\/p>$/g, '')}</p>`);
         isFirst = false;
         continue;
       }
@@ -1193,7 +1395,11 @@ export function findingsToRichHtml(findings: string[]): string {
     // 1. Clinical profile line
     if (isClinicalProfileFinding(trimmed)) {
       const profStyle = parseClinicalProfileStyle(trimmed);
-      htmlParts.push(`<p class="clinical-profile" style="margin-bottom: 14px; color: #334155; font-family: 'Times New Roman', serif; font-size: 12pt;">${clinicalProfileStyleToHtml(profStyle).replace(/^<p[^>]*>|<\/p>$/g, '')}</p>`);
+      const lineStyle = lookupLineStyle(styleProfile, trimmed);
+      const pColor = lineStyle?.color ? `#${lineStyle.color}` : bodyColor;
+      const pFont = lineStyle?.font ? formatCssFont(lineStyle.font) : fontCss;
+      const pSize = lineStyle?.sizePt ? `${lineStyle.sizePt}pt` : sizeCss;
+      htmlParts.push(`<p class="clinical-profile" style="margin-bottom: 14px; color: ${pColor}; font-family: ${pFont}; font-size: ${pSize};">${clinicalProfileStyleToHtml(profStyle).replace(/^<p[^>]*>|<\/p>$/g, '')}</p>`);
       isFirst = false;
       continue;
     }
@@ -1234,10 +1440,23 @@ export function findingsToRichHtml(findings: string[]): string {
     }
 
     // 5. Impression section (starts with IMPRESSION:### or IMPRESSION:)
-    if (trimmed.startsWith('IMPRESSION:')) {
-      const parts = trimmed.replace(/^IMPRESSION:\s*/i, '').split('###').map(p => p.trim()).filter(Boolean);
-      const imp = formatImpressionOutput('IMPRESSION:', parts);
-      htmlParts.push(`<div class="impression-section" style="margin-top: 20px; margin-bottom: 16px; font-family: 'Times New Roman', serif; font-size: 12pt;">${imp.html}</div>`);
+    if (trimmed.replace(/^BOLD::/i, '').trim().toUpperCase().startsWith('IMPRESSION:')) {
+      const cleanImp = trimmed.replace(/^BOLD::/i, '').trim();
+      const parts = cleanImp.replace(/^IMPRESSION:\s*/i, '').split('###').map(p => p.trim()).filter(Boolean);
+      const impLineStyle = lookupLineStyle(styleProfile, 'IMPRESSION:');
+      const imp = formatImpressionOutput(
+        'IMPRESSION:',
+        parts,
+        styleProfile
+          ? {
+              headerColor: impHeaderColor || impLineStyle?.color,
+              textColor: impTextColor,
+              font: impLineStyle?.font || fontName,
+              sizePt: impLineStyle?.sizePt || sizePt,
+            }
+          : undefined
+      );
+      htmlParts.push(`<div class="impression-section" style="margin-top: 20px; margin-bottom: 16px; font-family: ${fontCss}; font-size: ${sizeCss};">${imp.html}</div>`);
       isFirst = false;
       continue;
     }
@@ -1245,26 +1464,35 @@ export function findingsToRichHtml(findings: string[]): string {
     // 6. Patient separator fallback
     if (trimmed.startsWith('BOLD::--- PATIENT') || trimmed.startsWith('--- PATIENT')) {
       const cleanTitle = trimmed.replace('BOLD::', '').trim();
-      htmlParts.push(`<h2 style="margin-top: 24px; margin-bottom: 12px; font-size: 12pt; font-weight: bold; border-bottom: 2px solid #3b82f6; padding-bottom: 4px; color: #1d4ed8; font-family: 'Times New Roman', serif;">${escapeHtml(cleanTitle)}</h2>`);
+      htmlParts.push(`<h2 style="margin-top: 24px; margin-bottom: 12px; font-size: ${sizeCss}; font-weight: bold; border-bottom: 2px solid #3b82f6; padding-bottom: 4px; color: #1d4ed8; font-family: ${fontCss};">${escapeHtml(cleanTitle)}</h2>`);
       isFirst = true;
       sectionStartIdx = idx + 1;
       continue;
     }
 
     // 7. Report title (index 0, patient section start, or all-caps exam header)
-    if (isReportTitle(trimmed, idx, findings)) {
+    if (isReportTitle(trimmed, idx, findings) || (isFirst && idx <= sectionStartIdx + 1 && !trimmed.endsWith('.') && trimmed.length < 110 && !trimmed.includes(':'))) {
       const cleanTitle = trimmed
         .replace(/^BOLD::/i, '')
         .replace(/\s*clinical\s*(profile|history)\s*:?.*$/i, '')
         .trim();
-      htmlParts.push(`<h1 style="margin-bottom: 14px; font-size: 12pt; font-weight: bold; text-align: center; text-decoration: underline; color: #0f172a; font-family: 'Times New Roman', serif; text-transform: uppercase;">${escapeHtml(cleanTitle)}</h1>`);
+      const tLineStyle = lookupLineStyle(styleProfile, cleanTitle);
+      const tColor = tLineStyle?.color ? `#${tLineStyle.color}` : titleColor;
+      const tFont = tLineStyle?.font ? formatCssFont(tLineStyle.font) : fontCss;
+      const tSize = tLineStyle?.sizePt ? `${tLineStyle.sizePt}pt` : sizeCss;
+      const tAlign = tLineStyle?.align || 'center';
+      htmlParts.push(`<h1 style="margin-bottom: 14px; font-size: ${tSize}; font-weight: bold; text-align: ${tAlign}; text-decoration: underline; color: ${tColor}; font-family: ${tFont}; text-transform: uppercase;">${escapeHtml(cleanTitle)}</h1>`);
       isFirst = false;
       continue;
     }
 
     // 8. Anatomical Subheadings (C.T. SCAN OF BRAIN, C.T. SCAN OF CHEST, etc.)
     if (/^(?:C\.?T\.?\s*SCAN\s+OF|CT\s+SCAN\s+OF|MRI\s+OF|ULTRASOUND\s+OF|USG\s+OF|X-?RAY\s+OF)\s+[A-Z\s\(\)\-\/\&]+$/i.test(trimmed)) {
-      htmlParts.push(`<h2 style="margin-top: 20px; margin-bottom: 10px; font-size: 12pt; font-weight: bold; text-align: center; text-decoration: underline; color: #0f172a; font-family: 'Times New Roman', serif;">${escapeHtml(trimmed)}</h2>`);
+      const hLineStyle = lookupLineStyle(styleProfile, trimmed);
+      const hColor = hLineStyle?.color ? `#${hLineStyle.color}` : headingColor;
+      const hFont = hLineStyle?.font ? formatCssFont(hLineStyle.font) : fontCss;
+      const hSize = hLineStyle?.sizePt ? `${hLineStyle.sizePt}pt` : sizeCss;
+      htmlParts.push(`<h2 style="margin-top: 20px; margin-bottom: 10px; font-size: ${hSize}; font-weight: bold; text-align: center; text-decoration: underline; color: ${hColor}; font-family: ${hFont};">${escapeHtml(trimmed)}</h2>`);
       isFirst = false;
       continue;
     }
@@ -1272,6 +1500,22 @@ export function findingsToRichHtml(findings: string[]): string {
     // 9. Findings with BOLD:: (dictated modifications/abnormalities) or normal template findings
     const isBold = trimmed.startsWith('BOLD::');
     const content = trimmed.replace(/^BOLD::/, '');
+    const lineStyle = lookupLineStyle(styleProfile, content);
+    const isShortHeading = content.endsWith(':') && content.length < 70;
+    const pColor = lineStyle?.color
+      ? `#${lineStyle.color}`
+      : isShortHeading
+        ? headingColor
+        : isBold
+          ? colorHex(rc?.bodyColor, '#0f172a')
+          : bodyColor;
+    const pFont = lineStyle?.font ? formatCssFont(lineStyle.font) : fontCss;
+    const pSize = lineStyle?.sizePt ? `${lineStyle.sizePt}pt` : sizeCss;
+    const pAlign = lineStyle?.align ? `text-align: ${lineStyle.align}; ` : '';
+    const effectiveBold = isBold || Boolean(lineStyle?.bold);
+    const pDeco = lineStyle?.underline ? 'text-decoration: underline; ' : '';
+    const pItalic = lineStyle?.italic ? 'font-style: italic; ' : '';
+
     const parts = content.includes('###')
       ? content.split('###').map(p => p.trim()).filter(Boolean)
       : content.includes('\n')
@@ -1279,14 +1523,25 @@ export function findingsToRichHtml(findings: string[]): string {
       : [content];
 
     const innerHtml = parts
-      .map(p => isBold ? `<strong>${escapeHtml(p)}</strong>` : escapeHtml(p))
+      .map(p => effectiveBold ? `<strong>${escapeHtml(p)}</strong>` : escapeHtml(p))
       .join('<br>');
 
-    htmlParts.push(`<p style="margin: 0; margin-top: 0; margin-bottom: 0; padding: 0; line-height: normal; color: ${isBold ? '#0f172a' : '#334155'}; font-family: 'Times New Roman', serif; font-size: 12pt;">${innerHtml}</p>`);
+    htmlParts.push(`<p style="margin: 0; margin-top: 0; margin-bottom: 0; padding: 0; line-height: normal; ${pAlign}${pDeco}${pItalic}color: ${pColor}; font-family: ${pFont}; font-size: ${pSize};">${innerHtml}</p>`);
     isFirst = false;
   }
 
-  const EMPTY_ROW_HTML = `<p style="font-family: 'Times New Roman', serif; font-size: 12pt; margin: 0; margin-top: 0; margin-bottom: 0; padding: 0; line-height: normal;"><br></p>`;
+  // Append visual footer lines (e.g. RADIOLOGIST... + disclaimer) if template has them and findings omitted them
+  if (styleProfile?.footerLines && styleProfile.footerLines.length > 0 && !hasRenderedFooterLine) {
+    const fColor = footerColor;
+    for (const fl of styleProfile.footerLines) {
+      htmlParts.push(`<p class="docx-footer-line" style="margin: 14pt 0 0 0; color: ${fColor}; font-family: ${fontCss}; font-size: ${sizeCss}; font-weight: bold; white-space: pre-wrap;"><strong>${escapeHtml(fl)}</strong></p>`);
+    }
+  }
+  if (styleProfile?.hasXmlFooter && styleProfile.footerHtml) {
+    htmlParts.push(`<div class="docx-template-footer" style="margin-top: 16pt; font-family: ${fontCss}; font-size: ${sizeCss};">${styleProfile.footerHtml}</div>`);
+  }
+
+  const EMPTY_ROW_HTML = `<p style="font-family: ${fontCss}; font-size: ${sizeCss}; margin: 0; margin-top: 0; margin-bottom: 0; padding: 0; line-height: normal;"><br></p>`;
   return htmlParts.join(`\n${EMPTY_ROW_HTML}\n`);
 }
 
@@ -1314,20 +1569,55 @@ export function escapeRtf(text: string): string {
 }
 
 /**
- * Generates a clean, professional RTF 1.5 document matching PACS/RIS standards:
- * - 1-inch margins
- * - Calibri 11pt default font
- * - Centered bold underlined exam title (guaranteed NO "Clinical profile" in heading)
- * - Clean italic clinical profile paragraph
- * - Bold abnormal findings and section headings
- * - Indented bullet points for impression
- * - NO unwanted watermarks or promotional text
+ * Generates a clean RTF 1.5 document preserving template colors (\cf), font, margins,
+ * and header/footer bands when `styleProfile` (or inline CSS colors) are present.
  */
-export function generateRtfDocument(htmlOrText: string, title = 'Radiology Report'): string {
+export function generateRtfDocument(
+  htmlOrText: string,
+  title = 'Radiology Report',
+  styleProfile?: DocxStyleProfile
+): string {
   const cleanTitle = (title || 'Radiology Report')
     .replace(/^BOLD::/i, '')
     .replace(/\s*clinical\s*(profile|history)\s*:?.*$/i, '')
     .trim();
+
+  const defaultFont = (styleProfile?.defaultFont || 'Times New Roman').replace(/[;{}]/g, '');
+  const defaultFs = Math.round((styleProfile?.defaultSizePt || 12) * 2);
+  const m = styleProfile?.marginsPt;
+  const margl = m ? Math.round(m.left * 20) : 1440;
+  const margr = m ? Math.round(m.right * 20) : 1440;
+  const margt = m ? Math.round(m.top * 20) : 1440;
+  const margb = m ? Math.round(m.bottom * 20) : 1440;
+
+  // Dynamic RTF color table (index 1-based; 0 is auto)
+  const colorList: string[] = ['000000', 'FF0000', '0000FF', '1E40AF', '0F172A'];
+  const colorIndexMap = new Map<string, number>();
+  colorList.forEach((hex, idx) => colorIndexMap.set(hex, idx + 1));
+
+  const getColorIdx = (rawCssColor?: string): number | undefined => {
+    const hex = parseCssColorToHex(rawCssColor) || (rawCssColor && /^[0-9a-f]{6}$/i.test(rawCssColor.replace(/^#/, '')) ? rawCssColor.replace(/^#/, '').toUpperCase() : undefined);
+    if (!hex) return undefined;
+    const existing = colorIndexMap.get(hex);
+    if (existing !== undefined) return existing;
+    const nextIdx = colorList.length + 1;
+    colorList.push(hex);
+    colorIndexMap.set(hex, nextIdx);
+    return nextIdx;
+  };
+
+  // Seed role colors into color table upfront
+  if (styleProfile?.roleColors) {
+    Object.values(styleProfile.roleColors).forEach(c => {
+      if (c) getColorIdx(c);
+    });
+  }
+
+  const cfPrefix = (hexOrCss?: string): string => {
+    const idx = getColorIdx(hexOrCss);
+    return idx ? `\\cf${idx} ` : '';
+  };
+  const resetCf = '\\cf1 ';
 
   const paragraphs: string[] = [];
 
@@ -1335,25 +1625,33 @@ export function generateRtfDocument(htmlOrText: string, title = 'Radiology Repor
     const tempDiv = document.createElement('div');
     tempDiv.innerHTML = htmlOrText;
 
-    const processInlineRuns = (node: Node): string => {
+    const processInlineRuns = (node: Node, inheritedColor?: string): string => {
       if (node.nodeType === Node.TEXT_NODE) {
         return escapeRtf(node.textContent || '');
       }
       if (node.nodeType === Node.ELEMENT_NODE) {
         const el = node as HTMLElement;
         const tag = el.tagName.toUpperCase();
+        const sm = getInlineStyleMap(el);
+        const ownColor = sm['color'] || inheritedColor;
+        const hasOwnColor = Boolean(sm['color'] && sm['color'] !== inheritedColor);
         let inner = '';
         for (let i = 0; i < el.childNodes.length; i++) {
-          inner += processInlineRuns(el.childNodes[i]);
+          inner += processInlineRuns(el.childNodes[i], ownColor);
         }
+        const colorStart = hasOwnColor ? cfPrefix(ownColor) : '';
+        const colorEnd = hasOwnColor ? (inheritedColor ? cfPrefix(inheritedColor) : resetCf) : '';
         if (tag === 'STRONG' || tag === 'B') {
-          return `\\b ${inner.trim()}\\b0 `;
+          return `${colorStart}\\b ${inner.trim()}\\b0 ${colorEnd}`;
         }
         if (tag === 'EM' || tag === 'I') {
-          return `\\i ${inner.trim()}\\i0 `;
+          return `${colorStart}\\i ${inner.trim()}\\i0 ${colorEnd}`;
         }
         if (tag === 'U') {
-          return `\\ul ${inner.trim()}\\ul0 `;
+          return `${colorStart}\\ul ${inner.trim()}\\ul0 ${colorEnd}`;
+        }
+        if (colorStart) {
+          return `${colorStart}${inner}${colorEnd}`;
         }
         return inner;
       }
@@ -1366,6 +1664,7 @@ export function generateRtfDocument(htmlOrText: string, title = 'Radiology Repor
       if (node.nodeType === Node.ELEMENT_NODE) {
         const el = node as HTMLElement;
         const tag = el.tagName.toUpperCase();
+        const sm = getInlineStyleMap(el);
 
         if (tag === 'H1') {
           seenH1 = true;
@@ -1373,19 +1672,22 @@ export function generateRtfDocument(htmlOrText: string, title = 'Radiology Repor
             .replace(/^BOLD::/i, '')
             .replace(/\s*clinical\s*(profile|history)\s*:?.*$/i, '')
             .trim();
-          paragraphs.push(`\\pard\\qc\\sa180\\sb60\\b\\ul\\fs24 ${escapeRtf(text)}\\ul0\\b0\\par`);
+          const c = sm['color'] || styleProfile?.roleColors.titleColor;
+          paragraphs.push(`\\pard\\qc\\sa180\\sb60${cfPrefix(c)}\\b\\ul\\fs${defaultFs} ${escapeRtf(text)}\\ul0\\b0${resetCf}\\par`);
           return;
         }
 
         if (tag === 'H2' || tag === 'H3') {
           const text = (el.innerText || el.textContent || '').trim();
-          paragraphs.push(`\\pard\\sa60\\sb140\\sl276\\slmult1\\b\\fs24 ${escapeRtf(text)}\\b0\\par`);
+          const c = sm['color'] || styleProfile?.roleColors.headingColor;
+          paragraphs.push(`\\pard\\sa60\\sb140\\sl276\\slmult1${cfPrefix(c)}\\b\\fs${defaultFs} ${escapeRtf(text)}\\b0${resetCf}\\par`);
           return;
         }
 
         if (el.classList.contains('clinical-profile')) {
           const text = (el.innerText || el.textContent || '').trim();
-          paragraphs.push(`\\pard\\sa40\\sb0\\sl240\\slmult1\\i\\fs24 ${escapeRtf(text)}\\i0\\par`);
+          const c = sm['color'] || styleProfile?.roleColors.bodyColor;
+          paragraphs.push(`\\pard\\sa40\\sb0\\sl240\\slmult1${cfPrefix(c)}\\i\\fs${defaultFs} ${escapeRtf(text)}\\i0${resetCf}\\par`);
           return;
         }
 
@@ -1393,15 +1695,17 @@ export function generateRtfDocument(htmlOrText: string, title = 'Radiology Repor
           const isOrdered = tag === 'OL';
           const lis = el.querySelectorAll(':scope > li');
           lis.forEach((li, liIdx) => {
+            const liStyle = getInlineStyleMap(li);
+            const liColor = liStyle['color'] || sm['color'];
             let liRuns = '';
             for (let i = 0; i < li.childNodes.length; i++) {
-              liRuns += processInlineRuns(li.childNodes[i]);
+              liRuns += processInlineRuns(li.childNodes[i], liColor);
             }
             const cleanLi = liRuns.replace(/^(?:•|&bull;|&#8226;|[-*]|\s)+/, '').trim();
             if (cleanLi) {
               const marker = isOrdered ? `${liIdx + 1}. ` : '\\bullet   ';
               const liHasBold = Boolean(li.querySelector('strong, b')) || /font-weight\s*:\s*(?:bold|[6-9]00)/i.test(li.getAttribute('style') || '');
-              paragraphs.push(`\\pard\\fi-360\\li720\\sa20\\sl240\\slmult1\\f0\\fs24${liHasBold ? '\\b' : ''}${marker}${cleanLi}${liHasBold ? '\\b0' : ''}\\par`);
+              paragraphs.push(`\\pard\\fi-360\\li720\\sa20\\sl240\\slmult1\\f0\\fs${defaultFs}${cfPrefix(liColor)}${liHasBold ? '\\b' : ''}${marker}${cleanLi}${liHasBold ? '\\b0' : ''}${resetCf}\\par`);
             }
           });
           return;
@@ -1415,7 +1719,8 @@ export function generateRtfDocument(htmlOrText: string, title = 'Radiology Repor
             return /^(?:FINAL\s+)?IMPRESSION\b|^OPINION:?$/i.test((cel.textContent || '').trim());
           });
           if (!hasHeadingChild) {
-            paragraphs.push(`\\pard\\sa80\\sb160\\f0\\b\\ul\\fs24 IMPRESSION:\\ul0\\b0\\par`);
+            const hColor = styleProfile?.roleColors.impressionHeaderColor;
+            paragraphs.push(`\\pard\\sa80\\sb160\\f0${cfPrefix(hColor)}\\b\\ul\\fs${defaultFs} IMPRESSION:\\ul0\\b0${resetCf}\\par`);
           }
           for (let i = 0; i < children.length; i++) {
             processBlock(children[i]);
@@ -1432,7 +1737,6 @@ export function generateRtfDocument(htmlOrText: string, title = 'Radiology Repor
               if (cellCount > maxCols) maxCols = cellCount;
             });
 
-            // Standard printable width in RTF twips (~9360 twips = 6.5 in)
             const totalTwips = 9360;
             const colTwips = Math.floor(totalTwips / maxCols);
 
@@ -1440,7 +1744,6 @@ export function generateRtfDocument(htmlOrText: string, title = 'Radiology Repor
               const cells = r.querySelectorAll('th, td');
               if (cells.length === 0) return;
 
-              // 1. Table row definition with borders for each cell
               let rowDef = `\\trowd\\trgaph108\\trleft0`;
               let currentRight = 0;
               cells.forEach(() => {
@@ -1449,17 +1752,17 @@ export function generateRtfDocument(htmlOrText: string, title = 'Radiology Repor
               });
               paragraphs.push(rowDef);
 
-              // 2. Row cells content
               let rowCells = '';
               cells.forEach(c => {
                 const isHeader = c.tagName.toUpperCase() === 'TH';
+                const cSm = getInlineStyleMap(c);
                 let cellRuns = '';
                 for (let i = 0; i < c.childNodes.length; i++) {
-                  cellRuns += processInlineRuns(c.childNodes[i]);
+                  cellRuns += processInlineRuns(c.childNodes[i], cSm['color']);
                 }
                 const content = cellRuns.trim();
                 const formatted = isHeader ? `\\b ${content}\\b0 ` : content;
-                rowCells += `\\pard\\intbl\\sl240\\slmult1\\fs24 ${formatted || ' '}\\cell `;
+                rowCells += `\\pard\\intbl\\sl240\\slmult1\\fs${defaultFs}${cfPrefix(cSm['color'])} ${formatted || ' '}${resetCf}\\cell `;
               });
               rowCells += `\\row`;
               paragraphs.push(rowCells);
@@ -1479,25 +1782,25 @@ export function generateRtfDocument(htmlOrText: string, title = 'Radiology Repor
                 ? '\\qj'
                 : '';
           if (!rawText) {
-            paragraphs.push(`\\pard\\sa0\\sb0\\sl240\\slmult1\\fs24\\par`);
+            paragraphs.push(`\\pard\\sa0\\sb0\\sl240\\slmult1\\fs${defaultFs}\\par`);
           } else {
+            const pColor = sm['color'];
             let pRuns = '';
             for (let i = 0; i < el.childNodes.length; i++) {
-              pRuns += processInlineRuns(el.childNodes[i]);
+              pRuns += processInlineRuns(el.childNodes[i], pColor);
             }
             if (pRuns.trim()) {
-              paragraphs.push(`\\pard${alignCmd}\\sa0\\sb0\\sl240\\slmult1\\fs24 ${pRuns.trim()}\\par`);
+              paragraphs.push(`\\pard${alignCmd}\\sa0\\sb0\\sl240\\slmult1\\fs${defaultFs}${cfPrefix(pColor)} ${pRuns.trim()}${resetCf}\\par`);
             }
           }
           return;
         }
 
-        // For other container elements (e.g. div)
         for (let i = 0; i < el.childNodes.length; i++) {
           processBlock(el.childNodes[i]);
         }
       } else if (node.nodeType === Node.TEXT_NODE && node.textContent?.trim()) {
-        paragraphs.push(`\\pard\\sa0\\sb0\\sl240\\slmult1\\fs24 ${escapeRtf(node.textContent.trim())}\\par`);
+        paragraphs.push(`\\pard\\sa0\\sb0\\sl240\\slmult1\\fs${defaultFs} ${escapeRtf(node.textContent.trim())}\\par`);
       }
     };
 
@@ -1506,49 +1809,92 @@ export function generateRtfDocument(htmlOrText: string, title = 'Radiology Repor
     }
 
     if (!seenH1 && paragraphs.length === 0 && cleanTitle) {
-      paragraphs.unshift(`\\pard\\qc\\sa180\\sb60\\b\\ul\\fs24 ${escapeRtf(cleanTitle)}\\ul0\\b0\\par`);
+      paragraphs.unshift(`\\pard\\qc\\sa180\\sb60\\b\\ul\\fs${defaultFs} ${escapeRtf(cleanTitle)}\\ul0\\b0\\par`);
     }
   } else {
     // Non-DOM fallback
     const lines = htmlOrText.replace(/<[^>]+>/g, '\n').split('\n').map(l => l.trim()).filter(Boolean);
+    let inImp = false;
     for (let idx = 0; idx < lines.length; idx++) {
       const line = lines[idx];
       if (isPatientHeaderLine(line)) {
-        paragraphs.push(`\\pard\\sa60\\sb140\\sl276\\slmult1\\b\\fs24 ${escapeRtf(line)}\\b0\\par`);
+        paragraphs.push(`\\pard\\sa60\\sb140\\sl276\\slmult1\\b\\fs${defaultFs} ${escapeRtf(line)}\\b0\\par`);
+      } else if (isGreetingLine(line)) {
+        paragraphs.push(`\\pard\\sa80\\sb0${cfPrefix(styleProfile?.roleColors.greetingColor)}\\b\\fs${defaultFs} ${escapeRtf(line)}\\b0${resetCf}\\par`);
       } else if (idx === 0 || isReportTitle(line, idx, lines)) {
         const cleanH1 = line.replace(/\s*clinical\s*(profile|history)\s*:?.*$/i, '').trim();
-        paragraphs.push(`\\pard\\qc\\sa180\\sb60\\b\\ul\\fs24 ${escapeRtf(cleanH1)}\\ul0\\b0\\par`);
+        paragraphs.push(`\\pard\\qc\\sa180\\sb60${cfPrefix(styleProfile?.roleColors.titleColor)}\\b\\ul\\fs${defaultFs} ${escapeRtf(cleanH1)}\\ul0\\b0${resetCf}\\par`);
       } else if (/^\*?\s*clinical\s*(profile|history):/i.test(line)) {
         const cleanProf = cleanClinicalProfileText(line);
-        paragraphs.push(`\\pard\\sa40\\sb0\\sl240\\slmult1\\i\\fs24 ${escapeRtf(cleanProf)}\\i0\\par`);
-      } else if (line.toUpperCase() === 'IMPRESSION:' || line.startsWith('IMPRESSION:')) {
-        paragraphs.push(`\\pard\\sa80\\sb160\\b\\ul\\fs24 IMPRESSION:\\ul0\\b0\\par`);
+        paragraphs.push(`\\pard\\sa40\\sb0\\sl240\\slmult1\\i\\fs${defaultFs} ${escapeRtf(cleanProf)}\\i0\\par`);
+      } else if (line.toUpperCase() === 'IMPRESSION:' || line.toUpperCase().startsWith('IMPRESSION:')) {
+        inImp = true;
+        paragraphs.push(`\\pard\\sa80\\sb160${cfPrefix(styleProfile?.roleColors.impressionHeaderColor)}\\b\\ul\\fs${defaultFs} IMPRESSION:\\ul0\\b0${resetCf}\\par`);
+      } else if (inImp && !isRadiologistFooterLine(line)) {
+        paragraphs.push(`\\pard\\sa40\\sb0\\sl240\\slmult1${cfPrefix(styleProfile?.roleColors.impressionTextColor)}\\b\\fs${defaultFs} ${escapeRtf(line)}\\b0${resetCf}\\par`);
       } else {
-        paragraphs.push(`\\pard\\sa0\\sb0\\sl240\\slmult1\\fs24 ${escapeRtf(line)}\\par`);
+        paragraphs.push(`\\pard\\sa0\\sb0\\sl240\\slmult1${cfPrefix(styleProfile?.roleColors.bodyColor)}\\fs${defaultFs} ${escapeRtf(line)}${resetCf}\\par`);
       }
     }
   }
 
+  const rtfColorEntries = colorList
+    .map(hex => {
+      const r = parseInt(hex.slice(0, 2), 16);
+      const g = parseInt(hex.slice(2, 4), 16);
+      const b = parseInt(hex.slice(4, 6), 16);
+      return `\\red${r}\\green${g}\\blue${b};`;
+    })
+    .join('');
+
+  const stripHtmlText = (h?: string) => (h || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  const rtfHeaderText = stripHtmlText(styleProfile?.headerHtml);
+  const rtfFooterText = stripHtmlText(styleProfile?.footerHtml) || (styleProfile?.footerLines?.join(' ') || '');
+  const rtfHeaderBlock = rtfHeaderText
+    ? `{\\header \\pard\\qc\\fs${Math.max(16, defaultFs - 4)} ${escapeRtf(rtfHeaderText)}\\par}\n`
+    : '';
+  const rtfFooterBlock = rtfFooterText
+    ? `{\\footer \\pard\\qc\\fs${Math.max(16, defaultFs - 4)} ${escapeRtf(rtfFooterText)}\\par}\n`
+    : '';
+
   const rtfBody = paragraphs.join('\n');
 
   return `{\\rtf1\\ansi\\ansicpg1252\\deff0\\nouicompat\\deflang1033
-{\\fonttbl{\\f0\\froman\\fcharset0 Times New Roman;}{\\f1\\froman\\fcharset0 Times New Roman;}{\\f2\\fnil\\fcharset2 Symbol;}}
-{\\colortbl ;\\red0\\green0\\blue0;\\red30\\green64\\blue175;\\red15\\green23\\blue42;}
+{\\fonttbl{\\f0\\fswiss\\fcharset0 ${defaultFont};}{\\f1\\froman\\fcharset0 Times New Roman;}{\\f2\\fnil\\fcharset2 Symbol;}}
+{\\colortbl ;${rtfColorEntries}}
 \\viewkind4\\uc1
-\\paperw12240\\paperh15840\\margl1440\\margr1440\\margt1440\\margb1440
-\\f0\\fs24\\lang1033
+\\paperw12240\\paperh15840\\margl${margl}\\margr${margr}\\margt${margt}\\margb${margb}
+${rtfHeaderBlock}${rtfFooterBlock}\\f0\\fs${defaultFs}\\lang1033
 ${rtfBody}
 }`;
 }
 
 /**
- * Generates a full Microsoft Word-compatible HTML (.doc) document
+ * Generates a full Microsoft Word-compatible HTML (.doc) document.
+ * When `styleProfile` is present, omits generic green/blue callout boxes and preserves exact font/margins.
  */
-export function generateWordHtmlDoc(bodyHtml: string, title = 'Radiology Report'): string {
+export function generateWordHtmlDoc(
+  bodyHtml: string,
+  title = 'Radiology Report',
+  styleProfile?: DocxStyleProfile
+): string {
   const cleanTitle = (title || 'Radiology Report')
     .replace(/^BOLD::/i, '')
     .replace(/\s*clinical\s*(profile|history)\s*:?.*$/i, '')
     .trim();
+
+  const fontFamily = (styleProfile?.defaultFont || 'Times New Roman').replace(/['"]/g, '');
+  const fontSizePt = styleProfile?.defaultSizePt || 12;
+  const m = styleProfile?.marginsPt;
+  const pageMargin = m ? `${m.top}pt ${m.right}pt ${m.bottom}pt ${m.left}pt` : '1.0in';
+  const bodyColor = styleProfile?.roleColors.bodyColor ? `#${styleProfile.roleColors.bodyColor}` : '#111827';
+  const titleColor = styleProfile?.roleColors.titleColor ? `#${styleProfile.roleColors.titleColor}` : undefined;
+  const profileCss = styleProfile
+    ? `.clinical-profile { font-style: italic; }`
+    : `.clinical-profile { background-color: #f8fafc; padding: 6pt 10pt; border-left: 3pt solid #0284c7; font-style: italic; }`;
+  const impressionCss = styleProfile
+    ? `.impression-section { margin-top: 12pt; }`
+    : `.impression-section { margin-top: 14pt; padding: 8pt 10pt; background-color: #f0fdf4; border: 1pt solid #bbf7d0; }`;
 
   return `<!DOCTYPE html>
 <html xmlns:o='urn:schemas-microsoft-com:office:office' xmlns:w='urn:schemas-microsoft-com:office:word' xmlns='http://www.w3.org/TR/REC-html40'>
@@ -1567,21 +1913,21 @@ export function generateWordHtmlDoc(bodyHtml: string, title = 'Radiology Report'
 <style>
   @page {
     size: 8.5in 11.0in;
-    margin: 1.0in;
+    margin: ${pageMargin};
   }
   body {
-    font-family: 'Times New Roman', Times, serif;
-    font-size: 12pt;
+    font-family: '${fontFamily}', serif;
+    font-size: ${fontSizePt}pt;
     line-height: normal;
-    color: #111827;
+    color: ${bodyColor};
   }
-  h1 { font-size: 12pt; font-weight: bold; text-align: center; margin-bottom: 12pt; text-decoration: underline; }
-  h2 { font-size: 12pt; font-weight: bold; margin-top: 14pt; margin-bottom: 6pt; color: #1e40af; border-bottom: 1pt solid #cbd5e1; }
-  h3 { font-size: 12pt; font-weight: bold; margin-top: 12pt; margin-bottom: 4pt; }
+  h1 { font-size: ${fontSizePt}pt; font-weight: bold; text-align: center; margin-bottom: 12pt; text-decoration: underline;${titleColor ? ` color: ${titleColor};` : ''} }
+  h2 { font-size: ${fontSizePt}pt; font-weight: bold; margin-top: 14pt; margin-bottom: 6pt;${styleProfile ? '' : ' color: #1e40af; border-bottom: 1pt solid #cbd5e1;'} }
+  h3 { font-size: ${fontSizePt}pt; font-weight: bold; margin-top: 12pt; margin-bottom: 4pt; }
   p { margin: 0; margin-top: 0; margin-bottom: 0; padding: 0; line-height: normal; mso-para-margin: 0; }
   strong { font-weight: bold; }
-  .clinical-profile { background-color: #f8fafc; padding: 6pt 10pt; border-left: 3pt solid #0284c7; font-style: italic; }
-  .impression-section { margin-top: 14pt; padding: 8pt 10pt; background-color: #f0fdf4; border: 1pt solid #bbf7d0; }
+  ${profileCss}
+  ${impressionCss}
   ul { margin-top: 4pt; margin-bottom: 8pt; padding-left: 18pt; }
   li { margin-bottom: 4pt; }
   table { width: 100%; border-collapse: collapse; margin: 12pt 0; border: 1pt solid #cbd5e1; }

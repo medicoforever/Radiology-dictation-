@@ -1,4 +1,5 @@
-import { parseMarkdownTable, cleanClinicalProfileText, isTableRowFinding, formatImpressionOutput, isReportTitle, isAnatomicalSubheading } from './docxService';
+import { parseMarkdownTable, cleanClinicalProfileText, isTableRowFinding, formatImpressionOutput, isReportTitle, isAnatomicalSubheading, findingsToRichHtml } from './docxService';
+import type { DocxStyleProfile } from './docxAstService';
 
 // A batch type used for report generation
 interface ReportBatch {
@@ -1684,7 +1685,62 @@ const renderFindingsList = (findings: string[], batchId: string): string => {
     `;
 };
 
-export const generateSingleDictationHTML = (findings: string[], timestamp?: number | Date): string => {
+export const generateSingleDictationHTML = (
+    findings: string[],
+    timestamp?: number | Date,
+    styleProfile?: DocxStyleProfile
+): string => {
+    if (styleProfile) {
+        const bodyHtml = findingsToRichHtml(findings, styleProfile);
+        const fontFamily = styleProfile.defaultFont || 'Times New Roman';
+        const fontSizePt = styleProfile.defaultSizePt || 12;
+        const m = styleProfile.marginsPt || { top: 54, right: 54, bottom: 54, left: 54 };
+        const safeFont = fontFamily.replace(/['"]/g, '');
+        return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Radiology Report</title>
+  <style>
+    * { box-sizing: border-box; }
+    @page { size: auto; margin: ${m.top}pt ${m.right}pt ${m.bottom}pt ${m.left}pt; }
+    body {
+      font-family: '${safeFont}', serif;
+      font-size: ${fontSizePt}pt;
+      line-height: 1.25;
+      color: #${styleProfile.roleColors.bodyColor || '000000'};
+      background: #f1f5f9;
+      margin: 0;
+      padding: 24px 16px;
+    }
+    .report-sheet {
+      max-width: 850px;
+      margin: 0 auto;
+      background: #ffffff;
+      padding: ${m.top}pt ${m.right}pt ${m.bottom}pt ${m.left}pt;
+      border: 1px solid #cbd5e1;
+      box-shadow: 0 2px 10px rgba(15, 23, 42, 0.08);
+    }
+    .docx-template-header { margin-bottom: 10px; padding-bottom: 6px; border-bottom: 1px solid #cbd5e1; }
+    .docx-template-footer { margin-top: 16px; padding-top: 6px; border-top: 1px solid #cbd5e1; }
+    .docx-header-table table { width: 100%; border-collapse: collapse; margin-bottom: 10px; }
+    table { width: 100%; border-collapse: collapse; }
+    p { margin: 0; padding: 0; }
+    @media print {
+      body { background: #ffffff; padding: 0; }
+      .report-sheet { border: none; box-shadow: none; max-width: none; padding: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="report-sheet">
+    ${bodyHtml}
+  </div>
+</body>
+</html>`;
+    }
+
     const formattedDate = timestamp 
         ? new Date(timestamp).toLocaleString(undefined, { 
             weekday: 'short', 

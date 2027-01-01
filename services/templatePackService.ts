@@ -101,6 +101,11 @@ export function cleanTemplateDisplayName(fileName: string): string {
 
 function extractLeadingIndex(fileName: string): string | null {
   const base = (fileName.split('/').pop() || '').trim();
+  const cMatch = base.match(/^(C\d{1,4})(?:[._\s-]+|$)/i);
+  if (cMatch) {
+    const num = parseInt(cMatch[1].slice(1), 10);
+    return Number.isFinite(num) ? `C${num}` : cMatch[1].toUpperCase();
+  }
   const m = base.match(/^(\d{1,4})(?:[._\s-]+|$)/);
   return m ? String(parseInt(m[1], 10)) : null;
 }
@@ -109,7 +114,7 @@ function normalizeMatchStem(fileName: string): string {
   const base = (fileName.split('/').pop() || '')
     .replace(/\.docx$/i, '')
     .replace(/_skill\.txt$|\.skill\.txt$|\.txt$/i, '')
-    .replace(/^\d{1,4}[\s._-]+/, '')
+    .replace(/^(?:C)?\d{1,4}[\s._-]+/i, '')
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();

@@ -4895,6 +4895,7 @@ const BatchProcessor: React.FC<BatchProcessorProps> = ({
                                                                     <RichTextReportEditor
                                                                         findings={batch.findings}
                                                                         templateName={batchTemplate.templateName || batch.name}
+                                                                        customDocx={batch.customDocx}
                                                                         onUpdateFindings={(updatedFindings) => handleUpdateBatchFindings(batch.id, updatedFindings)}
                                                                     />
                                                                 </div>
