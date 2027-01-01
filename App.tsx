@@ -2360,15 +2360,45 @@ const App: React.FC = () => {
       return updatedFindings;
     });
     if (updatedFindingsToSync.length > 0) {
-      setPatientReports(splitMultiPatientFindings(updatedFindingsToSync));
+      const liveSegments = splitMultiPatientFindings(updatedFindingsToSync);
+      setPatientReports(prev =>
+        prev.length === liveSegments.length
+          ? liveSegments.map((seg, idx) => ({
+              ...seg,
+              templateName: prev[idx]?.templateName || seg.templateName,
+              templateIds: seg.templateIds?.length ? seg.templateIds : prev[idx]?.templateIds,
+            }))
+          : liveSegments
+      );
     }
     debouncedDriveAutoSave(updatedFindingsToSync);
   };
 
-  const handleAllFindingsUpdate = useCallback((newFindings: string[]) => {
+  const handleAllFindingsUpdate = useCallback((newFindings: string[], nextSegments?: PatientReportSegment[]) => {
     const expanded = expandMacrosInFindings(newFindings);
     setFindings(expanded);
-    setPatientReports(splitMultiPatientFindings(expanded));
+    const liveSegments = splitMultiPatientFindings(expanded);
+    if (nextSegments && nextSegments.length === liveSegments.length) {
+      setPatientReports(
+        liveSegments.map((seg, idx) => ({
+          ...seg,
+          templateName: nextSegments[idx]?.templateName || seg.templateName,
+          templateIds: seg.templateIds?.length ? seg.templateIds : nextSegments[idx]?.templateIds,
+        }))
+      );
+    } else if (nextSegments && nextSegments.length > 0) {
+      setPatientReports(nextSegments);
+    } else {
+      setPatientReports(prev =>
+        prev.length === liveSegments.length
+          ? liveSegments.map((seg, idx) => ({
+              ...seg,
+              templateName: prev[idx]?.templateName || seg.templateName,
+              templateIds: seg.templateIds?.length ? seg.templateIds : prev[idx]?.templateIds,
+            }))
+          : liveSegments
+      );
+    }
     debouncedDriveAutoSave(expanded);
   }, []);
 
