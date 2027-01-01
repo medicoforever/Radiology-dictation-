@@ -3275,6 +3275,26 @@ export const mergeDictatedFindingsWithTemplate = async (
   const templateName = templates.map(t => t.name).join(' + ');
 
   const docxText = ((customDocx?.text || customDocx?.extractedText || '')).trim();
+  const customDocxSkill = (customDocx?.skillPrompt || '').trim();
+  const isStrictCustomDocx = Boolean(customDocx?.isUserCustomTemplate);
+
+  const STRICT_CUSTOM_TEMPLATE_BASE_PROMPT = `You are an expert medical transcriptionist specializing in radiology. Merge the radiologist's dictated findings into the EXACT baseline template below.
+
+STRICT ORIGINAL-TEMPLATE FIDELITY RULES:
+1. Preserve the EXACT original wording, sentence structure, punctuation, hyphenation, capitalization, greeting line (e.g. "Thanks for your reference."), section headings, table rows, and footer line (e.g. "RADIOLOGIST") verbatim for every unmodified section.
+2. Do NOT add or invent "*Clinical Profile:*" unless a Clinical Profile line already exists in the template OR the doctor explicitly dictated clinical history.
+3. Do NOT rewrite, abbreviate, or de-hyphenate existing template phrasing (keep "well-defined", "status post", etc. exactly as written in the original template).
+4. Do NOT replace the template's default normal IMPRESSION when the study is normal or no abnormal findings are dictated — keep the template's exact original IMPRESSION text verbatim.
+5. Only when the doctor dictates specific abnormal findings, update the corresponding anatomical lines (prefixing modified/new abnormal lines with 'BOLD::') and update the IMPRESSION accordingly while keeping all unmodified lines verbatim.
+6. Do NOT include any markdown formatting other than 'BOLD::' for modified/abnormal findings (and preserve any existing formatting markers).
+7. Return ONLY a valid JSON object: {"findings": ["line 1", "line 2", ...]}.
+
+---
+[INSERT_TEMPLATE_HERE]
+---
+`;
+
+  const activeBaseTemplatePrompt = isStrictCustomDocx ? STRICT_CUSTOM_TEMPLATE_BASE_PROMPT : TEMPLATE_GEMINI_PROMPT;
 
   let templateContent = '';
   let templateBasePrompt = '';
@@ -3288,10 +3308,13 @@ export const mergeDictatedFindingsWithTemplate = async (
           return `================================================================================\nTEMPLATE ${idx + 1}: "${t.name}"\n--------------------------------------------------------------------------------\n${content}\n${t.skillPrompt ? `CLINICAL SKILL DIRECTIVES FOR THIS SECTION:\n${t.skillPrompt}\n` : ''}`;
         }).join('\n\n');
 
-    templateBasePrompt = TEMPLATE_GEMINI_PROMPT.replace(
+    templateBasePrompt = activeBaseTemplatePrompt.replace(
       '[INSERT_TEMPLATE_HERE]',
       `BASELINE COMBINED TEMPLATES FOR "${templateName}":\n"""\n${templateContent}\n"""`
     );
+
+    const anyTemplateSkill = templates.some(t => Boolean(t.skillPrompt && t.skillPrompt.trim()));
+    const fallbackMultiSkill = !anyTemplateSkill && customDocxSkill ? customDocxSkill : '';
 
     templateContextPrompt = `
 ================================================================================
@@ -3307,6 +3330,7 @@ ${content}
 ${t.skillPrompt ? `AUTHORITATIVE CLINICAL SKILL & PHRASING DIRECTIVES:\n${t.skillPrompt}` : ''}
 `;
 }).join('\n')}
+${fallbackMultiSkill ? `AUTHORITATIVE CLINICAL SKILL & PHRASING DIRECTIVES:\n${fallbackMultiSkill}\n` : ''}
 ================================================================================
 CRITICAL MULTI-TEMPLATE COMBINATION & MERGE DIRECTIVES:
 1. UNIFIED COHESIVE REPORT: Combine these ${templates.length} templates into a single, comprehensive, seamlessly integrated multi-study report.
@@ -3330,12 +3354,21 @@ CRITICAL MULTI-TEMPLATE COMBINATION & MERGE DIRECTIVES:
       : (singleT.lines && singleT.lines.length > 0
         ? singleT.lines.join('\n')
         : (singleT.content || ''));
-    const skillPrompt = singleT.skillPrompt || '';
+    const skillPrompt = singleT.skillPrompt || customDocxSkill || '';
 
-    templateBasePrompt = TEMPLATE_GEMINI_PROMPT.replace(
+    templateBasePrompt = activeBaseTemplatePrompt.replace(
       '[INSERT_TEMPLATE_HERE]',
       `BASELINE TEMPLATE CONTENT FOR "${templateName}":\n"""\n${templateContent}\n"""`
     );
+
+    const strictFidelityNote = isStrictCustomDocx
+      ? `
+STRICT SCAN-CENTER TEMPLATE FIDELITY (HIGHEST PRIORITY):
+- Preserve exact original wording, greeting (e.g., "Thanks for your reference."), header table fields, hyphenation, footer line (e.g., "RADIOLOGIST"), and default normal impression when no abnormalities are dictated.
+- Do NOT invent or insert "*Clinical Profile:*" if the template does not contain one and none was dictated.
+- Do NOT replace the template's original wording with generic phrases or textbook templates.
+`
+      : '';
 
     templateContextPrompt = `
 ================================================================================
@@ -3347,13 +3380,13 @@ ${templateContent}
 ${skillPrompt ? `
 AUTHORITATIVE CLINICAL SKILL & PHRASING DIRECTIVES:
 ${skillPrompt}
-` : ''}
+` : ''}${strictFidelityNote}
 CRITICAL TEMPLATE MERGE DIRECTIVES:
 1. BASELINE STRUCTURE: Use the full structure, headings, normal findings, and layout from this "${templateName}" template as the baseline skeleton.
 2. NORMAL FINDINGS PRESERVATION: If the doctor's dictation states "normal", "all normal", "scan is normal", "unremarkable", or does not mention changes for any anatomical section, PRESERVE and output the complete normal findings for that section verbatim WITHOUT the 'BOLD::' prefix.
 3. ABNORMAL / DICTATED FINDINGS MERGING: When the doctor dictates specific abnormal findings, observations, or modifications, merge them into the corresponding template sections and prefix only those dictated/abnormal lines with 'BOLD::'.
 4. NEW FINDINGS: Any new findings dictated that are not covered in the template should be inserted in the appropriate clinical location with 'BOLD::'.
-5. IMPRESSION: Synthesize an accurate, comprehensive IMPRESSION based on all findings (normal and abnormal) in the format 'IMPRESSION:###point 1###point 2...'.
+5. IMPRESSION: Synthesize an accurate, comprehensive IMPRESSION based on all findings (normal and abnormal) in the format 'IMPRESSION:###point 1###point 2...'.${isStrictCustomDocx ? ' If the study is normal, preserve the template\'s EXACT default impression wording.' : ''}
    - Smart Bullet Formatting in Impression:
      * Single-Line / Lead-In Summaries: Statements such as "findings are s/o...", narrative summary paragraphs, or single normal summary sentences now start flush with the beginning of the line without any bullet point (e.g. "IMPRESSION:###Normal study without acute abnormality.").
      * Discrete / Multi-Point Findings: When the impression consists of 2 or more discrete clinical findings, each individual finding is cleanly formatted with bullet points (• Point 1, • Point 2) starting from the left margin (e.g. "IMPRESSION:###• Point 1###• Point 2").

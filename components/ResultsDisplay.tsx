@@ -56,6 +56,7 @@ import { buildCombinedTemplateBundle, mergeTemplateImages } from '../services/up
 import ImageIcon from './icons/ImageIcon';
 import { mergeAudioBlobs, triggerAudioDownload } from '../services/audioMerger';
 import { generateDocxFromMarkdown, generateDocxFromHtml, generateWordHtmlDoc, downloadFile, isTableRowFinding, parseTableRow, parseMarkdownTable, tableToPlainText, isSummaryLeadIn, formatImpressionOutput, isReportTitle as isDocxReportTitle, isAnatomicalSubheading, isPureCorrelationOrRecommendation, sanitizeHtmlForClipboard, escapeHtml, findingsToRichHtml, generateRtfDocument, findingsToStandardHtml } from '../services/docxService';
+import { extractDocxStyleProfile, mergeFindingsIntoDocxWithAstEngine } from '../services/docxAstService';
 import { stopRepeatingInterruptedAlert } from '../services/soundService';
 import RichTextReportEditor from './RichTextReportEditor';
 import type { DocxTemplateData } from './ui/CustomPromptInput';
@@ -704,7 +705,15 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
   const [copiedPatientId, setCopiedPatientId] = useState<string | null>(null);
   const [exportingPatientDocxIndex, setExportingPatientDocxIndex] = useState<number | null>(null);
   const [singleMergedTemplateName, setSingleMergedTemplateName] = useState<string | null>(null);
+  const [docxByPatientIndex, setDocxByPatientIndex] = useState<Record<number, DocxTemplateData | null>>({});
   const undoPatientSegmentsRef = useRef<PatientReportSegment[] | null>(null);
+
+  const getDocxForPatient = useCallback((index: number): DocxTemplateData | null => {
+    if (Object.prototype.hasOwnProperty.call(docxByPatientIndex, index)) {
+      return docxByPatientIndex[index] || null;
+    }
+    return customDocx || null;
+  }, [docxByPatientIndex, customDocx]);
 
   const patientSegments = useMemo<PatientReportSegment[]>(() => {
     const liveSegments = splitMultiPatientFindings(findings);
@@ -763,9 +772,13 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
     }
   };
 
-  const handleDownloadPatientHtml = (seg: PatientReportSegment, index: number) => {
+  const handleDownloadPatientHtml = async (seg: PatientReportSegment, index: number) => {
     const base = sanitizeSegmentFileBase(seg, index);
-    const htmlContent = generateSingleDictationHTML(seg.findings);
+    const patientDocx = getDocxForPatient(index);
+    const styleProfile = patientDocx?.data
+      ? await extractDocxStyleProfile(patientDocx.data, patientDocx.name).catch(() => undefined)
+      : undefined;
+    const htmlContent = generateSingleDictationHTML(seg.findings, undefined, styleProfile);
     downloadFile(htmlContent, `${base}.html`, 'text/html;charset=utf-8');
   };
 
@@ -774,25 +787,48 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
     const title = seg.templateName
       ? `${seg.label || `Patient ${index + 1}`} - ${seg.templateName} Report`
       : `${seg.label || `Patient ${index + 1}`} Report`;
+    const patientDocx = getDocxForPatient(index);
     setExportingPatientDocxIndex(index);
     try {
-      const richHtml = findingsToRichHtml(seg.findings);
-      const docxBlob = await generateDocxFromHtml(richHtml, title);
+      let docxBlob: Blob | null = null;
+      if (patientDocx?.data) {
+        try {
+          docxBlob = await mergeFindingsIntoDocxWithAstEngine(patientDocx.data, seg.findings, {
+            preserveCustomStyle: true,
+          });
+        } catch (astErr) {
+          console.warn('Patient AST DOCX merge failed, falling back to HTML-to-DOCX:', astErr);
+        }
+      }
+      if (!docxBlob) {
+        const styleProfile = patientDocx?.data
+          ? await extractDocxStyleProfile(patientDocx.data, patientDocx.name).catch(() => undefined)
+          : undefined;
+        const richHtml = findingsToRichHtml(seg.findings, styleProfile);
+        docxBlob = await generateDocxFromHtml(richHtml, title);
+      }
       downloadFile(docxBlob, `${base}.docx`, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
     } catch (err) {
       console.error('Failed to export patient DOCX, falling back to DOC:', err);
-      const richHtml = findingsToRichHtml(seg.findings);
-      const htmlDoc = generateWordHtmlDoc(richHtml, title);
+      const styleProfile = patientDocx?.data
+        ? await extractDocxStyleProfile(patientDocx.data, patientDocx.name).catch(() => undefined)
+        : undefined;
+      const richHtml = findingsToRichHtml(seg.findings, styleProfile);
+      const htmlDoc = generateWordHtmlDoc(richHtml, title, styleProfile);
       downloadFile(htmlDoc, `${base}.doc`, 'application/msword');
     } finally {
       setExportingPatientDocxIndex(prev => (prev === index ? null : prev));
     }
   };
 
-  const handleDownloadPatientRtf = (seg: PatientReportSegment, index: number) => {
+  const handleDownloadPatientRtf = async (seg: PatientReportSegment, index: number) => {
     const base = sanitizeSegmentFileBase(seg, index);
-    const richHtml = findingsToRichHtml(seg.findings);
-    const rtfDoc = generateRtfDocument(richHtml, seg.label || `Patient ${index + 1}`);
+    const patientDocx = getDocxForPatient(index);
+    const styleProfile = patientDocx?.data
+      ? await extractDocxStyleProfile(patientDocx.data, patientDocx.name).catch(() => undefined)
+      : undefined;
+    const richHtml = findingsToRichHtml(seg.findings, styleProfile);
+    const rtfDoc = generateRtfDocument(richHtml, seg.label || `Patient ${index + 1}`, styleProfile);
     downloadFile(rtfDoc, `${base}.rtf`, 'application/rtf');
   };
 
@@ -1126,7 +1162,12 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
 
     const combinedImgs = mergeTemplateImages(customImages, bundle.images);
 
-    if (!isScopedToPatient && onCustomDocxChange) {
+    if (isScopedToPatient) {
+      setDocxByPatientIndex(prev => ({
+        ...prev,
+        [resolvedTargetIdx]: bundle.docxData || null,
+      }));
+    } else if (onCustomDocxChange) {
       onCustomDocxChange(bundle.docxData);
     }
     if (!isScopedToPatient && onCustomImagesChange && bundle.images.length > 0) {
@@ -3702,6 +3743,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                 findings={patientSegments[editingPatientIndex].findings}
                 templateName={patientSegments[editingPatientIndex].templateName || (isTemplateMergeMode ? activeTemplateName : null)}
                 patientLabel={patientSegments[editingPatientIndex].label}
+                customDocx={getDocxForPatient(editingPatientIndex)}
                 disableInternalPatientTabs
                 onUpdateFindings={(updatedPatientFindings) => handleUpdatePatientFindings(editingPatientIndex, updatedPatientFindings)}
                 onOpenMacrosModal={onOpenMacrosModal}
@@ -3769,6 +3811,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                   findings={patientSegments[activePatientTabIndex].findings}
                   templateName={patientSegments[activePatientTabIndex].templateName || activeTemplateName}
                   patientLabel={patientSegments[activePatientTabIndex].label}
+                  customDocx={getDocxForPatient(activePatientTabIndex)}
                   disableInternalPatientTabs
                   onUpdateFindings={(updated) => handleUpdatePatientFindings(activePatientTabIndex, updated)}
                   onOpenMacrosModal={onOpenMacrosModal}
@@ -3777,6 +3820,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                 <RichTextReportEditor
                   findings={findings}
                   templateName={activeTemplateName}
+                  customDocx={customDocx}
                   onUpdateFindings={onAllFindingsUpdate}
                   onOpenMacrosModal={onOpenMacrosModal}
                 />

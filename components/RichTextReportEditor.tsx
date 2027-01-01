@@ -1,7 +1,9 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
-import {  findingsToRichHtml, generateRtfDocument, generateWordHtmlDoc, generateDocxFromHtml, downloadFile , findingsToStandardHtml, sanitizeHtmlForClipboard } from '../services/docxService';
+import { findingsToRichHtml, generateRtfDocument, generateWordHtmlDoc, generateDocxFromHtml, downloadFile, findingsToStandardHtml, sanitizeHtmlForClipboard } from '../services/docxService';
+import { extractDocxStyleProfile, mergeFindingsIntoDocxWithAstEngine, DocxStyleProfile } from '../services/docxAstService';
 import { generateSingleDictationHTML } from '../services/htmlGenerator';
 import { splitMultiPatientFindings, joinMultiPatientFindings, PatientReportSegment } from '../services/templateHandling';
+import type { DocxTemplateData } from './ui/CustomPromptInput';
 import CopyIcon from './icons/CopyIcon';
 import DownloadIcon from './icons/DownloadIcon';
 import SparklesIcon from './icons/SparklesIcon';
@@ -14,6 +16,7 @@ interface RichTextReportEditorProps {
   disableInternalPatientTabs?: boolean;
   onUpdateFindings?: (newFindings: string[]) => void;
   onOpenMacrosModal?: () => void;
+  customDocx?: DocxTemplateData | null;
 }
 
 export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
@@ -23,6 +26,7 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
   disableInternalPatientTabs = false,
   onUpdateFindings,
   onOpenMacrosModal,
+  customDocx = null,
 }) => {
   const editorRef = useRef<HTMLDivElement>(null);
   const [contentHtml, setContentHtml] = useState<string>('');
@@ -32,6 +36,35 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
   const [isSynced, setIsSynced] = useState<boolean>(true);
   const lastInitialHtmlRef = useRef<string>('');
   const [activePatientIndex, setActivePatientIndex] = useState<number | null>(null);
+  const [styleProfile, setStyleProfile] = useState<DocxStyleProfile | undefined>(undefined);
+  const [preserveStyleOnCopy, setPreserveStyleOnCopy] = useState<boolean>(true);
+  const styleProfileCacheKeyRef = useRef<string>('');
+
+  // Extract original DOCX style profile (colors, fonts, margins, XML header/footer, top header table) on demand
+  useEffect(() => {
+    const b64 = customDocx?.data;
+    if (!b64) {
+      styleProfileCacheKeyRef.current = '';
+      setStyleProfile(undefined);
+      return;
+    }
+    const cacheKey = `${customDocx?.name || ''}:${b64.length}:${b64.slice(0, 32)}`;
+    if (styleProfileCacheKeyRef.current === cacheKey) return;
+    let cancelled = false;
+    extractDocxStyleProfile(b64, customDocx?.name)
+      .then((profile) => {
+        if (cancelled) return;
+        styleProfileCacheKeyRef.current = cacheKey;
+        setStyleProfile(profile);
+      })
+      .catch((err) => {
+        console.warn('Could not extract DOCX style profile:', err);
+        if (!cancelled) setStyleProfile(undefined);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [customDocx?.data, customDocx?.name]);
 
   const patientSegments = useMemo<PatientReportSegment[]>(() => {
     if (disableInternalPatientTabs) return [];
@@ -59,9 +92,9 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
 
   const effectivePatientLabel = activePatientSegment?.label || patientLabel || null;
 
-  // Convert displayed findings to rich HTML when findings or active patient change from outside
+  // Convert displayed findings to rich HTML when findings, active patient, or DOCX styleProfile change
   useEffect(() => {
-    const richHtml = findingsToRichHtml(displayedFindings);
+    const richHtml = findingsToRichHtml(displayedFindings, styleProfile);
     setContentHtml(richHtml);
     setIsSynced(true);
     lastInitialHtmlRef.current = richHtml;
@@ -69,7 +102,7 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
       editorRef.current.innerHTML = richHtml;
       updateMetrics();
     }
-  }, [displayedFindings]);
+  }, [displayedFindings, styleProfile]);
 
   const updateMetrics = () => {
     if (!editorRef.current) return;
@@ -107,17 +140,20 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
 
   const handleCopyRichText = async () => {
     if (!editorRef.current) return;
-    
-    // Generate clean standard PACS/RIS compliant HTML (zero CSS borders, zero boxes upon approval)
+
+    const keepColors = Boolean(styleProfile && preserveStyleOnCopy);
     let cleanHtml: string;
     let plainText: string;
 
-    if (!isSynced && editorRef.current) {
-      cleanHtml = sanitizeHtmlForClipboard(editorRef.current.innerHTML);
+    if (keepColors) {
+      cleanHtml = sanitizeHtmlForClipboard(editorRef.current.innerHTML, true);
+      plainText = editorRef.current.innerText || editorRef.current.textContent || '';
+    } else if (!isSynced && editorRef.current) {
+      cleanHtml = sanitizeHtmlForClipboard(editorRef.current.innerHTML, false);
       plainText = editorRef.current.innerText || editorRef.current.textContent || '';
     } else {
       const result = findingsToStandardHtml(displayedFindings);
-      cleanHtml = sanitizeHtmlForClipboard(result.html);
+      cleanHtml = sanitizeHtmlForClipboard(result.html, false);
       plainText = result.plainText || editorRef.current.innerText || editorRef.current.textContent || '';
     }
     // Clean any stacked bullets
@@ -156,8 +192,10 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
     if (!editorRef.current) return;
     
     let cleanHtml: string;
-    if (!isSynced && editorRef.current) {
-      cleanHtml = sanitizeHtmlForClipboard(editorRef.current.innerHTML);
+    if (styleProfile && preserveStyleOnCopy) {
+      cleanHtml = sanitizeHtmlForClipboard(editorRef.current.innerHTML, true);
+    } else if (!isSynced && editorRef.current) {
+      cleanHtml = sanitizeHtmlForClipboard(editorRef.current.innerHTML, false);
     } else {
       cleanHtml = findingsToStandardHtml(displayedFindings).html;
     }
@@ -186,6 +224,12 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
+    const fontFamily = (styleProfile?.defaultFont || 'Times New Roman').replace(/['"]/g, '');
+    const fontSizePt = styleProfile?.defaultSizePt || 12;
+    const m = styleProfile?.marginsPt;
+    const sheetPadding = m ? `${m.top}pt ${m.right}pt ${m.bottom}pt ${m.left}pt` : '48px';
+    const pageMargin = m ? `${m.top}pt ${m.right}pt ${m.bottom}pt ${m.left}pt` : '1in';
+    const bodyTextColor = styleProfile?.roleColors.bodyColor ? `#${styleProfile.roleColors.bodyColor}` : '#0f172a';
     const fullHtml = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -194,20 +238,24 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
   <title>${safeTitle}</title>
   <style>
     * { box-sizing: border-box; }
-    body { font-family: 'Times New Roman', Times, serif; font-size: 12pt; line-height: 1.2; padding: 24px 16px; color: #0f172a; max-width: 850px; margin: 0 auto; background: #f1f5f9; }
-    .report-card { background: #ffffff; padding: 48px; border-radius: 8px; box-shadow: 0 2px 8px rgba(15,23,42,0.08); border: 1px solid #cbd5e1; overflow-x: auto; }
-    h1 { font-family: 'Times New Roman', Times, serif; font-size: 12pt; font-weight: bold; color: #0f172a; text-align: center; text-decoration: underline; text-transform: uppercase; margin: 0 0 14px 0; line-height: 1.2; }
-    h2 { font-family: 'Times New Roman', Times, serif; font-size: 12pt; font-weight: bold; color: #0f172a; margin: 0; line-height: 1.2; }
-    h3 { font-family: 'Times New Roman', Times, serif; font-size: 12pt; font-weight: bold; color: #0f172a; margin: 0; line-height: 1.2; }
-    p { font-family: 'Times New Roman', Times, serif; font-size: 12pt; margin: 0; line-height: 1.2; }
+    @page { size: auto; margin: ${pageMargin}; }
+    body { font-family: '${fontFamily}', serif; font-size: ${fontSizePt}pt; line-height: 1.2; padding: 24px 16px; color: ${bodyTextColor}; max-width: 850px; margin: 0 auto; background: #f1f5f9; }
+    .report-card { background: #ffffff; padding: ${sheetPadding}; border-radius: 8px; box-shadow: 0 2px 8px rgba(15,23,42,0.08); border: 1px solid #cbd5e1; overflow-x: auto; }
+    h1 { font-family: '${fontFamily}', serif; font-size: ${fontSizePt}pt; font-weight: bold; text-align: center; text-decoration: underline; text-transform: uppercase; margin: 0 0 14px 0; line-height: 1.2;${styleProfile?.roleColors.titleColor ? ` color: #${styleProfile.roleColors.titleColor};` : ''} }
+    h2 { font-family: '${fontFamily}', serif; font-size: ${fontSizePt}pt; font-weight: bold; margin: 0; line-height: 1.2; }
+    h3 { font-family: '${fontFamily}', serif; font-size: ${fontSizePt}pt; font-weight: bold; margin: 0; line-height: 1.2; }
+    p { font-family: '${fontFamily}', serif; font-size: ${fontSizePt}pt; margin: 0; line-height: 1.2; }
     strong { font-weight: bold; }
-    .clinical-profile { font-family: 'Times New Roman', Times, serif; font-size: 12pt; margin: 0 0 14px 0; }
-    .impression-section { font-family: 'Times New Roman', Times, serif; font-size: 12pt; margin: 16px 0 12px 0; }
+    .clinical-profile { font-family: '${fontFamily}', serif; font-size: ${fontSizePt}pt; margin: 0 0 14px 0; }
+    .impression-section { font-family: '${fontFamily}', serif; font-size: ${fontSizePt}pt; margin: 16px 0 12px 0; }
+    .docx-template-header { margin-bottom: 10pt; }
+    .docx-template-footer { margin-top: 16pt; }
+    .docx-header-table table { width: 100%; border-collapse: collapse; margin-bottom: 10pt; }
     ul, ol { padding-left: 20pt; margin: 2pt 0 4pt 0; }
-    li { font-family: 'Times New Roman', Times, serif; font-size: 12pt; margin: 0 0 1pt 0; line-height: 1.2; }
-    table { width: 100%; border-collapse: collapse; margin: 12px 0; font-family: 'Times New Roman', Times, serif; font-size: 12pt; }
-    th, td { border: 1px solid #000000; padding: 6px 10px; text-align: left; vertical-align: top; }
-    th { background: #f1f5f9; font-weight: bold; color: #0f172a; }
+    li { font-family: '${fontFamily}', serif; font-size: ${fontSizePt}pt; margin: 0 0 1pt 0; line-height: 1.2; }
+    table { width: 100%; border-collapse: collapse; margin: 12px 0; font-family: '${fontFamily}', serif; font-size: ${fontSizePt}pt; }
+    th, td { border: 1px solid #000000; padding: 4px 8px; text-align: left; vertical-align: top; }
+    ${styleProfile ? '' : 'th { background: #f1f5f9; font-weight: bold; color: #0f172a; }'}
     @media (max-width: 640px) {
       body { padding: 12px 8px; }
       .report-card { padding: 20px 16px; }
@@ -233,17 +281,30 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
   const handleDownloadWordDoc = async () => {
     if (!editorRef.current) return;
     const title = getExportTitle();
+    const fileName = `${title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '')}-${new Date().toISOString().slice(0, 10)}.docx`;
     setIsExportingDocx(true);
     try {
-      // Generate genuine binary .docx file using OpenXML Packer
-      const docxBlob = await generateDocxFromHtml(editorRef.current.innerHTML, title);
-      const fileName = `${title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '')}-${new Date().toISOString().slice(0, 10)}.docx`;
+      // Prefer surgical AST merge directly into the original template DOCX when available
+      // so exact original headers, footers, logos, top tables, margins, fonts, and red/blue colors survive.
+      let docxBlob: Blob | null = null;
+      if (customDocx?.data && isSynced) {
+        try {
+          docxBlob = await mergeFindingsIntoDocxWithAstEngine(customDocx.data, displayedFindings, {
+            preserveCustomStyle: true,
+          });
+        } catch (astErr) {
+          console.warn('AST DOCX merge failed, falling back to HTML-to-DOCX:', astErr);
+        }
+      }
+      if (!docxBlob) {
+        docxBlob = await generateDocxFromHtml(editorRef.current.innerHTML, title);
+      }
       downloadFile(docxBlob, fileName, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
     } catch (err) {
       console.error('Failed to export genuine docx, falling back to legacy doc format:', err);
-      const htmlDoc = generateWordHtmlDoc(editorRef.current.innerHTML, title);
-      const fileName = `${title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '')}-${new Date().toISOString().slice(0, 10)}.doc`;
-      downloadFile(htmlDoc, fileName, 'application/msword');
+      const htmlDoc = generateWordHtmlDoc(editorRef.current.innerHTML, title, styleProfile);
+      const fallbackName = fileName.replace(/\.docx$/i, '.doc');
+      downloadFile(htmlDoc, fallbackName, 'application/msword');
     } finally {
       setIsExportingDocx(false);
     }
@@ -252,7 +313,7 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
   const handleDownloadRtf = () => {
     if (!editorRef.current) return;
     const title = getExportTitle();
-    const rtfDoc = generateRtfDocument(editorRef.current.innerHTML, title);
+    const rtfDoc = generateRtfDocument(editorRef.current.innerHTML, title, styleProfile);
     const fileName = `${title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '')}-${new Date().toISOString().slice(0, 10)}.rtf`;
     downloadFile(rtfDoc, fileName, 'application/rtf');
   };
@@ -262,7 +323,7 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
     const dateStamp = new Date().toISOString().slice(0, 10);
     patientSegments.forEach((seg, idx) => {
       const slug = `${seg.label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '')}-${dateStamp}`;
-      const htmlDoc = generateSingleDictationHTML(seg.findings);
+      const htmlDoc = generateSingleDictationHTML(seg.findings, undefined, styleProfile);
       setTimeout(() => {
         downloadFile(htmlDoc, `${slug || `patient-${idx + 1}`}.html`, 'text/html;charset=utf-8');
       }, idx * 180);
@@ -277,11 +338,23 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
       const slug = `${title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '')}-${dateStamp}`;
       setTimeout(async () => {
         try {
-          const docxBlob = await generateDocxFromHtml(findingsToRichHtml(seg.findings), title);
+          let docxBlob: Blob | null = null;
+          if (customDocx?.data) {
+            try {
+              docxBlob = await mergeFindingsIntoDocxWithAstEngine(customDocx.data, seg.findings, {
+                preserveCustomStyle: true,
+              });
+            } catch (astErr) {
+              console.warn('AST separate DOCX merge failed, falling back to HTML-to-DOCX:', astErr);
+            }
+          }
+          if (!docxBlob) {
+            docxBlob = await generateDocxFromHtml(findingsToRichHtml(seg.findings, styleProfile), title);
+          }
           downloadFile(docxBlob, `${slug || `patient-${idx + 1}`}.docx`, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
         } catch (err) {
           console.error('Failed to export separate docx, falling back to doc:', err);
-          const htmlDoc = generateWordHtmlDoc(findingsToRichHtml(seg.findings), title);
+          const htmlDoc = generateWordHtmlDoc(findingsToRichHtml(seg.findings, styleProfile), title, styleProfile);
           downloadFile(htmlDoc, `${slug || `patient-${idx + 1}`}.doc`, 'application/msword');
         }
       }, idx * 240);
@@ -294,7 +367,7 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
     patientSegments.forEach((seg, idx) => {
       const title = getExportTitle(seg.label);
       const slug = `${title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '')}-${dateStamp}`;
-      const rtfDoc = generateRtfDocument(findingsToRichHtml(seg.findings), title);
+      const rtfDoc = generateRtfDocument(findingsToRichHtml(seg.findings, styleProfile), title, styleProfile);
       setTimeout(() => {
         downloadFile(rtfDoc, `${slug || `patient-${idx + 1}`}.rtf`, 'application/rtf');
       }, idx * 180);
@@ -314,25 +387,30 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
+    const fontFamily = (styleProfile?.defaultFont || 'Times New Roman').replace(/['"]/g, '');
+    const fontSizePt = styleProfile?.defaultSizePt || 12;
+    const m = styleProfile?.marginsPt;
+    const pageMargin = m ? `${m.top}pt ${m.right}pt ${m.bottom}pt ${m.left}pt` : '1in';
+    const bodyTextColor = styleProfile?.roleColors.bodyColor ? `#${styleProfile.roleColors.bodyColor}` : '#0f172a';
     printWindow.document.write(`
       <!DOCTYPE html>
       <html>
         <head>
           <title>${safeTitle}</title>
           <style>
-            @page { size: 8.5in 11in; margin: 1in; }
-            body { font-family: 'Times New Roman', Times, serif; font-size: 12pt; margin: 0; color: #0f172a; line-height: 1.2; }
-            h1 { font-size: 12pt; font-weight: bold; text-align: center; text-decoration: underline; text-transform: uppercase; margin: 0 0 14px 0; }
-            h2, h3 { font-size: 12pt; font-weight: bold; color: #0f172a; margin: 0; }
+            @page { size: 8.5in 11in; margin: ${pageMargin}; }
+            body { font-family: '${fontFamily}', serif; font-size: ${fontSizePt}pt; margin: 0; color: ${bodyTextColor}; line-height: 1.2; }
+            h1 { font-size: ${fontSizePt}pt; font-weight: bold; text-align: center; text-decoration: underline; text-transform: uppercase; margin: 0 0 14px 0;${styleProfile?.roleColors.titleColor ? ` color: #${styleProfile.roleColors.titleColor};` : ''} }
+            h2, h3 { font-size: ${fontSizePt}pt; font-weight: bold; margin: 0; }
             p { margin: 0; line-height: 1.2; }
             strong { font-weight: bold; }
             .clinical-profile { margin: 0 0 14px 0; }
             .impression-section { margin: 16px 0 12px 0; }
             ul, ol { padding-left: 20pt; margin: 2pt 0 4pt 0; }
             li { margin: 0 0 1pt 0; line-height: 1.2; }
-            table { width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 12pt; }
-            th, td { border: 1px solid #000000; padding: 6px 10px; text-align: left; }
-            th { background: #f1f5f9; font-weight: bold; }
+            table { width: 100%; border-collapse: collapse; margin: 12px 0; font-size: ${fontSizePt}pt; }
+            th, td { border: 1px solid #000000; padding: 4px 8px; text-align: left; }
+            ${styleProfile ? '' : 'th { background: #f1f5f9; font-weight: bold; }'}
           </style>
         </head>
         <body>
@@ -697,6 +775,20 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
 
         {/* Sync status */}
         <div className="ml-auto flex items-center gap-2 shrink-0 pl-1">
+          {styleProfile && (
+            <button
+              type="button"
+              onClick={() => setPreserveStyleOnCopy(prev => !prev)}
+              className={`text-[11px] font-semibold px-2 py-1 rounded-md border transition-colors whitespace-nowrap cursor-pointer ${
+                preserveStyleOnCopy
+                  ? 'bg-emerald-100 hover:bg-emerald-200 text-emerald-900 border-emerald-300 dark:bg-emerald-900/40 dark:text-emerald-200 dark:border-emerald-700'
+                  : 'bg-white hover:bg-slate-100 text-slate-600 border-slate-300 dark:bg-slate-700 dark:text-slate-300 dark:border-slate-600'
+              }`}
+              title="Toggle preserving original template colors/fonts when copying rich text"
+            >
+              {preserveStyleOnCopy ? '🎨 Colors ON' : 'Plain PACS Copy'}
+            </button>
+          )}
           {!isSynced && onUpdateFindings && (
             <button
               type="button"
@@ -726,7 +818,7 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
               const range = selection.getRangeAt(0);
               const container = document.createElement('div');
               container.appendChild(range.cloneContents());
-              const cleanHtml = sanitizeHtmlForClipboard(container.innerHTML);
+              const cleanHtml = sanitizeHtmlForClipboard(container.innerHTML, Boolean(styleProfile && preserveStyleOnCopy));
               const plainText = selection.toString();
               e.preventDefault();
               if (e.clipboardData) {
@@ -740,9 +832,9 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
             minHeight: '300px', 
             height: 'auto',
             backgroundColor: '#ffffff', 
-            color: '#0f172a',
-            fontFamily: "'Times New Roman', Times, serif",
-            fontSize: '12pt',
+            color: styleProfile?.roleColors.bodyColor ? `#${styleProfile.roleColors.bodyColor}` : '#0f172a',
+            fontFamily: styleProfile?.defaultFont ? `'${styleProfile.defaultFont.replace(/['"]/g, '')}', serif` : "'Times New Roman', Times, serif",
+            fontSize: styleProfile?.defaultSizePt ? `${styleProfile.defaultSizePt}pt` : '12pt',
             lineHeight: '1.2',
             boxSizing: 'border-box',
           }}
