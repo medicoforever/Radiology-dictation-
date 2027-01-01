@@ -4784,10 +4784,122 @@ export async function evaluateClinicalQaDecisions(
   options?: {
     audioBlob?: Blob | Blob[] | null;
     decisionCaller?: (input: string | Array<Record<string, any>>, questions: Record<string, any>, abortSignal?: AbortSignal) => Promise<any>;
+    _skipMultiPatientSplit?: boolean;
   }
 ): Promise<{ assessment: ClinicalQaAssessment; impressionIndex: number } | null> {
   if (!findings || isPlaceholderReport(findings)) {
     return null;
+  }
+
+  // Multi-patient guard: evaluate each patient report independently so cross-patient
+  // normal vs abnormal statements, laterality, or impressions never trigger false contradictions.
+  if (!options?._skipMultiPatientSplit) {
+    const segments = splitMultiPatientFindings(findings);
+    if (segments.length > 1) {
+      const startTime = Date.now();
+      const perPatientResults = await Promise.all(
+        segments.map((seg) =>
+          evaluateClinicalQaDecisions(seg.findings, abortSignal, {
+            decisionCaller: options?.decisionCaller,
+            // Avoid comparing one patient's segment against the combined multi-patient audio blob
+            audioBlob: null,
+            _skipMultiPatientSplit: true,
+          }).catch(() => null)
+        )
+      );
+
+      const validPairs = perPatientResults
+        .map((res, idx) => (res ? { res, seg: segments[idx], idx } : null))
+        .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+      if (validPairs.length === 0) {
+        return null;
+      }
+
+      // Map each segment's local impressionIndex back to its exact flat findings offset
+      const segmentOffsets: number[] = [];
+      let cursor = 0;
+      for (const seg of segments) {
+        const firstLine = seg.findings[0];
+        let foundAt = firstLine !== undefined ? findings.indexOf(firstLine, cursor) : -1;
+        if (foundAt < 0) foundAt = cursor;
+        segmentOffsets.push(foundAt);
+        cursor = Math.min(findings.length, foundAt + Math.max(1, seg.findings.length));
+      }
+      const findFlatImpressionIndex = (segIdx: number, segFindings: string[], localImpIdx: number): number => {
+        if (localImpIdx < 0 || localImpIdx >= segFindings.length) return -1;
+        const startOffset = segmentOffsets[segIdx] ?? 0;
+        const targetLine = segFindings[localImpIdx];
+        const found = findings.indexOf(targetLine, startOffset);
+        return found >= 0 ? found : startOffset + localImpIdx;
+      };
+
+      const ruleMap = new Map<ClinicalQaRuleId, ClinicalQaRuleResult>();
+      for (const { res } of validPairs) {
+        for (const r of res.assessment.rules) {
+          const prev = ruleMap.get(r.id);
+          if (!prev || r.probability > prev.probability || (r.triggered && !prev.triggered)) {
+            ruleMap.set(r.id, r);
+          }
+        }
+      }
+
+      const urgencyRank: Record<CriticalUrgencyLevel, number> = {
+        routine: 0,
+        prompt_follow_up: 1,
+        urgent: 2,
+        critical_stat: 3,
+      };
+      const worstUrgency = validPairs.reduce((acc, { res }) => {
+        const cur = res.assessment.criticalUrgency;
+        if (
+          urgencyRank[cur.level] > urgencyRank[acc.level] ||
+          (urgencyRank[cur.level] === urgencyRank[acc.level] && cur.expectedScore > acc.expectedScore)
+        ) {
+          return cur;
+        }
+        return acc;
+      }, validPairs[0].res.assessment.criticalUrgency);
+
+      const lowestCompleteness = validPairs.reduce((acc, { res }) => {
+        const cur = res.assessment.reportCompleteness;
+        return cur.score < acc.score ? cur : acc;
+      }, validPairs[0].res.assessment.reportCompleteness);
+
+      const totalInputTokens = validPairs.reduce(
+        (sum, { res }) => sum + (res.assessment.usage?.totalInputTokens || 0),
+        0
+      );
+      const totalOutputTokens = validPairs.reduce(
+        (sum, { res }) => sum + (res.assessment.usage?.totalOutputTokens || 0),
+        0
+      );
+
+      const triggeredImpPair = validPairs.find(({ res }) =>
+        res.assessment.triggeredRules.some(
+          (r) => r.id === 'impression_contains_numbers' || r.id === 'impression_contradicts_or_omits_finding'
+        )
+      );
+      const chosenPair = triggeredImpPair || validPairs.find(({ res }) => res.impressionIndex >= 0) || validPairs[0];
+      const mappedImpressionIndex = findFlatImpressionIndex(chosenPair.idx, chosenPair.seg.findings, chosenPair.res.impressionIndex);
+
+      const mergedRules = Array.from(ruleMap.values());
+      const assessment: ClinicalQaAssessment = {
+        decisionModel: GEMINI_DECISION_MODEL,
+        rules: mergedRules,
+        triggeredRules: mergedRules.filter((r) => r.triggered),
+        criticalUrgency: worstUrgency,
+        reportCompleteness: lowestCompleteness,
+        invokedDetailedGenerator: false,
+        audioFaithfulnessChecked: false,
+        usage:
+          totalInputTokens > 0 || totalOutputTokens > 0
+            ? { totalInputTokens, totalOutputTokens }
+            : undefined,
+        decisionLatencyMs: Date.now() - startTime,
+      };
+      return { assessment, impressionIndex: mappedImpressionIndex };
+    }
   }
 
   const { text: formattedReport, impressionIndex } = formatFindingsForDecisionQa(findings);
