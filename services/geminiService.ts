@@ -5298,10 +5298,12 @@ export async function suggestTemplatesWithDecision2(
     let customPool: Array<{ templateObj: ReportTemplate; isCustom: boolean }> = [];
     try {
       const userTpls = await getUserTemplates();
-      customPool = userTpls.map((u) => ({
-        templateObj: userTemplateToReportTemplate(u),
-        isCustom: true,
-      }));
+      customPool = userTpls
+        .filter((u) => !u.isBuiltIn && !u.id.startsWith('builtin_') && !u.id.startsWith('tpl_'))
+        .map((u) => ({
+          templateObj: userTemplateToReportTemplate(u),
+          isCustom: true,
+        }));
     } catch {
       customPool = [];
     }
