@@ -87,7 +87,7 @@ const REGION_TAGS: RegionTag[] = [
 ];
 
 const getModalTemplateKey = (t: ModalTemplateItem): string => {
-  return String(t.id || t.templateId || t.name).toLowerCase();
+  return String(t.id || t.templateId || t.name).replace(/^builtin_/i, '').toLowerCase();
 };
 
 const getDisplayBadgeId = (t: ModalTemplateItem): string => {
@@ -1288,17 +1288,40 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({
                 {/* Report Content Preview Body */}
                 <div className="flex-1 overflow-y-auto mt-2.5 pr-1 space-y-4 text-xs font-mono">
                   {previewViewMode === 'report' ? (
-                    <div className="bg-slate-200/80 dark:bg-slate-950/90 p-2.5 sm:p-4 rounded-xl border border-slate-300 dark:border-slate-700 overflow-x-auto">
-                      <div
-                        className="bg-white text-slate-900 rounded-lg border border-slate-300 shadow-sm p-4 sm:p-6 mx-auto max-w-2xl break-words overflow-x-auto"
-                        style={{
-                          fontFamily: "'Times New Roman', Times, serif",
-                          fontSize: '11.5pt',
-                          lineHeight: '1.25',
-                          color: '#0f172a',
-                        }}
-                        dangerouslySetInnerHTML={{ __html: formattedPreviewHtml }}
-                      />
+                    <div className="space-y-3">
+                      <div className="bg-slate-200/80 dark:bg-slate-950/90 p-2.5 sm:p-4 rounded-xl border border-slate-300 dark:border-slate-700 overflow-x-auto">
+                        <div
+                          className="bg-white text-slate-900 rounded-lg border border-slate-300 shadow-sm p-4 sm:p-6 mx-auto max-w-2xl break-words overflow-x-auto"
+                          style={{
+                            fontFamily: "'Times New Roman', Times, serif",
+                            fontSize: '11.5pt',
+                            lineHeight: '1.25',
+                            color: '#0f172a',
+                          }}
+                          dangerouslySetInnerHTML={{ __html: formattedPreviewHtml }}
+                        />
+                      </div>
+                      {selectedPreview.images && selectedPreview.images.length > 0 && (
+                        <div className="bg-white dark:bg-slate-900 p-3 rounded-xl border border-slate-200 dark:border-slate-800">
+                          <p className="font-bold text-slate-500 dark:text-slate-400 uppercase text-[10px] tracking-wider mb-2">
+                            📷 Reference Screenshots ({selectedPreview.images.length}):
+                          </p>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            {selectedPreview.images.map((img, idx) => (
+                              <div
+                                key={idx}
+                                className="border border-slate-200 dark:border-slate-700 rounded-lg overflow-hidden bg-slate-50 dark:bg-slate-950 p-1"
+                              >
+                                <img
+                                  src={`data:${img.mimeType};base64,${img.data}`}
+                                  alt={`${selectedPreview.name} reference ${idx + 1}`}
+                                  className="w-full max-h-72 object-contain rounded"
+                                />
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   ) : (
                     <>
@@ -1396,9 +1419,32 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({
                       <p className="font-bold text-emerald-800 dark:text-emerald-300 uppercase text-[10px] tracking-wider mb-1">
                         🧠 Active Template Skill Rules (Auto-activated when this template is used):
                       </p>
-                      <p className="text-emerald-950 dark:text-emerald-100 font-sans text-xs whitespace-pre-wrap leading-relaxed line-clamp-6">
+                      <p className="text-emerald-950 dark:text-emerald-100 font-sans text-xs whitespace-pre-wrap leading-relaxed">
                         {selectedPreview.skillPrompt}
                       </p>
+                    </div>
+                  )}
+
+                  {/* Reference Screenshots Preview (custom templates with uploaded images) */}
+                  {selectedPreview.images && selectedPreview.images.length > 0 && (
+                    <div className="bg-white dark:bg-slate-900 p-3 rounded-xl border border-slate-200 dark:border-slate-800">
+                      <p className="font-bold text-slate-500 dark:text-slate-400 uppercase text-[10px] tracking-wider mb-2">
+                        📷 Reference Screenshots ({selectedPreview.images.length}):
+                      </p>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        {selectedPreview.images.map((img, idx) => (
+                          <div
+                            key={idx}
+                            className="border border-slate-200 dark:border-slate-700 rounded-lg overflow-hidden bg-slate-50 dark:bg-slate-950 p-1"
+                          >
+                            <img
+                              src={`data:${img.mimeType};base64,${img.data}`}
+                              alt={`${selectedPreview.name} reference ${idx + 1}`}
+                              className="w-full max-h-72 object-contain rounded"
+                            />
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   )}
 

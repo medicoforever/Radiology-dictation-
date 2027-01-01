@@ -3,11 +3,11 @@ import ChevronDownIcon from '../icons/ChevronDownIcon';
 import SparklesIcon from '../icons/SparklesIcon';
 import { useAudioRecorder } from '../../hooks/useAudioRecorder';
 import { transcribeAudioForPrompt, findBuiltinTemplates } from '../../services/geminiService';
-import { FileText } from 'lucide-react';
+import { FileText, Eye } from 'lucide-react';
 import MicIcon from '../icons/MicIcon';
 import StopIcon from '../icons/StopIcon';
 import Spinner from './Spinner';
-import TemplateSelectionModal from './TemplateSelectionModal';
+import TemplateSelectionModal, { ModalTemplateItem } from './TemplateSelectionModal';
 import StyleLearningModal from './StyleLearningModal';
 import { REPORT_TEMPLATES, ReportTemplate } from '../../constants';
 import ImageIcon from '../icons/ImageIcon';
@@ -58,6 +58,7 @@ const CustomPromptInput: React.FC<{
 }> = ({ prompt, onPromptChange, className, images = [], onImagesChange, customDocx, onCustomDocxChange, isLiveMode = false, selectedModel, onTemplateApplied }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [previewingTemplate, setPreviewingTemplate] = useState<ModalTemplateItem | null>(null);
   const [isStyleModalOpen, setIsStyleModalOpen] = useState(false);
   const { isRecording, startRecording, stopRecording, error: recorderError } = useAudioRecorder('prompt_voice');
   const [isTranscribing, setIsTranscribing] = useState(false);
@@ -582,14 +583,125 @@ const CustomPromptInput: React.FC<{
     }, 4000);
   };
 
+  const buildPreviewItemFromUserTemplate = (t: UserTemplate): ModalTemplateItem => {
+    const cleanId = t.id.startsWith('builtin_') ? t.id.replace('builtin_', '') : t.id;
+    const rawText = t.docxFile?.extractedText || t.text || (t.lines ? t.lines.join('\n') : '');
+    const lines = t.lines && t.lines.length > 0
+      ? t.lines
+      : (rawText ? rawText.split('\n').map(l => l.trim()).filter(Boolean) : [t.name]);
+    const isCustom = !t.isBuiltIn && !t.id.startsWith('builtin_');
+    return {
+      id: cleanId,
+      templateId: t.templateId,
+      name: t.name,
+      category: t.category || (isCustom ? 'CUSTOM' : (cleanId.includes('ct') ? 'CT' : cleanId.includes('mri') ? 'MRI' : 'GENERAL')),
+      modality: t.modality || (isCustom ? 'CUSTOM' : (cleanId.includes('ct') ? 'CT' : cleanId.includes('mri') ? 'MRI' : undefined)),
+      description: t.docxFile?.name
+        ? `${isCustom ? 'Custom ' : ''}DOCX template (${t.docxFile.name})`
+        : t.images?.length
+          ? `${isCustom ? 'Custom ' : ''}template (${t.images.length} image ${t.images.length === 1 ? 'guide' : 'guides'})`
+          : (isCustom ? 'Custom saved report template' : 'Built-in clinical report template'),
+      lines,
+      content: rawText || t.name,
+      docxBase64: t.docxFile?.data,
+      fileName: t.docxFile?.name,
+      images: t.images || [],
+      skillPrompt: t.skillPrompt,
+      isCustom,
+    };
+  };
+
+  const handlePreviewSavedTemplate = (tmpl: UserTemplate) => {
+    setPreviewingTemplate(buildPreviewItemFromUserTemplate(tmpl));
+    setIsModalOpen(true);
+  };
+
+  const handlePreviewActiveTemplate = () => {
+    // 1. If a DOCX bundle is attached directly, try matching a single saved/built-in template first, else show the bundle contents
+    const tagSource = [customDocx?.templatePrompt, prompt].filter(Boolean).join('\n');
+    const tagIds = extractTemplateTagIds(tagSource);
+    if (tagIds.length === 1) {
+      const norm = tagIds[0].replace(/^builtin_/i, '').toLowerCase();
+      const matchedSaved = savedTemplates.find(t =>
+        (t.templateId && t.templateId.toLowerCase() === norm) ||
+        t.id.replace(/^builtin_/i, '').toLowerCase() === norm
+      );
+      if (matchedSaved) {
+        handlePreviewSavedTemplate(matchedSaved);
+        return;
+      }
+      const matchedBuiltin = REPORT_TEMPLATES.find(t => t.id.replace(/^builtin_/i, '').toLowerCase() === norm);
+      if (matchedBuiltin) {
+        setPreviewingTemplate(matchedBuiltin);
+        setIsModalOpen(true);
+        return;
+      }
+    }
+
+    if (customDocx) {
+      const text = customDocx.extractedText || '';
+      const lines = text ? text.split('\n').map(l => l.trim()).filter(Boolean) : [customDocx.name];
+      setPreviewingTemplate({
+        id: customDocx.templateIds?.[0] || `active_docx_${customDocx.name}`,
+        name: customDocx.name,
+        category: 'CUSTOM',
+        modality: customDocx.templateMode === 'merge' ? 'MERGED' : 'DOCX',
+        description: `Attached Word template (${(customDocx.size / 1024).toFixed(1)} KB)`,
+        lines,
+        content: text || customDocx.name,
+        docxBase64: customDocx.data,
+        fileName: customDocx.name,
+        images,
+        skillPrompt: customDocx.skillPrompt,
+        isCustom: customDocx.isUserCustomTemplate,
+      });
+      setIsModalOpen(true);
+      return;
+    }
+
+    if (activeUpcoming) {
+      const norm = (activeUpcoming.id || '').replace(/^builtin_/i, '').toLowerCase();
+      const matchedSaved = savedTemplates.find(t =>
+        t.id.replace(/^builtin_/i, '').toLowerCase() === norm || t.name === activeUpcoming.name
+      );
+      if (matchedSaved) {
+        handlePreviewSavedTemplate(matchedSaved);
+        return;
+      }
+      const text = activeUpcoming.promptText || (activeUpcoming.lines ? activeUpcoming.lines.join('\n') : '');
+      setPreviewingTemplate({
+        id: activeUpcoming.id || `upcoming_${activeUpcoming.name}`,
+        name: activeUpcoming.name,
+        category: 'CUSTOM',
+        modality: 'TEMPLATE',
+        description: 'Active template for upcoming reports',
+        lines: activeUpcoming.lines && activeUpcoming.lines.length > 0
+          ? activeUpcoming.lines
+          : (text ? text.split('\n').map(l => l.trim()).filter(Boolean) : [activeUpcoming.name]),
+        content: text || activeUpcoming.name,
+        images: activeUpcoming.images || images,
+        skillPrompt: activeUpcoming.skillPrompt,
+      });
+      setIsModalOpen(true);
+      return;
+    }
+
+    setPreviewingTemplate(null);
+    setIsModalOpen(true);
+  };
+
   return (
     <div className={`w-full ${className}`}>
       <TemplateSelectionModal 
         isOpen={isModalOpen}
-        onClose={() => setIsModalOpen(false)}
+        onClose={() => {
+          setIsModalOpen(false);
+          setPreviewingTemplate(null);
+        }}
         templates={REPORT_TEMPLATES}
         onSelectTemplate={handleSelectTemplate}
         currentPrompt={customDocx?.templatePrompt || prompt}
+        initialPreviewTemplate={previewingTemplate}
       />
       <button
         onClick={() => setIsOpen(!isOpen)}
@@ -681,10 +793,21 @@ const CustomPromptInput: React.FC<{
               </div>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center gap-2 shrink-0 flex-wrap">
+              {(activeTemplateDisplayName || customDocx) && (
+                <button
+                  type="button"
+                  onClick={handlePreviewActiveTemplate}
+                  className="flex items-center gap-1 px-3 py-2 text-xs font-bold rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-blue-50 dark:hover:bg-blue-950/50 text-slate-700 dark:text-slate-200 hover:text-blue-700 dark:hover:text-blue-300 transition-colors cursor-pointer"
+                  title="Preview contents of the currently attached template"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>View</span>
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => setIsModalOpen(true)}
+                onClick={() => { setPreviewingTemplate(null); setIsModalOpen(true); }}
                 className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold rounded-xl bg-blue-600 hover:bg-blue-700 active:scale-95 text-white transition-all shadow-sm cursor-pointer"
                 title="Select one template or merge two or more templates"
               >
@@ -829,14 +952,25 @@ const CustomPromptInput: React.FC<{
                   </p>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => onCustomDocxChange && onCustomDocxChange(null)}
-                className="text-xs font-bold text-red-600 dark:text-red-400 hover:text-red-700 px-2 py-1 rounded hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors flex-shrink-0"
-                title="Remove attached DOCX template"
-              >
-                Remove
-              </button>
+              <div className="flex items-center gap-1.5 flex-shrink-0">
+                <button
+                  type="button"
+                  onClick={handlePreviewActiveTemplate}
+                  className="flex items-center gap-1 text-xs font-bold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 px-2 py-1 rounded border border-blue-200 dark:border-blue-800 bg-white/80 dark:bg-slate-900/60 transition-colors cursor-pointer"
+                  title="Preview contents of attached Word template"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>View</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onCustomDocxChange && onCustomDocxChange(null)}
+                  className="text-xs font-bold text-red-600 dark:text-red-400 hover:text-red-700 px-2 py-1 rounded hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors flex-shrink-0 cursor-pointer"
+                  title="Remove attached DOCX template"
+                >
+                  Remove
+                </button>
+              </div>
             </div>
           )}
           
@@ -1082,7 +1216,11 @@ const CustomPromptInput: React.FC<{
                                     </span>
                                   )}
                                 </button>
-                                <h4 className="font-bold text-sm text-slate-800 dark:text-slate-100 break-words whitespace-normal leading-snug flex items-center gap-1.5 flex-wrap" title={tmpl.name}>
+                                <h4
+                                  onClick={() => handlePreviewSavedTemplate(tmpl)}
+                                  className="font-bold text-sm text-slate-800 dark:text-slate-100 hover:text-blue-600 dark:hover:text-blue-400 break-words whitespace-normal leading-snug flex items-center gap-1.5 flex-wrap cursor-pointer transition-colors"
+                                  title="Tap to preview full template contents"
+                                >
                                   <span>{tmpl.name}</span>
                                   <span className="text-[11px] font-mono font-bold px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 shrink-0" title={`Dictate "template id ${getTemplateDisplayId(tmpl)}" in audio to merge this template`}>
                                     ID: {getTemplateDisplayId(tmpl)}
@@ -1179,31 +1317,74 @@ const CustomPromptInput: React.FC<{
                               )}
                             </div>
 
-                            {tmpl.text && (
-                              <p className="text-xs text-slate-500 dark:text-slate-400 mt-2 line-clamp-2 italic bg-white dark:bg-slate-950/50 p-2 rounded border border-slate-150/40 dark:border-slate-800/40 leading-relaxed font-mono">
-                                "{tmpl.text}"
-                              </p>
-                            )}
+                            {(tmpl.text || tmpl.docxFile?.extractedText) ? (
+                              <button
+                                type="button"
+                                onClick={() => handlePreviewSavedTemplate(tmpl)}
+                                className="w-full text-left mt-2 p-2 rounded border border-slate-200/70 dark:border-slate-800/70 bg-white dark:bg-slate-950/50 hover:border-blue-400 dark:hover:border-blue-600 transition-colors cursor-pointer group"
+                                title="Tap to view full template contents"
+                              >
+                                <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-2 italic leading-relaxed font-mono">
+                                  "{tmpl.text || tmpl.docxFile?.extractedText}"
+                                </p>
+                                <span className="mt-1 inline-flex items-center gap-1 text-[10px] font-semibold text-blue-600 dark:text-blue-400 group-hover:underline">
+                                  <Eye className="w-3 h-3" /> Tap to view full template
+                                </span>
+                              </button>
+                            ) : (tmpl.docxFile || (tmpl.images && tmpl.images.length > 0)) ? (
+                              <button
+                                type="button"
+                                onClick={() => handlePreviewSavedTemplate(tmpl)}
+                                className="w-full text-left mt-2 p-2 rounded border border-dashed border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950/40 hover:border-blue-400 dark:hover:border-blue-600 text-[11px] font-semibold text-blue-600 dark:text-blue-400 flex items-center gap-1.5 transition-colors cursor-pointer"
+                              >
+                                <Eye className="w-3.5 h-3.5 shrink-0" />
+                                <span>
+                                  {tmpl.docxFile
+                                    ? 'View Word template contents & layout'
+                                    : `View ${tmpl.images.length} reference ${tmpl.images.length === 1 ? 'screenshot' : 'screenshots'}`}
+                                </span>
+                              </button>
+                            ) : null}
                           </div>
 
                           {activeUpcoming && (activeUpcoming.id === tmpl.id || activeUpcoming.name === tmpl.name || (tmpl.id.startsWith('builtin_') && activeUpcoming.id === tmpl.id.replace('builtin_', ''))) ? (
-                            <div className="w-full mt-1.5 p-1.5 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 flex items-center justify-between text-xs text-emerald-800 dark:text-emerald-200">
-                              <span className="font-bold text-[11px] truncate flex items-center gap-1">
-                                <span>📌</span> Active for Upcoming
-                              </span>
+                            <div className="w-full mt-1.5 flex items-center gap-1.5">
                               <button
                                 type="button"
-                                onClick={() => {
-                                  clearUpcomingTemplate();
-                                  setActiveUpcoming(null);
-                                }}
-                                className="text-[11px] font-bold text-red-600 dark:text-red-400 hover:underline px-1 py-0.5 rounded cursor-pointer"
+                                onClick={() => handlePreviewSavedTemplate(tmpl)}
+                                className="py-1 px-2 text-xs font-bold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/50 hover:text-blue-700 dark:hover:text-blue-300 flex items-center gap-1 shrink-0 transition-colors cursor-pointer"
+                                title="Preview full template contents"
                               >
-                                Remove
+                                <Eye className="w-3.5 h-3.5" />
+                                <span>View</span>
                               </button>
+                              <div className="flex-1 min-w-0 p-1.5 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 flex items-center justify-between text-xs text-emerald-800 dark:text-emerald-200">
+                                <span className="font-bold text-[11px] truncate flex items-center gap-1">
+                                  <span>📌</span> Active
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    clearUpcomingTemplate();
+                                    setActiveUpcoming(null);
+                                  }}
+                                  className="text-[11px] font-bold text-red-600 dark:text-red-400 hover:underline px-1 py-0.5 rounded cursor-pointer shrink-0"
+                                >
+                                  Remove
+                                </button>
+                              </div>
                             </div>
                           ) : (
                             <div className="w-full mt-1.5 flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handlePreviewSavedTemplate(tmpl)}
+                                className="py-1 px-2 text-xs font-bold text-center rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/50 hover:text-blue-700 dark:hover:text-blue-300 transition-colors flex items-center gap-1 shrink-0 cursor-pointer"
+                                title="View full template contents"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                                <span>View</span>
+                              </button>
                               <button
                                 type="button"
                                 onClick={() => {
@@ -1213,7 +1394,7 @@ const CustomPromptInput: React.FC<{
                                     handleApplyCustomTemplate(tmpl, false);
                                   }
                                 }}
-                                className="flex-1 py-1 px-2.5 text-xs font-bold text-center rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/60 transition-colors"
+                                className="flex-1 py-1 px-2.5 text-xs font-bold text-center rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/60 transition-colors cursor-pointer"
                                 title={selectedSavedTemplateIds.length >= 2 && isSelectedForCombine ? `Use combined ${selectedSavedTemplateIds.length} templates for this report` : "Use this template for current report only"}
                               >
                                 {selectedSavedTemplateIds.length >= 2 && isSelectedForCombine ? `Apply Combined (${selectedSavedTemplateIds.length})` : 'Use Template'}
@@ -1227,7 +1408,7 @@ const CustomPromptInput: React.FC<{
                                     handleApplyCustomTemplate(tmpl, true);
                                   }
                                 }}
-                                className="py-1 px-2 text-xs font-bold text-center rounded-lg border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 transition-colors flex items-center gap-1 shrink-0"
+                                className="py-1 px-2 text-xs font-bold text-center rounded-lg border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 transition-colors flex items-center gap-1 shrink-0 cursor-pointer"
                                 title="Use this template for upcoming reports in Single & Batch dictations"
                               >
                                 <span>📌</span>
@@ -1342,8 +1523,8 @@ const CustomPromptInput: React.FC<{
                     value={templateText}
                     onChange={(e) => setTemplateText(e.target.value)}
                     placeholder="Paste report headings and normal baseline lines here..."
-                    className="w-full p-2 border border-slate-200 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:outline-none min-h-[60px]"
-                    rows={2}
+                    className="w-full p-2.5 border border-slate-200 dark:border-slate-700 rounded-lg text-sm bg-white dark:bg-slate-900 text-slate-900 dark:text-white focus:ring-2 focus:ring-blue-500 focus:outline-none min-h-[110px]"
+                    rows={4}
                   />
                 </div>
 
@@ -1463,7 +1644,7 @@ const CustomPromptInput: React.FC<{
                 <p className="text-xs text-slate-400 dark:text-slate-500 mt-1 mb-4">Choose from our pre-configured radiology report structures.</p>
                 <button 
                   type="button"
-                  onClick={() => setIsModalOpen(true)}
+                  onClick={() => { setPreviewingTemplate(null); setIsModalOpen(true); }}
                   className="text-xs font-bold py-2 px-4 rounded-lg bg-blue-500 text-white hover:bg-blue-600 shadow-sm transition-colors"
                 >
                   Select Built-In Template...
