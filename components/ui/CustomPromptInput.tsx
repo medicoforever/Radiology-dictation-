@@ -14,7 +14,7 @@ import ImageIcon from '../icons/ImageIcon';
 import CloseIcon from '../icons/CloseIcon';
 import TrashIcon from '../icons/TrashIcon';
 import SearchIcon from '../icons/SearchIcon';
-import { saveUserTemplate, getUserTemplates, deleteUserTemplate, UserTemplate, getTemplateDisplayId, allotNextCustomTemplateId } from '../../services/templateStorage';
+import { saveUserTemplate, getUserTemplates, deleteUserTemplate, deleteUploadedPack, deleteAllCustomTemplates, UserTemplate, getTemplateDisplayId, allotNextCustomTemplateId } from '../../services/templateStorage';
 import { parseDocx } from '../../services/docxService';
 import { getTemplateDocxBase64 } from '../../services/builtInTemplates';
 import { getUpcomingTemplate, setUpcomingTemplate, clearUpcomingTemplate, subscribeToUpcomingTemplate, UpcomingTemplateConfig, buildCombinedTemplateBundle, extractTemplateTagIds } from '../../services/upcomingTemplateService';
@@ -186,6 +186,91 @@ const CustomPromptInput: React.FC<{
       });
     } finally {
       setIsExportingPack(false);
+    }
+  };
+
+  const [deletingPackKey, setDeletingPackKey] = useState<string | null>(null);
+
+  const customTemplatesList = useMemo(
+    () => savedTemplates.filter(t => !t.isBuiltIn && !t.id.startsWith('builtin_') && !t.id.startsWith('tpl_')),
+    [savedTemplates]
+  );
+
+  const uploadedPacks = useMemo(() => {
+    const groups = new Map<string, { key: string; name: string; count: number; latestAt: number }>();
+    for (const tpl of customTemplatesList) {
+      const key = tpl.sourcePackId || tpl.sourcePackName;
+      if (!key) continue;
+      const name = tpl.sourcePackName || tpl.sourcePackId || 'Uploaded Pack';
+      const existing = groups.get(key);
+      if (existing) {
+        existing.count += 1;
+        if ((tpl.createdAt || 0) > existing.latestAt) existing.latestAt = tpl.createdAt || 0;
+      } else {
+        groups.set(key, { key, name, count: 1, latestAt: tpl.createdAt || 0 });
+      }
+    }
+    return Array.from(groups.values()).sort((a, b) => b.latestAt - a.latestAt);
+  }, [customTemplatesList]);
+
+  const handleDeleteUploadedPack = async (packKey: string, packName: string, count: number) => {
+    const confirmed = window.confirm(
+      `Delete uploaded pack "${packName}" and all ${count} template${count === 1 ? '' : 's'} imported from it?\n\nYour 300 built-in templates and other custom templates will NOT be affected.`
+    );
+    if (!confirmed) return;
+
+    setDeletingPackKey(packKey);
+    setPackMessage(null);
+    try {
+      const removedIds = new Set(
+        customTemplatesList
+          .filter(t => (t.sourcePackId || t.sourcePackName) === packKey)
+          .map(t => t.id)
+      );
+      const result = await deleteUploadedPack(packKey);
+      setSelectedSavedTemplateIds(prev => prev.filter(id => !removedIds.has(id)));
+      await loadSavedTemplates();
+      setPackMessage({
+        type: 'success',
+        text: `Deleted ${result.deleted} template${result.deleted === 1 ? '' : 's'} from "${packName}" (${result.totalCustom} custom remaining).`,
+      });
+      setTimeout(() => setPackMessage(null), 6000);
+    } catch (err) {
+      setPackMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to delete uploaded pack.',
+      });
+    } finally {
+      setDeletingPackKey(null);
+    }
+  };
+
+  const handleDeleteAllCustom = async () => {
+    if (customTemplatesList.length === 0) return;
+    const confirmed = window.confirm(
+      `Delete ALL ${customTemplatesList.length} custom template${customTemplatesList.length === 1 ? '' : 's'} (including all uploaded packs)?\n\nYour 300 built-in templates will NOT be affected.`
+    );
+    if (!confirmed) return;
+
+    setDeletingPackKey('__all__');
+    setPackMessage(null);
+    try {
+      const removedIds = new Set(customTemplatesList.map(t => t.id));
+      const result = await deleteAllCustomTemplates();
+      setSelectedSavedTemplateIds(prev => prev.filter(id => !removedIds.has(id)));
+      await loadSavedTemplates();
+      setPackMessage({
+        type: 'success',
+        text: `Deleted all ${result.deleted} custom template${result.deleted === 1 ? '' : 's'}. Built-in templates are untouched.`,
+      });
+      setTimeout(() => setPackMessage(null), 6000);
+    } catch (err) {
+      setPackMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to delete custom templates.',
+      });
+    } finally {
+      setDeletingPackKey(null);
     }
   };
 
@@ -1232,18 +1317,76 @@ const CustomPromptInput: React.FC<{
                     <button
                       type="button"
                       onClick={handleExportCustomPack}
-                      disabled={isExportingPack || isImportingPack || savedTemplates.every(t => t.isBuiltIn)}
+                      disabled={isExportingPack || isImportingPack || deletingPackKey !== null || customTemplatesList.length === 0}
                       className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-1 rounded-md bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 transition-colors cursor-pointer"
                       title="Export your custom templates (original .docx + optional AI skills + manifest JSON) as a backup ZIP"
                     >
                       {isExportingPack ? <Spinner className="w-3 h-3 text-blue-600" /> : <span>⬇️</span>}
                       <span>Export Custom (.zip)</span>
                     </button>
+                    {customTemplatesList.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => { void handleDeleteAllCustom(); }}
+                        disabled={isImportingPack || deletingPackKey !== null}
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-1 rounded-md bg-red-50 dark:bg-red-950/40 hover:bg-red-100 dark:hover:bg-red-900/50 disabled:opacity-40 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800/70 transition-colors cursor-pointer"
+                        title="Delete all custom templates at once (your 300 built-in templates are never affected)"
+                      >
+                        {deletingPackKey === '__all__' ? <Spinner className="w-3 h-3 text-red-600" /> : <TrashIcon className="w-3 h-3" />}
+                        <span>Delete All Custom ({customTemplatesList.length})</span>
+                      </button>
+                    )}
                   </div>
                   <span className="text-[10px] text-slate-400 dark:text-slate-500">
                     Private (local &amp; your Drive only)
                   </span>
                 </div>
+
+                {/* Uploaded Packs (.zip / .json) — 1-click delete of every template imported from a pack */}
+                {uploadedPacks.length > 0 && (
+                  <div className="px-2.5 py-2 rounded-lg bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200/80 dark:border-amber-800/60 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-amber-900 dark:text-amber-300">
+                        Uploaded Packs ({uploadedPacks.length})
+                      </span>
+                      <span className="text-[10px] text-amber-700/80 dark:text-amber-400/80">
+                        Delete removes all templates from that pack
+                      </span>
+                    </div>
+                    <div className="space-y-1">
+                      {uploadedPacks.map(pack => (
+                        <div
+                          key={pack.key}
+                          className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-md bg-white/90 dark:bg-slate-900/80 border border-amber-200/70 dark:border-amber-800/50 text-[11px]"
+                        >
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="shrink-0">📦</span>
+                            <span className="font-semibold text-slate-800 dark:text-slate-100 truncate" title={pack.name}>
+                              {pack.name}
+                            </span>
+                            <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-200 font-bold shrink-0">
+                              {pack.count}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => { void handleDeleteUploadedPack(pack.key, pack.name, pack.count); }}
+                            disabled={deletingPackKey !== null || isImportingPack}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-[10px] font-bold transition-colors cursor-pointer shrink-0"
+                            title={`Delete all ${pack.count} templates imported from ${pack.name}`}
+                          >
+                            {deletingPackKey === pack.key ? (
+                              <Spinner className="w-2.5 h-2.5 text-white" />
+                            ) : (
+                              <TrashIcon className="w-2.5 h-2.5" />
+                            )}
+                            <span>{deletingPackKey === pack.key ? 'Deleting...' : 'Delete Pack'}</span>
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 {/* Pack status message */}
                 {packMessage && (
