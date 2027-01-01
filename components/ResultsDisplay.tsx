@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import ChatInterface from './ChatInterface';
 import { useAudioRecorder } from '../hooks/useAudioRecorder';
-import { continueAudioDictation, modifyFindingWithAudio, modifyReportWithAudio, runComplexImpressionGeneration, transcribeAudioForPrompt, detectAndExtractTemplate, mergeDictatedFindingsWithTemplate, suggestTemplatesWithDecision2, RankedTemplateSuggestion, RoutingProgressUpdate, FlexProgressUpdate } from '../services/geminiService';
+import { continueAudioDictation, modifyFindingWithAudio, modifyReportWithAudio, runComplexImpressionGeneration, transcribeAudioForPrompt, detectAndExtractTemplate, mergeDictatedFindingsWithTemplate, suggestTemplatesWithDecision2, RankedTemplateSuggestion, TemplateSuggestionScope, RoutingProgressUpdate, FlexProgressUpdate } from '../services/geminiService';
 import {
   clearModelTemporarilyUnavailable,
   ApiKeyTierMode,
@@ -813,13 +813,52 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
   const [isMergingTemplate, setIsMergingTemplate] = useState<boolean>(false);
   const [mergingTemplateName, setMergingTemplateName] = useState<string | null>(null);
   // Smart Ranked Template Suggester (`gemini-decision-2`, clickable only, never auto-overwrites)
+  // Supports independent per-patient suggestions when multiple patients are dictated in one session.
   const [templateSuggestions, setTemplateSuggestions] = useState<RankedTemplateSuggestion[]>([]);
   const [isSuggestingTemplates, setIsSuggestingTemplates] = useState<boolean>(false);
+  const [suggestionsByPatientIndex, setSuggestionsByPatientIndex] = useState<Record<number, RankedTemplateSuggestion[]>>({});
+  const [isSuggestingByPatientIndex, setIsSuggestingByPatientIndex] = useState<Record<number, boolean>>({});
   const [dismissedSuggestionKey, setDismissedSuggestionKey] = useState<string>('');
+  const [dismissedPatientKeys, setDismissedPatientKeys] = useState<Record<number, string>>({});
+  const [mergeTargetPatientIndex, setMergeTargetPatientIndex] = useState<number | null>(null);
+  const [templateSuggestionScope, setTemplateSuggestionScope] = useState<TemplateSuggestionScope>(() => {
+    try {
+      const saved = typeof window !== 'undefined' ? window.localStorage.getItem('raddoc_template_suggestion_scope') : null;
+      if (saved === 'custom_only' || saved === 'builtin_only' || saved === 'both') return saved;
+    } catch {}
+    return 'both';
+  });
+  const handleChangeSuggestionScope = useCallback((next: TemplateSuggestionScope) => {
+    setTemplateSuggestionScope(next);
+    setDismissedSuggestionKey('');
+    setDismissedPatientKeys({});
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem('raddoc_template_suggestion_scope', next);
+      }
+    } catch {}
+  }, []);
+  const perPatientSuggestionCacheRef = useRef<Map<string, RankedTemplateSuggestion[]>>(new Map());
+
+  const makeFindingsSuggestionKey = (list: string[]): string => {
+    if (!list || list.length === 0) return '';
+    return `${list.length}:${list.slice(0, 6).join('|').slice(0, 400)}`;
+  };
+
+  const patientSuggestionKeys = useMemo(
+    () => patientSegments.map((seg) => makeFindingsSuggestionKey(seg.findings)),
+    [patientSegments]
+  );
+
   const suggestionKey = useMemo(() => {
-    if (!findings || findings.length === 0) return '';
-    return `${findings.length}:${findings.slice(0, 6).join('|').slice(0, 400)}`;
-  }, [findings]);
+    if (hasMultiplePatients) {
+      if (activePatientTabIndex !== null && patientSuggestionKeys[activePatientTabIndex]) {
+        return `${templateSuggestionScope}:p${activePatientTabIndex}:${patientSuggestionKeys[activePatientTabIndex]}`;
+      }
+      return `${templateSuggestionScope}:multi:${patientSuggestionKeys.join('||')}`;
+    }
+    return `${templateSuggestionScope}:${makeFindingsSuggestionKey(findings)}`;
+  }, [hasMultiplePatients, activePatientTabIndex, patientSuggestionKeys, findings, templateSuggestionScope]);
 
   useEffect(() => {
     if (
@@ -827,9 +866,100 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
       isTemplateMergeMode ||
       isMergingTemplate ||
       !suggestionKey ||
-      dismissedSuggestionKey === suggestionKey ||
       isUpiGatewayActive()
     ) {
+      setTemplateSuggestions([]);
+      setIsSuggestingTemplates(false);
+      setSuggestionsByPatientIndex({});
+      setIsSuggestingByPatientIndex({});
+      return;
+    }
+
+    const ctrl = new AbortController();
+
+    if (hasMultiplePatients) {
+      // Evaluate each patient independently so Patient 1 (e.g. CT Brain) and Patient 2 (e.g. X-Ray Chest)
+      // each receive their own accurate ranked template suggestions.
+      const timer = setTimeout(() => {
+        const nextLoading: Record<number, boolean> = {};
+        const nextSuggestions: Record<number, RankedTemplateSuggestion[]> = {};
+
+        patientSegments.forEach((seg, idx) => {
+          const segKey = patientSuggestionKeys[idx];
+          const cacheKey = `${templateSuggestionScope}::${segKey}`;
+          const segTextLen = seg.findings.join(' ').trim().length;
+          if (!segKey || segTextLen < 20 || dismissedPatientKeys[idx] === segKey) {
+            nextSuggestions[idx] = [];
+            nextLoading[idx] = false;
+            return;
+          }
+          const cached = perPatientSuggestionCacheRef.current.get(cacheKey);
+          if (cached) {
+            nextSuggestions[idx] = cached;
+            nextLoading[idx] = false;
+            return;
+          }
+          nextLoading[idx] = true;
+        });
+
+        if (!ctrl.signal.aborted) {
+          setSuggestionsByPatientIndex((prev) => ({ ...prev, ...nextSuggestions }));
+          setIsSuggestingByPatientIndex(nextLoading);
+          const activeList =
+            activePatientTabIndex !== null ? nextSuggestions[activePatientTabIndex] || [] : [];
+          setTemplateSuggestions(activeList);
+          setIsSuggestingTemplates(
+            activePatientTabIndex !== null ? Boolean(nextLoading[activePatientTabIndex]) : Object.values(nextLoading).some(Boolean)
+          );
+        }
+
+        patientSegments.forEach((seg, idx) => {
+          if (!nextLoading[idx]) return;
+          const segKey = patientSuggestionKeys[idx];
+          const cacheKey = `${templateSuggestionScope}::${segKey}`;
+          suggestTemplatesWithDecision2(seg.findings, {
+            scope: templateSuggestionScope,
+            maxSuggestions: 4,
+            abortSignal: ctrl.signal,
+          })
+            .then((ranked) => {
+              if (ctrl.signal.aborted) return;
+              perPatientSuggestionCacheRef.current.set(cacheKey, ranked);
+              setSuggestionsByPatientIndex((prev) => ({ ...prev, [idx]: ranked }));
+              if (activePatientTabIndex === idx) {
+                setTemplateSuggestions(ranked);
+              }
+            })
+            .catch(() => {
+              if (ctrl.signal.aborted) return;
+              setSuggestionsByPatientIndex((prev) => ({ ...prev, [idx]: [] }));
+              if (activePatientTabIndex === idx) {
+                setTemplateSuggestions([]);
+              }
+            })
+            .finally(() => {
+              if (ctrl.signal.aborted) return;
+              setIsSuggestingByPatientIndex((prev) => {
+                const updated = { ...prev, [idx]: false };
+                if (activePatientTabIndex === idx) {
+                  setIsSuggestingTemplates(false);
+                } else if (activePatientTabIndex === null) {
+                  setIsSuggestingTemplates(Object.values(updated).some(Boolean));
+                }
+                return updated;
+              });
+            });
+        });
+      }, 450);
+
+      return () => {
+        clearTimeout(timer);
+        ctrl.abort();
+      };
+    }
+
+    // Single-patient path
+    if (dismissedSuggestionKey === suggestionKey) {
       setTemplateSuggestions([]);
       setIsSuggestingTemplates(false);
       return;
@@ -841,16 +971,17 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
       return;
     }
 
-    const ctrl = new AbortController();
     const timer = setTimeout(() => {
       setIsSuggestingTemplates(true);
       suggestTemplatesWithDecision2(findings, {
+        scope: templateSuggestionScope,
         maxSuggestions: 4,
         abortSignal: ctrl.signal,
       })
         .then((ranked) => {
           if (!ctrl.signal.aborted) {
             setTemplateSuggestions(ranked);
+            setSuggestionsByPatientIndex({});
           }
         })
         .catch(() => {
@@ -869,7 +1000,18 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
       clearTimeout(timer);
       ctrl.abort();
     };
-  }, [isLive, isTemplateMergeMode, isMergingTemplate, suggestionKey, dismissedSuggestionKey]);
+  }, [
+    isLive,
+    isTemplateMergeMode,
+    isMergingTemplate,
+    hasMultiplePatients,
+    activePatientTabIndex,
+    suggestionKey,
+    dismissedSuggestionKey,
+    dismissedPatientKeys,
+    patientSuggestionKeys,
+    templateSuggestionScope,
+  ]);
   const [mergeRoutingState, setMergeRoutingState] = useState<RoutingProgressUpdate | null>(null);
   const [modificationRoutingState, setModificationRoutingState] = useState<RoutingProgressUpdate | null>(null);
   const [continuationRoutingState, setContinuationRoutingState] = useState<RoutingProgressUpdate | null>(null);
@@ -886,9 +1028,30 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
   const continuationSwitchCtrlRef = useRef<AbortController | null>(null);
   const rowSwitchCtrlRef = useRef<AbortController | null>(null);
 
-  const handleSelectTemplateToMerge = async (template: ReportTemplate | ReportTemplate[]) => {
+  const handleSelectTemplateToMerge = async (
+    template: ReportTemplate | ReportTemplate[],
+    explicitPatientIdx?: number | null
+  ) => {
+    const resolvedTargetIdx =
+      explicitPatientIdx !== undefined
+        ? explicitPatientIdx
+        : mergeTargetPatientIndex !== null
+          ? mergeTargetPatientIndex
+          : hasMultiplePatients && activePatientTabIndex !== null
+            ? activePatientTabIndex
+            : null;
+    const isScopedToPatient =
+      hasMultiplePatients &&
+      resolvedTargetIdx !== null &&
+      resolvedTargetIdx >= 0 &&
+      resolvedTargetIdx < patientSegments.length;
+    const sourceFindings = isScopedToPatient
+      ? patientSegments[resolvedTargetIdx].findings
+      : findings;
+
     setIsTemplateModalOpen(false);
     setPreviewTemplateTarget(null);
+    setMergeTargetPatientIndex(null);
     setIsMergingTemplate(true);
     setMergeFlexProgress(null);
     const switchCtrl = new AbortController();
@@ -903,24 +1066,28 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
     const templates = Array.isArray(template) ? template : [template];
     const bundle = await buildCombinedTemplateBundle(templates);
     const templateName = bundle.name;
-    setMergingTemplateName(templateName);
+    setMergingTemplateName(
+      isScopedToPatient
+        ? `${templateName} (${patientSegments[resolvedTargetIdx].label})`
+        : templateName
+    );
 
     const combinedImgs = mergeTemplateImages(customImages, bundle.images);
 
-    if (onCustomDocxChange) {
+    if (!isScopedToPatient && onCustomDocxChange) {
       onCustomDocxChange(bundle.docxData);
     }
-    if (onCustomImagesChange && bundle.images.length > 0) {
+    if (!isScopedToPatient && onCustomImagesChange && bundle.images.length > 0) {
       onCustomImagesChange(combinedImgs);
     }
     setShowRtfEditor(true);
 
     try {
       const merged = await mergeDictatedFindingsWithTemplate(
-        findings,
+        sourceFindings,
         templates,
         selectedModel,
-        audioBlob,
+        isScopedToPatient ? null : audioBlob,
         bundle.promptText,
         bundle.docxData,
         undefined,
@@ -939,9 +1106,19 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
       if (merged.winningModel && merged.winningModel !== selectedModel) {
         onAutoSyncModel?.(merged.winningModel, selectedModel);
       }
-      onAllFindingsUpdate(merged);
+      if (isScopedToPatient) {
+        const updatedSegments = patientSegments.map((seg, idx) =>
+          idx === resolvedTargetIdx
+            ? { ...seg, findings: merged, templateName }
+            : seg
+        );
+        onAllFindingsUpdate(joinMultiPatientFindings(updatedSegments));
+        showNotification(`Merged ${patientSegments[resolvedTargetIdx].label} with ${templateName}!`);
+      } else {
+        onAllFindingsUpdate(merged);
+        showNotification(`Merged with ${templateName}!`);
+      }
       setShowRtfEditor(true);
-      showNotification(`Merged with ${templateName}!`);
     } catch (err) {
       console.error("Failed to merge dictated findings with template:", err);
       showNotification(`Merge failed: ${err instanceof Error ? err.message : 'Unknown error'}`);
@@ -2689,6 +2866,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
         onClose={() => {
           setIsTemplateModalOpen(false);
           setPreviewTemplateTarget(null);
+          setMergeTargetPatientIndex(null);
         }}
         templates={REPORT_TEMPLATES}
         onSelectTemplate={handleSelectTemplateToMerge}
@@ -2894,24 +3072,69 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
           </div>
 
           {/* Smart Ranked Template Suggester (`gemini-decision-2`, preview first before merging — never auto-overwrites) */}
-          {!isLive && !isTemplateMergeMode && !isMergingTemplate && dismissedSuggestionKey !== suggestionKey && (isSuggestingTemplates || templateSuggestions.length > 0) && (
+          {!isLive && !isTemplateMergeMode && !isMergingTemplate && (!hasMultiplePatients || activePatientTabIndex !== null) && (hasMultiplePatients && activePatientTabIndex !== null ? dismissedPatientKeys[activePatientTabIndex] !== patientSuggestionKeys[activePatientTabIndex] : dismissedSuggestionKey !== suggestionKey) && (isSuggestingTemplates || templateSuggestions.length > 0 || templateSuggestionScope === 'custom_only') && (
             <div className="mt-2.5 px-2.5 py-2.5 rounded-xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-xs">
-              <div className="flex items-center justify-between gap-2 mb-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                 <span className="font-bold text-emerald-800 dark:text-emerald-300">
-                  Suggested templates <span className="font-normal text-emerald-700/80 dark:text-emerald-400/80 hidden sm:inline">— tap to preview before adding</span>
+                  Suggested templates
+                  {hasMultiplePatients && activePatientTabIndex !== null && patientSegments[activePatientTabIndex]
+                    ? ` for ${patientSegments[activePatientTabIndex].label}`
+                    : ''}{' '}
+                  <span className="font-normal text-emerald-700/80 dark:text-emerald-400/80 hidden sm:inline">— tap to preview before adding</span>
                 </span>
-                <button
-                  type="button"
-                  onClick={() => setDismissedSuggestionKey(suggestionKey)}
-                  className="px-2 py-1 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 font-bold cursor-pointer rounded-md hover:bg-emerald-100/60 dark:hover:bg-emerald-900/40"
-                  aria-label="Dismiss template suggestions"
-                  title="Dismiss suggestions"
-                >
-                  ×
-                </button>
+                <div className="flex items-center gap-1.5 ml-auto">
+                  <div
+                    className="inline-flex items-center bg-white/90 dark:bg-slate-900 p-0.5 rounded-lg border border-emerald-200 dark:border-emerald-800 text-[10px]"
+                    role="group"
+                    aria-label="Template suggestion source"
+                  >
+                    {([
+                      { id: 'both', label: 'Both' },
+                      { id: 'custom_only', label: 'Custom' },
+                      { id: 'builtin_only', label: 'Built-in' },
+                    ] as const).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => handleChangeSuggestionScope(opt.id)}
+                        className={`px-2 py-0.5 rounded-md font-bold transition-colors cursor-pointer ${
+                          templateSuggestionScope === opt.id
+                            ? opt.id === 'custom_only'
+                              ? 'bg-purple-600 text-white shadow-2xs'
+                              : opt.id === 'builtin_only'
+                                ? 'bg-blue-600 text-white shadow-2xs'
+                                : 'bg-emerald-600 text-white shadow-2xs'
+                            : 'text-slate-600 dark:text-slate-300 hover:bg-emerald-50 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (hasMultiplePatients && activePatientTabIndex !== null) {
+                        const k = patientSuggestionKeys[activePatientTabIndex];
+                        setDismissedPatientKeys((prev) => ({ ...prev, [activePatientTabIndex]: k }));
+                      } else {
+                        setDismissedSuggestionKey(suggestionKey);
+                      }
+                    }}
+                    className="px-2 py-1 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 font-bold cursor-pointer rounded-md hover:bg-emerald-100/60 dark:hover:bg-emerald-900/40"
+                    aria-label="Dismiss template suggestions"
+                    title="Dismiss suggestions"
+                  >
+                    ×
+                  </button>
+                </div>
               </div>
               {isSuggestingTemplates && templateSuggestions.length === 0 ? (
                 <span className="text-emerald-700/80 dark:text-emerald-400/80 italic">Ranking matching templates...</span>
+              ) : templateSuggestions.length === 0 ? (
+                <span className="text-[11px] text-slate-600 dark:text-slate-400 italic">
+                  No custom templates matched — upload templates in <strong>Templates → My Uploads</strong> or switch to <strong>Both</strong>.
+                </span>
               ) : (
                 <div className="grid grid-cols-1 sm:flex sm:flex-wrap items-stretch sm:items-center gap-1.5">
                   {templateSuggestions.map((item) => (
@@ -2922,6 +3145,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                       <button
                         type="button"
                         onClick={() => {
+                          setMergeTargetPatientIndex(hasMultiplePatients ? activePatientTabIndex : null);
                           setPreviewTemplateTarget(item.templateObj);
                           setIsTemplateModalOpen(true);
                         }}
@@ -2930,10 +3154,14 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                       >
                         <Eye className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                         <span className="font-extrabold text-emerald-700 dark:text-emerald-300 shrink-0">#{item.rank}</span>
-                        <span className="truncate max-w-[200px] sm:max-w-[240px]">{item.name}</span>
-                        {item.isCustom && (
-                          <span className="px-1 rounded bg-purple-100 dark:bg-purple-900/50 text-purple-700 dark:text-purple-200 text-[9px] font-bold shrink-0">
+                        <span className="truncate max-w-[180px] sm:max-w-[230px]">{item.name}</span>
+                        {item.isCustom ? (
+                          <span className="px-1.5 py-0.5 rounded bg-purple-100 dark:bg-purple-900/60 text-purple-700 dark:text-purple-200 text-[9px] font-bold shrink-0">
                             Custom
+                          </span>
+                        ) : (
+                          <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-200 text-[9px] font-bold shrink-0">
+                            Built-in
                           </span>
                         )}
                         <span className="text-[11px] text-slate-500 dark:text-slate-400 font-semibold shrink-0 ml-auto sm:ml-0">
@@ -2942,9 +3170,9 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={() => handleSelectTemplateToMerge(item.templateObj)}
+                        onClick={() => handleSelectTemplateToMerge(item.templateObj, hasMultiplePatients ? activePatientTabIndex : null)}
                         className="px-2.5 py-2 sm:py-1 border-l border-emerald-200 dark:border-emerald-700/80 bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold transition-colors cursor-pointer shrink-0 flex items-center justify-center min-h-[38px] sm:min-h-0 touch-manipulation"
-                        title={`Directly merge ${item.name} with this dictation`}
+                        title={`Directly merge ${item.name} with ${hasMultiplePatients && activePatientTabIndex !== null && patientSegments[activePatientTabIndex] ? patientSegments[activePatientTabIndex].label : 'this dictation'}`}
                         aria-label={`Add ${item.name}`}
                       >
                         + Add
@@ -3192,6 +3420,80 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                         {previewText}
                       </p>
                     )}
+                    {!isLive && !isTemplateMergeMode && !isMergingTemplate && activePatientTabIndex === null && (() => {
+                      const segKey = patientSuggestionKeys[idx];
+                      if (!segKey || dismissedPatientKeys[idx] === segKey) return null;
+                      const ptSugs = suggestionsByPatientIndex[idx] || [];
+                      const ptLoading = Boolean(isSuggestingByPatientIndex[idx]);
+                      if (!ptLoading && ptSugs.length === 0 && templateSuggestionScope !== 'custom_only') return null;
+                      return (
+                        <div className="mt-2 p-2 rounded-lg border border-emerald-200/80 dark:border-emerald-800/60 bg-emerald-50/70 dark:bg-emerald-950/30">
+                          <div className="flex items-center justify-between gap-2 mb-1">
+                            <span className="text-[10px] font-bold text-emerald-800 dark:text-emerald-300">
+                              Suggested templates for {seg.label}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setDismissedPatientKeys((prev) => ({ ...prev, [idx]: segKey }))}
+                              className="text-[11px] font-bold text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 px-1 cursor-pointer"
+                              aria-label={`Dismiss suggestions for ${seg.label}`}
+                            >
+                              ×
+                            </button>
+                          </div>
+                          {ptLoading && ptSugs.length === 0 ? (
+                            <span className="text-[10px] italic text-emerald-700/80 dark:text-emerald-400/80">
+                              Ranking templates for {seg.label}...
+                            </span>
+                          ) : ptSugs.length === 0 ? (
+                            <span className="text-[10px] italic text-slate-600 dark:text-slate-400">
+                              No custom templates matched — switch to <strong>Both</strong> or upload in My Uploads.
+                            </span>
+                          ) : (
+                            <div className="flex flex-wrap gap-1">
+                              {ptSugs.slice(0, 3).map((item) => (
+                                <div
+                                  key={`${idx}-${item.rank}-${item.id}`}
+                                  className="inline-flex items-stretch rounded-lg bg-white dark:bg-slate-800 border border-emerald-300 dark:border-emerald-700 overflow-hidden max-w-full text-[10px]"
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setMergeTargetPatientIndex(idx);
+                                      setPreviewTemplateTarget(item.templateObj);
+                                      setIsTemplateModalOpen(true);
+                                    }}
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 text-slate-800 dark:text-slate-100 hover:bg-emerald-50 dark:hover:bg-emerald-900/40 cursor-pointer min-w-0"
+                                    title={`Preview ${item.isCustom ? 'custom' : 'built-in'} template ${item.name} for ${seg.label}`}
+                                  >
+                                    <span className="font-extrabold text-emerald-700 dark:text-emerald-300 shrink-0">#{item.rank}</span>
+                                    <span className="truncate max-w-[140px]">{item.name}</span>
+                                    {item.isCustom ? (
+                                      <span className="px-1 rounded bg-purple-100 dark:bg-purple-900/60 text-purple-700 dark:text-purple-200 text-[8px] font-bold shrink-0">
+                                        Custom
+                                      </span>
+                                    ) : (
+                                      <span className="px-1 rounded bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-200 text-[8px] font-bold shrink-0">
+                                        Built-in
+                                      </span>
+                                    )}
+                                    <span className="text-slate-400 font-semibold shrink-0">{Math.round(item.probability * 100)}%</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSelectTemplateToMerge(item.templateObj, idx)}
+                                    className="px-1.5 py-0.5 border-l border-emerald-200 dark:border-emerald-700 bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer shrink-0"
+                                    title={`Merge ${item.name} into ${seg.label} only`}
+                                  >
+                                    + Add
+                                  </button>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-slate-100 dark:border-slate-800">
                     <button

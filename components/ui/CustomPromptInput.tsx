@@ -18,6 +18,13 @@ import { saveUserTemplate, getUserTemplates, deleteUserTemplate, UserTemplate, g
 import { parseDocx } from '../../services/docxService';
 import { getTemplateDocxBase64 } from '../../services/builtInTemplates';
 import { getUpcomingTemplate, setUpcomingTemplate, clearUpcomingTemplate, subscribeToUpcomingTemplate, UpcomingTemplateConfig, buildCombinedTemplateBundle, extractTemplateTagIds } from '../../services/upcomingTemplateService';
+import {
+  inspectTemplatePack,
+  importTemplatePack,
+  exportCustomTemplatesAsZip,
+  inferTemplateModality,
+  InspectedTemplatePack,
+} from '../../services/templatePackService';
 
 export interface DocxTemplateData {
   name: string;
@@ -85,6 +92,102 @@ const CustomPromptInput: React.FC<{
   const [selectedSavedTemplateIds, setSelectedSavedTemplateIds] = useState<string[]>([]);
   const templateFileInputRef = useRef<HTMLInputElement>(null);
   const templateDocxInputRef = useRef<HTMLInputElement>(null);
+  const templatePackInputRef = useRef<HTMLInputElement>(null);
+
+  // Universal .zip / .json template pack import/export states
+  const [inspectedPack, setInspectedPack] = useState<InspectedTemplatePack | null>(null);
+  const [selectedPackSourceId, setSelectedPackSourceId] = useState('');
+  const [packIncludeSkills, setPackIncludeSkills] = useState(true);
+  const [packDuplicateMode, setPackDuplicateMode] = useState<'skip' | 'overwrite'>('skip');
+  const [isInspectingPack, setIsInspectingPack] = useState(false);
+  const [isImportingPack, setIsImportingPack] = useState(false);
+  const [isExportingPack, setIsExportingPack] = useState(false);
+  const [packProgress, setPackProgress] = useState<{ done: number; total: number; label: string } | null>(null);
+  const [packMessage, setPackMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  const handleTemplatePackSelect = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (event.target) event.target.value = '';
+    if (!file) return;
+    setPackMessage(null);
+    setIsInspectingPack(true);
+    try {
+      const pack = await inspectTemplatePack(file);
+      setInspectedPack(pack);
+      setSelectedPackSourceId(pack.defaultSourceId);
+      const defaultSource = pack.sources.find(s => s.id === pack.defaultSourceId) || pack.sources[0];
+      setPackIncludeSkills(Boolean(defaultSource && defaultSource.withSkillsCount > 0));
+      setActiveTab('saved');
+    } catch (err) {
+      setInspectedPack(null);
+      setPackMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to read template pack file.',
+      });
+    } finally {
+      setIsInspectingPack(false);
+    }
+  };
+
+  const handleConfirmPackImport = async () => {
+    if (!inspectedPack) return;
+    setIsImportingPack(true);
+    setPackMessage(null);
+    setPackProgress({ done: 0, total: 1, label: 'Starting import...' });
+    try {
+      const result = await importTemplatePack(inspectedPack, {
+        sourceId: selectedPackSourceId || inspectedPack.defaultSourceId,
+        includeSkills: packIncludeSkills,
+        duplicateMode: packDuplicateMode,
+        onProgress: (done, total, currentName) => {
+          setPackProgress({ done, total, label: currentName });
+        },
+      });
+      await loadSavedTemplates();
+      setInspectedPack(null);
+      setPackMessage({
+        type: 'success',
+        text: `Imported ${result.added} new, ${result.updated} updated, ${result.skipped} skipped (${result.totalCustom} custom total).`,
+      });
+      setTimeout(() => setPackMessage(null), 6000);
+    } catch (err) {
+      setPackMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to import template pack.',
+      });
+    } finally {
+      setIsImportingPack(false);
+      setPackProgress(null);
+    }
+  };
+
+  const handleExportCustomPack = async () => {
+    setIsExportingPack(true);
+    setPackMessage(null);
+    try {
+      const { blob, count, fileName } = await exportCustomTemplatesAsZip();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      setPackMessage({
+        type: 'success',
+        text: `Exported ${count} custom template${count === 1 ? '' : 's'} to ${fileName}.`,
+      });
+      setTimeout(() => setPackMessage(null), 5000);
+    } catch (err) {
+      setPackMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to export custom templates.',
+      });
+    } finally {
+      setIsExportingPack(false);
+    }
+  };
 
   const toggleSavedTemplateSelection = (tmplId: string) => {
     setSelectedSavedTemplateIds(prev => {
@@ -487,6 +590,9 @@ const CustomPromptInput: React.FC<{
         : allotNextCustomTemplateId(savedTemplates);
       const cleanedText = templateText.trim() || (templateDocx?.extractedText || '');
       const cleanedSkill = templateSkillPrompt.trim() || undefined;
+      const inferredModality =
+        existing?.modality ||
+        inferTemplateModality(templateDocx?.name || templateName.trim(), cleanedText);
       await saveUserTemplate({
         id: allotted.id,
         templateId: allotted.templateId,
@@ -497,6 +603,8 @@ const CustomPromptInput: React.FC<{
         skillPrompt: cleanedSkill,
         images: templateImages,
         docxFile: templateDocx || undefined,
+        modality: inferredModality,
+        category: existing?.category || inferredModality,
       });
 
       setTemplateSaveSuccess(true);
@@ -1101,6 +1209,186 @@ const CustomPromptInput: React.FC<{
                   </div>
                 </div>
 
+                {/* Universal Template Pack Import / Export Bar (.zip / .json) */}
+                <div className="flex flex-wrap items-center gap-2 justify-between px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/80 dark:border-slate-700/70">
+                  <input
+                    type="file"
+                    ref={templatePackInputRef}
+                    onChange={handleTemplatePackSelect}
+                    className="hidden"
+                    accept=".zip,.json,application/zip,application/x-zip-compressed,application/json"
+                  />
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => templatePackInputRef.current?.click()}
+                      disabled={isInspectingPack || isImportingPack}
+                      className="inline-flex items-center gap-1.5 text-[11px] font-bold px-2.5 py-1 rounded-md bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white shadow-xs transition-colors cursor-pointer"
+                      title="Upload a .zip of .docx files (with or without matching *_skill.txt files) or a .json template pack — saved privately to your browser & Google Drive"
+                    >
+                      {isInspectingPack ? <Spinner className="w-3 h-3 text-white" /> : <span>📦</span>}
+                      <span>{isInspectingPack ? 'Reading Pack...' : 'Import Pack (.zip / .json)'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleExportCustomPack}
+                      disabled={isExportingPack || isImportingPack || savedTemplates.every(t => t.isBuiltIn)}
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-1 rounded-md bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 transition-colors cursor-pointer"
+                      title="Export your custom templates (original .docx + optional AI skills + manifest JSON) as a backup ZIP"
+                    >
+                      {isExportingPack ? <Spinner className="w-3 h-3 text-blue-600" /> : <span>⬇️</span>}
+                      <span>Export Custom (.zip)</span>
+                    </button>
+                  </div>
+                  <span className="text-[10px] text-slate-400 dark:text-slate-500">
+                    Private (local &amp; your Drive only)
+                  </span>
+                </div>
+
+                {/* Pack status message */}
+                {packMessage && (
+                  <div
+                    className={`p-2 rounded-lg text-[11px] font-semibold border flex items-center justify-between gap-2 ${
+                      packMessage.type === 'success'
+                        ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                        : 'bg-red-50 dark:bg-red-950/50 border-red-200 dark:border-red-800 text-red-700 dark:text-red-300'
+                    }`}
+                  >
+                    <span>{packMessage.text}</span>
+                    <button
+                      type="button"
+                      onClick={() => setPackMessage(null)}
+                      className="text-current opacity-70 hover:opacity-100 font-bold cursor-pointer shrink-0"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                )}
+
+                {/* Pack preview & options card */}
+                {inspectedPack && (() => {
+                  const activeSource =
+                    inspectedPack.sources.find(s => s.id === selectedPackSourceId) ||
+                    inspectedPack.sources[0];
+                  return (
+                    <div className="p-3 bg-indigo-50/90 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 rounded-xl flex flex-col gap-2.5 shadow-xs">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <h5 className="text-xs font-bold text-indigo-950 dark:text-indigo-100 truncate">
+                            📦 Ready to import: {inspectedPack.fileName}
+                          </h5>
+                          <p className="text-[10px] text-indigo-700 dark:text-indigo-300">
+                            {activeSource.count} templates selected
+                            {activeSource.withSkillsCount > 0
+                              ? ` • ${activeSource.withSkillsCount} with optional AI skill rules`
+                              : ' • no skill files detected (normal templates only)'}
+                          </p>
+                        </div>
+                        {!isImportingPack && (
+                          <button
+                            type="button"
+                            onClick={() => setInspectedPack(null)}
+                            className="text-[11px] font-bold text-slate-500 hover:text-red-600 cursor-pointer shrink-0"
+                          >
+                            Cancel
+                          </button>
+                        )}
+                      </div>
+
+                      {inspectedPack.sources.length > 1 && (
+                        <div>
+                          <label className="block text-[10px] font-bold uppercase tracking-wider text-indigo-800 dark:text-indigo-300 mb-1">
+                            Choose Pack / Folder Inside ZIP
+                          </label>
+                          <select
+                            value={selectedPackSourceId}
+                            onChange={(e) => {
+                              const nextId = e.target.value;
+                              setSelectedPackSourceId(nextId);
+                              const nextSrc = inspectedPack.sources.find(s => s.id === nextId);
+                              if (nextSrc) {
+                                setPackIncludeSkills(nextSrc.withSkillsCount > 0);
+                              }
+                            }}
+                            disabled={isImportingPack}
+                            className="w-full text-xs p-1.5 rounded-md border border-indigo-200 dark:border-indigo-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                          >
+                            {inspectedPack.sources.map(src => (
+                              <option key={src.id} value={src.id}>
+                                {src.label}
+                                {src.withSkillsCount > 0 ? ` — ${src.withSkillsCount} skills` : ''}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <label className={`inline-flex items-center gap-1.5 font-medium ${activeSource.withSkillsCount > 0 ? 'text-slate-800 dark:text-slate-200 cursor-pointer' : 'text-slate-400 cursor-not-allowed'}`}>
+                          <input
+                            type="checkbox"
+                            checked={packIncludeSkills && activeSource.withSkillsCount > 0}
+                            disabled={isImportingPack || activeSource.withSkillsCount === 0}
+                            onChange={(e) => setPackIncludeSkills(e.target.checked)}
+                            className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                          />
+                          <span>Include matching AI skills (optional)</span>
+                        </label>
+
+                        <div className="inline-flex items-center gap-1 bg-white dark:bg-slate-900 p-0.5 rounded-md border border-indigo-200 dark:border-indigo-800 text-[10px]">
+                          <button
+                            type="button"
+                            disabled={isImportingPack}
+                            onClick={() => setPackDuplicateMode('skip')}
+                            className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${packDuplicateMode === 'skip' ? 'bg-indigo-600 text-white' : 'text-slate-600 dark:text-slate-400'}`}
+                          >
+                            Skip Existing
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isImportingPack}
+                            onClick={() => setPackDuplicateMode('overwrite')}
+                            className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${packDuplicateMode === 'overwrite' ? 'bg-indigo-600 text-white' : 'text-slate-600 dark:text-slate-400'}`}
+                          >
+                            Overwrite
+                          </button>
+                        </div>
+                      </div>
+
+                      {packProgress && (
+                        <div className="flex flex-col gap-1">
+                          <div className="flex items-center justify-between text-[10px] text-indigo-800 dark:text-indigo-200 font-semibold">
+                            <span className="truncate max-w-[75%]">Importing: {packProgress.label}</span>
+                            <span>{packProgress.done} / {packProgress.total}</span>
+                          </div>
+                          <div className="w-full h-1.5 rounded-full bg-indigo-200 dark:bg-indigo-900 overflow-hidden">
+                            <div
+                              className="h-full bg-indigo-600 transition-all duration-150"
+                              style={{ width: `${Math.min(100, Math.round((packProgress.done / Math.max(1, packProgress.total)) * 100))}%` }}
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={handleConfirmPackImport}
+                        disabled={isImportingPack}
+                        className="w-full py-1.5 px-3 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-bold rounded-lg shadow-xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                      >
+                        {isImportingPack ? (
+                          <>
+                            <Spinner className="w-3.5 h-3.5 text-white" />
+                            <span>Saving to Browser &amp; Syncing to Drive...</span>
+                          </>
+                        ) : (
+                          <span>✓ Import {activeSource.count} Templates</span>
+                        )}
+                      </button>
+                    </div>
+                  );
+                })()}
+
                 {/* Combined Selection Bar for My Templates */}
                 {selectedSavedTemplateIds.length > 0 && (
                   <div className="p-2.5 bg-blue-50 dark:bg-blue-950/70 border border-blue-300 dark:border-blue-700/80 rounded-xl flex flex-col gap-2 shadow-xs animate-fade-in">
@@ -1511,7 +1799,14 @@ const CustomPromptInput: React.FC<{
                     <p className="text-xs text-red-500 mt-1">{docxParseError}</p>
                   )}
                   <p className="mt-1 text-[10px] text-slate-400 dark:text-slate-500">
-                    Upload your institution's Word template. All sections and normal wording will be parsed and stored locally.
+                    Upload your institution's Word template. All sections and normal wording will be parsed and stored locally.{' '}
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('saved')}
+                      className="text-blue-600 dark:text-blue-400 font-semibold hover:underline cursor-pointer"
+                    >
+                      Have many templates? Import a .zip / .json pack →
+                    </button>
                   </p>
                 </div>
 

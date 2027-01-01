@@ -1,0 +1,523 @@
+import { parseZip, createZip, parseDocx, base64ToUint8Array, ZipEntry } from './docxService';
+import {
+  BulkSaveTemplatesResult,
+  getUserTemplates,
+  saveUserTemplatesBulk,
+  UserTemplate,
+} from './templateStorage';
+
+export interface TemplatePackSourceOption {
+  id: string;
+  label: string;
+  kind: 'docx_folder' | 'json_entry';
+  folderPrefix?: string; // '' means all .docx in zip
+  jsonEntryName?: string;
+  count: number;
+  withSkillsCount: number;
+}
+
+export interface InspectedTemplatePack {
+  fileName: string;
+  fileType: 'zip' | 'json';
+  sources: TemplatePackSourceOption[];
+  defaultSourceId: string;
+  totalDocxCount: number;
+  totalSkillTxtCount: number;
+  /** Internal parsed entries reused on import without re-reading the file */
+  _zipEntries?: Map<string, ZipEntry>;
+  _skillByNum?: Map<string, string>;
+  _skillByStem?: Map<string, string>;
+  _jsonTemplates?: UserTemplate[];
+}
+
+export interface ImportTemplatePackOptions {
+  sourceId: string;
+  includeSkills: boolean;
+  duplicateMode: 'skip' | 'overwrite';
+  onProgress?: (done: number, total: number, currentName: string) => void;
+}
+
+export type ModalityCode = 'CT' | 'MRI' | 'DX' | 'US' | 'PROC' | 'CUSTOM';
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function isIgnoredZipPath(rawPath: string): boolean {
+  const p = rawPath.replace(/\\/g, '/');
+  if (!p || p.endsWith('/')) return true;
+  if (p.includes('__MACOSX/')) return true;
+  const base = p.split('/').pop() || '';
+  if (!base || base.startsWith('~$') || base.startsWith('.')) return true;
+  const lower = base.toLowerCase();
+  if (lower === 'thumbs.db' || lower === 'desktop.ini' || lower === '.ds_store') return true;
+  return false;
+}
+
+export function inferTemplateModality(pathOrName: string, sampleText?: string): ModalityCode {
+  const upperPath = (pathOrName || '').toUpperCase();
+  const upperText = (sampleText || '').slice(0, 350).toUpperCase();
+
+  // Check explicit folder names first
+  if (/\/(USG|USG_DOPPLER|ULTRASOUND|US)\//.test(upperPath)) return 'US';
+  if (/\/(X-RAY|XRAY|DX|RADIOGRAPH)\//.test(upperPath)) return 'DX';
+  if (/\/(PROCEDURES?|PROC)\//.test(upperPath)) return 'PROC';
+  if (/\/MRI\//.test(upperPath)) return 'MRI';
+  if (/\/CT\//.test(upperPath)) return 'CT';
+
+  // Check title/filename + header text
+  const combined = `${upperPath} ${upperText}`;
+  if (/\b(USG|ULTRASOUND|SONOGRAPHY|SONOGRAM|NEUROSONO|FOLLICULAR|FETAL\s+ECHO|ELASTOGRAPHY|DOPPLER)\b/.test(combined)) {
+    return 'US';
+  }
+  if (/\b(FNAC|TRUCUT|GUIDED\s*-?\s*BIOPSY|PROCEDURE)\b/.test(combined)) {
+    return 'PROC';
+  }
+  if (/\b(X[\s-]*RAY|RADIOGRAPH|CHEST\s+P\.?A|CHEST\s+A\.?P|IVP)\b/.test(combined) && !/\b(CT|C\.T|MRI|M\.R\.I)\b/.test(upperPath)) {
+    return 'DX';
+  }
+  if (/\b(MRI|M\.R\.I|MRCP|MRA\b|MRV\b|MR[\s-]+(?:BRAIN|SPINE|KNEE|HIP|SHOULDER|PELVIS|ABDOMEN|ANKLE|WRIST|ELBOW|PROSTATE))\b/.test(combined)) {
+    return 'MRI';
+  }
+  if (/\b(CT|C\.T|CECT|HRCT|CTPA|ANGIOGRAM|AORTOGRAM|VENOGRAM|CISTERNOGRAM|ENTEROGRAPHY|UROGRAM)\b/.test(combined)) {
+    return 'CT';
+  }
+  return 'CUSTOM';
+}
+
+export function cleanTemplateDisplayName(fileName: string): string {
+  const base = (fileName.split('/').pop() || fileName).replace(/\.docx$/i, '');
+  return base
+    .replace(/^\d{1,4}[\s._-]+/, '') // strip leading "001_" numeric index
+    .replace(/_/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim() || base;
+}
+
+function extractLeadingIndex(fileName: string): string | null {
+  const base = (fileName.split('/').pop() || '').trim();
+  const m = base.match(/^(\d{1,4})(?:[._\s-]+|$)/);
+  return m ? String(parseInt(m[1], 10)) : null;
+}
+
+function normalizeMatchStem(fileName: string): string {
+  const base = (fileName.split('/').pop() || '')
+    .replace(/\.docx$/i, '')
+    .replace(/_skill\.txt$|\.skill\.txt$|\.txt$/i, '')
+    .replace(/^\d{1,4}[\s._-]+/, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+  return base;
+}
+
+function findMatchingSkill(
+  docxPath: string,
+  skillByNum: Map<string, string>,
+  skillByStem: Map<string, string>
+): string | undefined {
+  const num = extractLeadingIndex(docxPath);
+  if (num && skillByNum.has(num)) {
+    return skillByNum.get(num);
+  }
+  const stem = normalizeMatchStem(docxPath);
+  if (stem && skillByStem.has(stem)) {
+    return skillByStem.get(stem);
+  }
+  return undefined;
+}
+
+function normalizeJsonTemplateList(raw: unknown): UserTemplate[] {
+  if (!Array.isArray(raw)) {
+    throw new Error('JSON file must contain an array of templates.');
+  }
+  const out: UserTemplate[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const name = typeof obj.name === 'string' ? obj.name.trim() : '';
+    if (!name) continue;
+    const isBuiltIn = Boolean(obj.isBuiltIn);
+    const id = typeof obj.id === 'string' ? obj.id : '';
+    if (isBuiltIn || id.startsWith('builtin_') || id.startsWith('tpl_')) continue;
+
+    const text = typeof obj.text === 'string' ? obj.text : '';
+    const lines = Array.isArray(obj.lines)
+      ? obj.lines.filter((l): l is string => typeof l === 'string')
+      : text
+        ? text.split('\n').map(l => l.trim()).filter(Boolean)
+        : undefined;
+    const docxRaw = obj.docxFile && typeof obj.docxFile === 'object' ? (obj.docxFile as Record<string, unknown>) : undefined;
+    const docxFile =
+      docxRaw && typeof docxRaw.name === 'string'
+        ? {
+            name: docxRaw.name,
+            data: typeof docxRaw.data === 'string' ? docxRaw.data : undefined,
+            size: typeof docxRaw.size === 'number' ? docxRaw.size : 0,
+            extractedText: typeof docxRaw.extractedText === 'string' ? docxRaw.extractedText : text,
+            extractedHtml: typeof docxRaw.extractedHtml === 'string' ? docxRaw.extractedHtml : undefined,
+          }
+        : undefined;
+
+    const rawMod = typeof obj.modality === 'string' ? obj.modality.trim().toUpperCase() : '';
+    const modality = rawMod || inferTemplateModality(name, text || docxFile?.extractedText);
+    const category = typeof obj.category === 'string' && obj.category.trim() ? obj.category.trim() : modality;
+
+    out.push({
+      id: id || '',
+      templateId: typeof obj.templateId === 'string' ? obj.templateId : undefined,
+      templateNumber: typeof obj.templateNumber === 'number' ? obj.templateNumber : undefined,
+      name,
+      text: text || docxFile?.extractedText || (lines ? lines.join('\n') : ''),
+      lines,
+      images: Array.isArray(obj.images) ? (obj.images as Array<{ data: string; mimeType: string }>) : [],
+      docxFile,
+      skillPrompt: typeof obj.skillPrompt === 'string' && obj.skillPrompt.trim() ? obj.skillPrompt : undefined,
+      createdAt: typeof obj.createdAt === 'number' ? obj.createdAt : Date.now(),
+      isBuiltIn: false,
+      modality,
+      category,
+    });
+  }
+  return out;
+}
+
+/**
+ * Inspects a user-selected .zip or .json template pack WITHOUT writing to IndexedDB yet.
+ * Works with:
+ *   1. Plain .zip of .docx files (nested or flat, with or without skills)
+ *   2. .zip of .docx files + optional matching *_skill.txt files
+ *   3. Standalone .json pack (raddoc_custom_templates.json / *_WITH_SKILLS.json) or .json inside a .zip
+ */
+export async function inspectTemplatePack(file: File): Promise<InspectedTemplatePack> {
+  const lowerName = file.name.toLowerCase();
+
+  if (lowerName.endsWith('.json') || file.type === 'application/json') {
+    const rawText = await file.text();
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      throw new Error('Could not parse this JSON file. Please verify it is valid JSON.');
+    }
+    const templates = normalizeJsonTemplateList(parsed);
+    if (templates.length === 0) {
+      throw new Error('No valid custom templates were found in this JSON file.');
+    }
+    const withSkills = templates.filter(t => Boolean(t.skillPrompt && t.skillPrompt.trim())).length;
+    return {
+      fileName: file.name,
+      fileType: 'json',
+      sources: [
+        {
+          id: 'json_root',
+          label: `${file.name} (${templates.length} templates)`,
+          kind: 'json_entry',
+          count: templates.length,
+          withSkillsCount: withSkills,
+        },
+      ],
+      defaultSourceId: 'json_root',
+      totalDocxCount: templates.filter(t => Boolean(t.docxFile?.data)).length,
+      totalSkillTxtCount: withSkills,
+      _jsonTemplates: templates,
+    };
+  }
+
+  if (!lowerName.endsWith('.zip') && !file.type.includes('zip')) {
+    throw new Error('Please select a .zip or .json template pack file.');
+  }
+
+  const buffer = await file.arrayBuffer();
+  const entries = await parseZip(buffer);
+  const decoder = new TextDecoder('utf-8');
+
+  const docxPaths: string[] = [];
+  const jsonPaths: string[] = [];
+  const skillByNum = new Map<string, string>();
+  const skillByStem = new Map<string, string>();
+
+  for (const [rawPath, entry] of entries.entries()) {
+    const cleanPath = rawPath.replace(/\\/g, '/');
+    if (isIgnoredZipPath(cleanPath)) continue;
+    const lowerPath = cleanPath.toLowerCase();
+
+    if (lowerPath.endsWith('.docx')) {
+      docxPaths.push(cleanPath);
+    } else if (lowerPath.endsWith('.json')) {
+      jsonPaths.push(cleanPath);
+    } else if (
+      lowerPath.endsWith('.txt') &&
+      (lowerPath.includes('skill') || lowerPath.includes('skills/')) &&
+      !/readme/i.test(cleanPath)
+    ) {
+      const skillText = decoder.decode(entry.data).trim();
+      if (!skillText) continue;
+      const num = extractLeadingIndex(cleanPath);
+      if (num) skillByNum.set(num, skillText);
+      const stem = normalizeMatchStem(cleanPath);
+      if (stem) skillByStem.set(stem, skillText);
+    }
+  }
+
+  const sources: TemplatePackSourceOption[] = [];
+
+  // Build folder-level choices if zip contains .docx files grouped into distinct sub-packs
+  if (docxPaths.length > 0) {
+    // Strip a single shared top-level wrapper folder when computing sub-pack options
+    const segLists = docxPaths.map(p => p.split('/'));
+    const hasSharedRoot =
+      segLists.every(s => s.length >= 2) &&
+      segLists.every(s => s[0] === segLists[0][0]);
+    const depthIdx = hasSharedRoot ? 1 : 0;
+
+    const byGroup = new Map<string, string[]>();
+    for (const p of docxPaths) {
+      const parts = p.split('/');
+      if (parts.length > depthIdx + 1) {
+        const prefix = parts.slice(0, depthIdx + 1).join('/') + '/';
+        const list = byGroup.get(prefix) || [];
+        list.push(p);
+        byGroup.set(prefix, list);
+      }
+    }
+
+    const totalWithSkills = docxPaths.filter(p => Boolean(findMatchingSkill(p, skillByNum, skillByStem))).length;
+    sources.push({
+      id: 'docx_all',
+      label: `All .docx templates in ZIP (${docxPaths.length})`,
+      kind: 'docx_folder',
+      folderPrefix: '',
+      count: docxPaths.length,
+      withSkillsCount: totalWithSkills,
+    });
+
+    if (byGroup.size >= 2) {
+      for (const [prefix, paths] of Array.from(byGroup.entries()).sort((a, b) => a[0].localeCompare(b[0]))) {
+        const shortLabel = prefix.split('/').filter(Boolean).pop() || prefix;
+        const withSkills = paths.filter(p => Boolean(findMatchingSkill(p, skillByNum, skillByStem))).length;
+        sources.push({
+          id: `folder:${prefix}`,
+          label: `${shortLabel} (${paths.length} .docx)`,
+          kind: 'docx_folder',
+          folderPrefix: prefix,
+          count: paths.length,
+          withSkillsCount: withSkills,
+        });
+      }
+    }
+  }
+
+  // Also expose embedded JSON packs inside the zip (super fast import!)
+  for (const jp of jsonPaths.sort()) {
+    const entry = entries.get(jp) || entries.get(jp.replace(/\//g, '\\'));
+    if (!entry) continue;
+    try {
+      const parsed = normalizeJsonTemplateList(JSON.parse(decoder.decode(entry.data)));
+      if (parsed.length > 0) {
+        const withSkills = parsed.filter(t => Boolean(t.skillPrompt && t.skillPrompt.trim())).length;
+        const shortName = jp.split('/').pop() || jp;
+        sources.push({
+          id: `json:${jp}`,
+          label: `JSON Pack: ${shortName} (${parsed.length})`,
+          kind: 'json_entry',
+          jsonEntryName: jp,
+          count: parsed.length,
+          withSkillsCount: withSkills,
+        });
+      }
+    } catch {
+      // Ignore unrelated/invalid JSON files inside arbitrary zips
+    }
+  }
+
+  if (sources.length === 0) {
+    throw new Error('No .docx templates or valid template pack .json files were found in this ZIP.');
+  }
+
+  return {
+    fileName: file.name,
+    fileType: 'zip',
+    sources,
+    defaultSourceId: sources[0].id,
+    totalDocxCount: docxPaths.length,
+    totalSkillTxtCount: Math.max(skillByNum.size, skillByStem.size),
+    _zipEntries: entries,
+    _skillByNum: skillByNum,
+    _skillByStem: skillByStem,
+  };
+}
+
+/**
+ * Parses and imports the chosen source from an inspected .zip or .json pack
+ * in ONE single IndexedDB transaction + ONE single Google Drive sync.
+ */
+export async function importTemplatePack(
+  pack: InspectedTemplatePack,
+  options: ImportTemplatePackOptions
+): Promise<BulkSaveTemplatesResult> {
+  const source = pack.sources.find(s => s.id === options.sourceId) || pack.sources[0];
+  if (!source) {
+    throw new Error('Selected template pack source is no longer available.');
+  }
+
+  const incoming: Array<Omit<UserTemplate, 'createdAt' | 'id' | 'templateId' | 'templateNumber'>> = [];
+
+  if (source.kind === 'json_entry') {
+    let templates = pack._jsonTemplates;
+    if (!templates && source.jsonEntryName && pack._zipEntries) {
+      const entry =
+        pack._zipEntries.get(source.jsonEntryName) ||
+        pack._zipEntries.get(source.jsonEntryName.replace(/\//g, '\\'));
+      if (!entry) throw new Error('Could not read selected JSON pack inside ZIP.');
+      templates = normalizeJsonTemplateList(JSON.parse(new TextDecoder('utf-8').decode(entry.data)));
+    }
+    if (!templates || templates.length === 0) {
+      throw new Error('Selected JSON pack contains no custom templates.');
+    }
+
+    const total = templates.length;
+    for (let i = 0; i < total; i++) {
+      const t = templates[i];
+      options.onProgress?.(i + 1, total, t.name);
+      incoming.push({
+        name: t.name,
+        text: t.text,
+        lines: t.lines,
+        images: t.images || [],
+        docxFile: t.docxFile,
+        skillPrompt: options.includeSkills ? t.skillPrompt : undefined,
+        modality: t.modality || inferTemplateModality(t.name, t.text),
+        category: t.category || t.modality || inferTemplateModality(t.name, t.text),
+      });
+    }
+  } else {
+    const entries = pack._zipEntries;
+    const skillByNum = pack._skillByNum || new Map<string, string>();
+    const skillByStem = pack._skillByStem || new Map<string, string>();
+    if (!entries) {
+      throw new Error('ZIP contents unavailable. Please re-select the file.');
+    }
+
+    const prefix = source.folderPrefix || '';
+    const matchingEntries: Array<{ path: string; entry: ZipEntry }> = [];
+    for (const [rawPath, entry] of entries.entries()) {
+      const cleanPath = rawPath.replace(/\\/g, '/');
+      if (isIgnoredZipPath(cleanPath)) continue;
+      if (!cleanPath.toLowerCase().endsWith('.docx')) continue;
+      if (prefix && !cleanPath.startsWith(prefix)) continue;
+      matchingEntries.push({ path: cleanPath, entry });
+    }
+    matchingEntries.sort((a, b) => a.path.localeCompare(b.path));
+
+    const total = matchingEntries.length;
+    for (let i = 0; i < total; i++) {
+      const { path, entry } = matchingEntries[i];
+      const baseFileName = path.split('/').pop() || 'template.docx';
+      const displayName = cleanTemplateDisplayName(baseFileName);
+      options.onProgress?.(i + 1, total, displayName);
+
+      // Copy bytes to a clean Blob so parseDocx (mammoth) works identically to single upload
+      const cleanBytes = new Uint8Array(entry.data.byteLength);
+      cleanBytes.set(entry.data);
+      const docxBlob = new File(
+        [cleanBytes],
+        baseFileName,
+        { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }
+      );
+
+      let extractedText = '';
+      let extractedHtml: string | undefined;
+      try {
+        const parsed = await parseDocx(docxBlob);
+        extractedText = parsed.text || '';
+        extractedHtml = parsed.html || undefined;
+      } catch {
+        // Still preserve the raw binary .docx even if mammoth encounters an exotic Word feature
+        extractedText = displayName;
+      }
+
+      const docxBase64 = uint8ToBase64(cleanBytes);
+      const matchedSkill = options.includeSkills
+        ? findMatchingSkill(path, skillByNum, skillByStem)
+        : undefined;
+      const modality = inferTemplateModality(path, extractedText);
+
+      incoming.push({
+        name: displayName,
+        text: extractedText,
+        lines: extractedText
+          ? extractedText.split('\n').map(l => l.trim()).filter(Boolean)
+          : undefined,
+        images: [],
+        docxFile: {
+          name: baseFileName,
+          data: docxBase64,
+          size: cleanBytes.byteLength,
+          extractedText,
+          extractedHtml,
+        },
+        skillPrompt: matchedSkill,
+        modality,
+        category: modality === 'CUSTOM' ? 'CUSTOM' : modality,
+      });
+    }
+  }
+
+  return saveUserTemplatesBulk(incoming, { duplicateMode: options.duplicateMode });
+}
+
+function safeFileSegment(name: string): string {
+  return name.replace(/[\\/*?:"<>|]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) || 'template';
+}
+
+/**
+ * Exports all user-created custom templates (never built-ins) as a universal ZIP containing:
+ *  - Original style-preserved .docx files (or .txt if text-only)
+ *  - Optional skills/*_skill.txt files
+ *  - raddoc_custom_templates.json manifest for lossless 1-click re-import
+ */
+export async function exportCustomTemplatesAsZip(): Promise<{ blob: Blob; count: number; fileName: string }> {
+  const all = await getUserTemplates();
+  const customOnly = all.filter(t => !t.isBuiltIn && !t.id.startsWith('builtin_') && !t.id.startsWith('tpl_'));
+  if (customOnly.length === 0) {
+    throw new Error('No custom templates to export yet.');
+  }
+
+  const encoder = new TextEncoder();
+  const entries = new Map<string, Uint8Array>();
+
+  customOnly.forEach((tpl, idx) => {
+    const num = String(idx + 1).padStart(3, '0');
+    const modFolder = (tpl.modality || tpl.category || 'CUSTOM').toUpperCase().replace(/[^A-Z0-9_-]/g, '') || 'CUSTOM';
+    const baseName = `${num}_${safeFileSegment(tpl.name)}`;
+
+    if (tpl.docxFile?.data) {
+      try {
+        entries.set(`templates/${modFolder}/${baseName}.docx`, base64ToUint8Array(tpl.docxFile.data));
+      } catch {
+        entries.set(`templates/${modFolder}/${baseName}.txt`, encoder.encode(tpl.text || tpl.name));
+      }
+    } else if (tpl.text) {
+      entries.set(`templates/${modFolder}/${baseName}.txt`, encoder.encode(tpl.text));
+    }
+
+    if (tpl.skillPrompt && tpl.skillPrompt.trim()) {
+      entries.set(`skills/${baseName}_skill.txt`, encoder.encode(tpl.skillPrompt.trim()));
+    }
+  });
+
+  entries.set('raddoc_custom_templates.json', encoder.encode(JSON.stringify(customOnly, null, 2)));
+  const blob = await createZip(entries);
+  const dateTag = new Date().toISOString().slice(0, 10);
+  return {
+    blob,
+    count: customOnly.length,
+    fileName: `raddoc_custom_templates_${dateTag}.zip`,
+  };
+}

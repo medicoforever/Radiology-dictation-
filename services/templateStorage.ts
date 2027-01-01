@@ -223,6 +223,144 @@ export async function saveUserTemplate(template: Omit<UserTemplate, 'createdAt'>
   }
 }
 
+export interface BulkSaveTemplatesResult {
+  added: number;
+  updated: number;
+  skipped: number;
+  totalCustom: number;
+}
+
+/**
+ * Save a batch of custom templates in a SINGLE IndexedDB transaction and trigger ONE Google Drive sync.
+ * Prevents N sequential Drive uploads when importing a .zip / .json template pack.
+ */
+export async function saveUserTemplatesBulk(
+  incoming: Array<Omit<UserTemplate, 'createdAt' | 'id' | 'templateId' | 'templateNumber'> & {
+    id?: string;
+    templateId?: string;
+    templateNumber?: number;
+    createdAt?: number;
+  }>,
+  options?: { duplicateMode?: 'skip' | 'overwrite' }
+): Promise<BulkSaveTemplatesResult> {
+  const duplicateMode = options?.duplicateMode ?? 'skip';
+  if (!incoming || incoming.length === 0) {
+    return { added: 0, updated: 0, skipped: 0, totalCustom: 0 };
+  }
+
+  const db = await getDB();
+  if (!db) {
+    throw new Error('Database not available');
+  }
+
+  // Read existing custom templates directly from IndexedDB so we preserve all IDs accurately
+  const existingCustom = await new Promise<UserTemplate[]>((resolve) => {
+    const tx = db.transaction(STORE_TEMPLATES, 'readonly');
+    const store = tx.objectStore(STORE_TEMPLATES);
+    const req = store.getAll();
+    req.onsuccess = () => {
+      const results = ((req.result as UserTemplate[]) || []).filter(
+        t => !t.isBuiltIn && !t.id.startsWith('builtin_') && !t.id.startsWith('tpl_')
+      );
+      resolve(results);
+    };
+    req.onerror = () => resolve([]);
+  });
+
+  const normKey = (name: string, modality?: string) =>
+    `${(modality || '').trim().toUpperCase()}::${name.trim().toLowerCase().replace(/\s+/g, ' ')}`;
+
+  const existingByNameKey = new Map<string, UserTemplate>();
+  const existingByExactName = new Map<string, UserTemplate>();
+  const workingList: UserTemplate[] = [...existingCustom];
+  for (const ex of existingCustom) {
+    existingByNameKey.set(normKey(ex.name, ex.modality), ex);
+    existingByExactName.set(ex.name.trim().toLowerCase().replace(/\s+/g, ' '), ex);
+  }
+
+  const toWrite: UserTemplate[] = [];
+  let added = 0;
+  let updated = 0;
+  let skipped = 0;
+  const now = Date.now();
+
+  for (let i = 0; i < incoming.length; i++) {
+    const item = incoming[i];
+    const cleanName = (item.name || '').trim();
+    if (!cleanName) {
+      skipped++;
+      continue;
+    }
+
+    const match =
+      existingByNameKey.get(normKey(cleanName, item.modality)) ||
+      existingByExactName.get(cleanName.toLowerCase().replace(/\s+/g, ' '));
+
+    if (match) {
+      if (duplicateMode === 'skip') {
+        skipped++;
+        continue;
+      }
+      const updatedTpl: UserTemplate = {
+        ...match,
+        ...item,
+        id: match.id,
+        templateId: match.templateId,
+        templateNumber: match.templateNumber,
+        name: cleanName,
+        images: item.images || match.images || [],
+        isBuiltIn: false,
+        createdAt: now + i,
+      };
+      toWrite.push(updatedTpl);
+      existingByNameKey.set(normKey(cleanName, updatedTpl.modality), updatedTpl);
+      existingByExactName.set(cleanName.toLowerCase().replace(/\s+/g, ' '), updatedTpl);
+      updated++;
+      continue;
+    }
+
+    const allotted = allotNextCustomTemplateId(workingList);
+    const created: UserTemplate = {
+      ...item,
+      id: allotted.id,
+      templateId: allotted.templateId,
+      templateNumber: allotted.templateNumber,
+      name: cleanName,
+      text: item.text || '',
+      images: item.images || [],
+      isBuiltIn: false,
+      createdAt: now + i,
+    };
+    workingList.push(created);
+    existingByNameKey.set(normKey(cleanName, created.modality), created);
+    existingByExactName.set(cleanName.toLowerCase().replace(/\s+/g, ' '), created);
+    toWrite.push(created);
+    added++;
+  }
+
+  if (toWrite.length > 0) {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_TEMPLATES, 'readwrite');
+      const store = tx.objectStore(STORE_TEMPLATES);
+      for (const tpl of toWrite) {
+        store.put(tpl);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('Failed to save template pack'));
+    });
+
+    if (isDriveConnected()) {
+      syncCustomTemplatesToDrive(workingList).catch(() => {});
+    }
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('radiology_templates_updated'));
+    }
+  }
+
+  return { added, updated, skipped, totalCustom: workingList.length };
+}
+
 /**
  * Retrieve all custom templates (both user-saved and built-in templates available as custom templates)
  */
