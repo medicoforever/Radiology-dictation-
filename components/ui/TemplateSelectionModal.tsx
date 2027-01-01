@@ -529,6 +529,17 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({
                     #{item.rank}
                   </span>
                   <span className="max-w-[180px] truncate">{item.name}</span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[9px] font-bold shrink-0 ${
+                      isPreviewingThis
+                        ? 'bg-emerald-700/80 text-white'
+                        : item.isCustom
+                          ? 'bg-purple-100 dark:bg-purple-900/60 text-purple-700 dark:text-purple-200'
+                          : 'bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-200'
+                    }`}
+                  >
+                    {item.isCustom ? 'Custom' : 'Built-in'}
+                  </span>
                   <span className={`text-[10px] font-bold ${isPreviewingThis ? 'text-emerald-100' : 'text-slate-500 dark:text-slate-400'}`}>
                     {Math.round(item.probability * 100)}%
                   </span>

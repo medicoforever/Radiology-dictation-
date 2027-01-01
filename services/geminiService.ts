@@ -5378,6 +5378,21 @@ export function parseTemplateSuggestionDecisionResponse(
   });
 }
 
+export type TemplateSuggestionScope = 'both' | 'custom_only' | 'builtin_only';
+
+function buildDecisionTemplateCue(t: ReportTemplate): string {
+  const rawLines = Array.isArray(t.lines) && t.lines.length > 0
+    ? t.lines
+    : String(t.content || '').split('\n');
+  const skipHeaderRe =
+    /^(?:thanks?\s+for|name\b|patient\s+name|age\s*[/&]?\s*sex|ref\.?\s*(?:by|dr)|date\b|id[\s-]*no|uhid\b|scan\.?\s*no|reg\.?\s*no|clinical\s+(?:profile|history|information|indication)|indication\s*:|study\s+protocol|technique\s*:?|protocol\s*:?|findings\s*:?|observation\s*:?|impression\s*:?|\|[-:\s|]+\|)/i;
+  const meaningful = rawLines
+    .map((l) => String(l || '').replace(/BOLD::|###|\s+/g, ' ').trim())
+    .filter((l) => l.length >= 6 && !skipHeaderRe.test(l) && l.toLowerCase() !== String(t.name || '').trim().toLowerCase());
+  const source = meaningful.length > 0 ? meaningful.slice(0, 6).join('; ') : rawLines.slice(0, 5).join('; ');
+  return source.replace(/BOLD::|###|\s+/g, ' ').trim().slice(0, 180);
+}
+
 /**
  * Smart Ranked Template Suggester powered by `gemini-decision-2` (`choice`, clickable only).
  * Never auto-overwrites reports and never touches Custom Instructions.
@@ -5386,6 +5401,7 @@ export async function suggestTemplatesWithDecision2(
   findings: string[],
   options?: {
     candidatePool?: Array<{ templateObj: ReportTemplate; isCustom: boolean }>;
+    scope?: TemplateSuggestionScope;
     maxSuggestions?: number;
     abortSignal?: AbortSignal;
     decisionCaller?: (input: string, questions: Record<string, any>, abortSignal?: AbortSignal) => Promise<any>;
@@ -5404,22 +5420,55 @@ export async function suggestTemplatesWithDecision2(
     return [];
   }
 
+  const scope: TemplateSuggestionScope = options?.scope || 'both';
+
   let pool = options?.candidatePool;
   if (!pool) {
-    const builtinPool = REPORT_TEMPLATES.map((templateObj) => ({ templateObj, isCustom: false }));
+    const builtinPool =
+      scope === 'custom_only'
+        ? []
+        : REPORT_TEMPLATES.map((templateObj) => ({ templateObj, isCustom: false }));
     let customPool: Array<{ templateObj: ReportTemplate; isCustom: boolean }> = [];
-    try {
-      const userTpls = await getUserTemplates();
-      customPool = userTpls
-        .filter((u) => !u.isBuiltIn && !u.id.startsWith('builtin_') && !u.id.startsWith('tpl_'))
-        .map((u) => ({
-          templateObj: userTemplateToReportTemplate(u),
-          isCustom: true,
-        }));
-    } catch {
-      customPool = [];
+    if (scope !== 'builtin_only') {
+      try {
+        const userTpls = await getUserTemplates();
+        customPool = userTpls
+          .filter((u) => !u.isBuiltIn && !u.id.startsWith('builtin_') && !u.id.startsWith('tpl_'))
+          .map((u) => ({
+            templateObj: userTemplateToReportTemplate(u),
+            isCustom: true,
+          }));
+      } catch {
+        customPool = [];
+      }
     }
     pool = [...customPool, ...builtinPool];
+  } else if (scope === 'custom_only') {
+    pool = pool.filter((e) => e.isCustom);
+  } else if (scope === 'builtin_only') {
+    pool = pool.filter((e) => !e.isCustom);
+  }
+
+  if (pool.length === 0) {
+    return [];
+  }
+
+  if (pool.length === 1) {
+    const only = pool[0];
+    const t = only.templateObj;
+    const mod = normalizeTemplateModality(t);
+    return [
+      {
+        rank: 1,
+        id: t.id,
+        displayId: getTemplateDisplayId({ id: t.id, isBuiltIn: !only.isCustom }),
+        name: t.name,
+        modality: mod,
+        probability: 1,
+        isCustom: only.isCustom,
+        templateObj: t,
+      },
+    ];
   }
 
   const topCandidates = preRankTemplateCandidates(reportText, pool, 24);
@@ -5433,10 +5482,7 @@ export async function suggestTemplatesWithDecision2(
     const key = `c${idx}`;
     const t = cand.templateObj;
     const mod = normalizeTemplateModality(t);
-    const cueRaw = (Array.isArray(t.lines) ? t.lines.slice(0, 4).join('; ') : (t.content || ''))
-      .replace(/BOLD::|###|\s+/g, ' ')
-      .trim()
-      .slice(0, 90);
+    const cueRaw = buildDecisionTemplateCue(t);
     const tag = cand.isCustom ? 'Custom' : 'Built-in';
     criteria[key] = `${t.name} [${mod}, ${tag}]${cueRaw ? ` — ${cueRaw}` : ''}`;
     keyToCandidate[key] = { templateObj: t, isCustom: cand.isCustom };
@@ -5446,7 +5492,7 @@ export async function suggestTemplatesWithDecision2(
     best_template: {
       type: 'choice',
       instructions:
-        'Which radiology report template best matches the imaging modality and anatomical region/organs described in this free-form radiology dictation? Rank accurately using anatomical coverage and modality cues.',
+        'Which radiology report template best matches the imaging modality, patient sex (if indicated), and anatomical region/organs described in this free-form radiology dictation? Rank accurately using anatomical coverage, sex/contrast qualifiers, and modality cues.',
       criteria,
     },
   };
