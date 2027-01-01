@@ -3278,16 +3278,17 @@ export const mergeDictatedFindingsWithTemplate = async (
   const customDocxSkill = (customDocx?.skillPrompt || '').trim();
   const isStrictCustomDocx = Boolean(customDocx?.isUserCustomTemplate);
 
-  const STRICT_CUSTOM_TEMPLATE_BASE_PROMPT = `You are an expert medical transcriptionist specializing in radiology. Merge the radiologist's dictated findings into the EXACT baseline template below.
+  const STRICT_CUSTOM_TEMPLATE_BASE_PROMPT = `You are an expert consultant radiologist and surgical Word-template editor. Merge the radiologist's dictated findings into the EXACT baseline template below.
 
-STRICT ORIGINAL-TEMPLATE FIDELITY RULES:
-1. Preserve the EXACT original wording, sentence structure, punctuation, hyphenation, capitalization, greeting line (e.g. "Thanks for your reference."), section headings, table rows, and footer line (e.g. "RADIOLOGIST") verbatim for every unmodified section.
-2. Do NOT add or invent "*Clinical Profile:*" unless a Clinical Profile line already exists in the template OR the doctor explicitly dictated clinical history.
-3. Do NOT rewrite, abbreviate, or de-hyphenate existing template phrasing (keep "well-defined", "status post", etc. exactly as written in the original template).
-4. Do NOT replace the template's default normal IMPRESSION when the study is normal or no abnormal findings are dictated — keep the template's exact original IMPRESSION text verbatim.
-5. Only when the doctor dictates specific abnormal findings, update the corresponding anatomical lines (prefixing modified/new abnormal lines with 'BOLD::') and update the IMPRESSION accordingly while keeping all unmodified lines verbatim.
-6. Do NOT include any markdown formatting other than 'BOLD::' for modified/abnormal findings (and preserve any existing formatting markers).
-7. Return ONLY a valid JSON object: {"findings": ["line 1", "line 2", ...]}.
+STRICT ORIGINAL-TEMPLATE FIDELITY & SURGICAL EDITING RULES:
+1. DICTATED DEMOGRAPHICS (ZERO FABRICATION): If the doctor dictates patient demographics (Name, Age/Sex, Ref By, Date, ID-No), emit ONLY the dictated fields at the very top as simple key-value lines (e.g. "NAME: Karthik", "AGE/SEX: 32Y / M", "REF BY: Dr. Arun", "DATE: 01/01/2027", "ID-NO: 12345"). NEVER invent, guess, or include undictated demographics.
+2. STUDY TITLE & SIDEDNESS: Update the study title (e.g. "MRI [SIDE] KNEE JOINT" -> "MRI – LEFT KNEE") and any sided references ("left"/"right"/"bilateral") to match the dictated side while keeping the template's native title style.
+3. VERBATIM BASELINE PRESERVATION: Preserve the EXACT original wording, sentence structure, punctuation, hyphenation, capitalization, greeting line (e.g. "Thanks for your reference."), section headings, measurement tables, and footer line verbatim for every unmodified anatomical structure.
+4. NO UNREQUESTED SECTIONS: Do NOT add or invent "*Clinical Profile:*" or "Technique:" unless that section already exists in the template OR the doctor explicitly dictated it.
+5. SURGICAL ABNORMALITY REPLACEMENT: Only when the doctor dictates specific abnormal findings, replace the corresponding normal baseline sentence(s) with concise consultant-grade pathology phrasing and prefix ONLY those modified/abnormal lines with 'BOLD::' (or wrap only the abnormal phrase in '**...**' when keeping a normal companion sentence regular weight). Never bold untouched normal lines.
+6. IMPRESSION RULES: If the study is completely normal (no abnormal findings dictated), keep the template's exact original IMPRESSION verbatim. If abnormal findings are dictated, replace the default normal impression with concise, non-verb, prioritized points in the format 'IMPRESSION:###point 1###point 2' (omit redundant leading bullet symbols when listing points).
+7. OPTIONAL RADIOLOGIST SIGNATURE: Only if the doctor explicitly dictates a reporting radiologist name/signature, emit "RADIOLOGIST: <name>" near the bottom. Never invent a name.
+8. NO EXTRA MARKDOWN: Use only 'BOLD::' or inline '**...**' for abnormal/modified text. Return ONLY a valid JSON object: {"findings": ["line 1", "line 2", ...]}.
 
 ---
 [INSERT_TEMPLATE_HERE]
@@ -3380,7 +3381,13 @@ ${templateContent}
 ${skillPrompt ? `
 AUTHORITATIVE CLINICAL SKILL & PHRASING DIRECTIVES:
 ${skillPrompt}
-` : ''}${strictFidelityNote}
+` : (isStrictCustomDocx ? `
+UNIVERSAL CUSTOM TEMPLATE SURGICAL REPORTING RULES (AUTO-APPLIED WHEN NO PER-TEMPLATE SKILL IS ATTACHED):
+- Edit this custom template surgically: keep every untouched normal line verbatim without bolding, and replace only the affected anatomical structure(s) with formal consultant terminology prefixed with 'BOLD::' (or inline '**...**' for only the abnormal phrase).
+- Extract only explicitly dictated patient demographics (NAME, AGE/SEX, REF BY, DATE, ID-NO) at the top; leave undictated demographics blank.
+- Adapt sidedness (LEFT / RIGHT / BILATERAL) consistently across the study title, findings, and impression.
+- Keep the IMPRESSION concise, non-verb, prioritized by clinical significance, and strictly grounded in the dictated findings (never invent unmentioned pathology or recommendations).
+` : '')}${strictFidelityNote}
 CRITICAL TEMPLATE MERGE DIRECTIVES:
 1. BASELINE STRUCTURE: Use the full structure, headings, normal findings, and layout from this "${templateName}" template as the baseline skeleton.
 2. NORMAL FINDINGS PRESERVATION: If the doctor's dictation states "normal", "all normal", "scan is normal", "unremarkable", or does not mention changes for any anatomical section, PRESERVE and output the complete normal findings for that section verbatim WITHOUT the 'BOLD::' prefix.

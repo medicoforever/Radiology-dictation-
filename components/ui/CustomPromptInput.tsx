@@ -505,6 +505,7 @@ const CustomPromptInput: React.FC<{
           onCustomDocxChange({
             ...docxData,
             templateMode: 'single',
+            isUserCustomTemplate: true,
           });
         }
         setAppliedTemplateName(`DOCX ${parsed.fileName}`);
@@ -520,11 +521,34 @@ const CustomPromptInput: React.FC<{
 
   const processFiles = (files: FileList | null) => {
     if (files && files.length > 0) {
-      // Check for DOCX files
+      // Check for DOCX files or ZIP/JSON template packs
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
-        if (file.name.toLowerCase().endsWith('.docx') || file.type.includes('wordprocessingml')) {
+        const lower = file.name.toLowerCase();
+        if (lower.endsWith('.docx') || file.type.includes('wordprocessingml')) {
           handleProcessDocxFile(file, false);
+          return;
+        }
+        if (lower.endsWith('.zip') || file.type.includes('zip')) {
+          setPackMessage(null);
+          setIsInspectingPack(true);
+          setIsModalOpen(true);
+          setActiveTab('saved');
+          inspectTemplatePack(file)
+            .then((pack) => {
+              setInspectedPack(pack);
+              setSelectedPackSourceId(pack.defaultSourceId);
+              const defaultSource = pack.sources.find(s => s.id === pack.defaultSourceId) || pack.sources[0];
+              setPackIncludeSkills(Boolean(defaultSource && defaultSource.withSkillsCount > 0));
+            })
+            .catch((err) => {
+              setInspectedPack(null);
+              setPackMessage({
+                type: 'error',
+                text: err instanceof Error ? err.message : 'Failed to read template pack file.',
+              });
+            })
+            .finally(() => setIsInspectingPack(false));
           return;
         }
       }

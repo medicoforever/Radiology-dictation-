@@ -30,6 +30,191 @@ export interface AstMergeOptions {
   preserveCustomStyle?: boolean;
   /** When true, removes unmatched baseline paragraphs absent from displayFindings. Defaults to !preserveCustomStyle. */
   reconcileRemovedNodes?: boolean;
+  /** Optional reporting radiologist signature replacing placeholder "RADIOLOGIST RADIOLOGIST" lines. Only applied when explicitly provided or dictated. */
+  radiologistName?: string;
+  /** When true (default for preserveCustomStyle), strips drifting mid-body Contd. tables and installs a native Page 2+ running header. */
+  enableContinuationHeader?: boolean;
+  /** Internal: pre-extracted dictated demographics (NAME, AGE_SEX, REF_BY, DATE, ID_NO). */
+  demographics?: Record<string, string>;
+}
+
+function isImpressionHeaderText(text: string): boolean {
+  const t = (text || '').replace(/^BOLD::\s*/i, '').trim().toUpperCase();
+  return /^(IMPRESSION|CONCLUSION|OPINION)\s*:/.test(t) || /^(IMPRESSION|CONCLUSION|OPINION)\s*$/.test(t);
+}
+
+function isSectionHeadingForKeepNext(text: string): boolean {
+  const t = (text || '').replace(/^BOLD::\s*/i, '').trim().toUpperCase();
+  if (!t) return false;
+  if (isImpressionHeaderText(t)) return true;
+  if (/^(PROTOCOL|TECHNIQUE|SCANNING TECHNIQUE|FINDINGS|OBSERVATIONS|CLINICAL PROFILE|CLINICAL HISTORY|INDICATION)\s*:?\s*$/.test(t)) {
+    return true;
+  }
+  return t.length <= 42 && t.endsWith(':') && !t.includes('.');
+}
+
+function isContdTableElement(tbl: Element): boolean {
+  const rows = getDirectChildren(tbl, 'tr');
+  if (rows.length !== 1) return false;
+  const txt = getElementText(tbl).toUpperCase();
+  return /\bCONTD\b/.test(txt);
+}
+
+function isPlaceholderRadiologistLine(text: string): boolean {
+  const t = (text || '').trim().toUpperCase();
+  if (!t) return false;
+  const compact = t.replace(/[^A-Z]/g, '');
+  if (!compact) return false;
+  return /^(RADIOLOGIST)+$/.test(compact);
+}
+
+interface ExtractedDemographicsResult {
+  demographics: Record<string, string>;
+  consumedIndices: Set<number>;
+  dictatedRadiologistName?: string;
+}
+
+function extractDictatedDemographics(findings: string[]): ExtractedDemographicsResult {
+  const demographics: Record<string, string> = {};
+  const consumedIndices = new Set<number>();
+  let dictatedRadiologistName: string | undefined;
+
+  const setField = (rawKey: string, rawVal: string): boolean => {
+    const k = rawKey.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const v = rawVal.replace(/^[:\-\s]+/, '').trim();
+    if (!v) return false;
+    if (k === 'NAME' || k === 'PATIENTNAME' || k === 'PATIENT' || k === 'PTNAME') {
+      demographics.NAME = v;
+      return true;
+    }
+    if (k === 'AGESEX' || k === 'AGEGENDER' || k === 'AGE') {
+      demographics.AGE_SEX = v;
+      return true;
+    }
+    if (k === 'SEX' || k === 'GENDER') {
+      demographics.SEX = v;
+      if (demographics.AGE_SEX && !demographics.AGE_SEX.includes('/')) {
+        demographics.AGE_SEX = `${demographics.AGE_SEX} / ${v}`;
+      }
+      return true;
+    }
+    if (k === 'REFBY' || k === 'REFERREDBY' || k === 'REF' || k === 'REFDOCTOR' || k === 'REFDR' || k === 'DOCTOR') {
+      demographics.REF_BY = v;
+      return true;
+    }
+    if (k === 'DATE' || k === 'SCANDATE' || k === 'EXAMDATE' || k === 'STUDYDATE') {
+      demographics.DATE = v;
+      return true;
+    }
+    if (k === 'IDNO' || k === 'ID' || k === 'UHID' || k === 'MRN' || k === 'REGNO' || k === 'PATIENTID' || k === 'OPNO' || k === 'IPNO') {
+      demographics.ID_NO = v;
+      return true;
+    }
+    return false;
+  };
+
+  for (let i = 0; i < findings.length; i++) {
+    const raw = (findings[i] || '').replace(/^BOLD::\s*/i, '').trim();
+    if (!raw) continue;
+
+    // Optional explicit radiologist signature line (e.g. "RADIOLOGIST: DR. ...")
+    const sigMatch = raw.match(/^(?:RADIOLOGIST|REPORTED\s*BY|CONSULTANT\s*RADIOLOGIST)\s*:\s*(.+)$/i);
+    if (sigMatch && sigMatch[1].trim() && !isPlaceholderRadiologistLine(sigMatch[1])) {
+      dictatedRadiologistName = sigMatch[1].trim();
+      consumedIndices.add(i);
+      continue;
+    }
+
+    // Pipe-delimited demographic row (e.g. "NAME | : Karthik | AGE/SEX | : 32Y/M | ID-NO | : 101")
+    if (raw.includes('|')) {
+      const cols = raw.split('|').map(c => c.trim());
+      let matchedAny = false;
+      for (let c = 0; c < cols.length - 1; c++) {
+        const keyCand = cols[c].replace(/:$/, '').trim();
+        const valCand = cols[c + 1];
+        if (/^(NAME|PATIENT\s*NAME|AGE\s*\/?\s*SEX|AGE|SEX|REF\.?\s*BY|REFERRED\s*BY|DATE|ID[\s\-]*NO\.?|UHID|MRN|REG\.?\s*NO\.?)$/i.test(keyCand)) {
+          if (setField(keyCand, valCand)) {
+            matchedAny = true;
+          }
+          c++; // skip value cell
+        }
+      }
+      if (matchedAny) {
+        consumedIndices.add(i);
+      }
+      continue;
+    }
+
+    // Key: Value standalone demographic line (only near the top of the report)
+    if (i <= 8) {
+      const m = raw.match(/^(NAME|PATIENT\s*NAME|AGE\s*\/?\s*SEX|AGE|SEX|REF\.?\s*BY|REFERRED\s*BY|DATE|ID[\s\-]*NO\.?|UHID|MRN|REG\.?\s*NO\.?)\s*:\s*(.*)$/i);
+      if (m) {
+        setField(m[1], m[2] || '');
+        consumedIndices.add(i);
+      }
+    }
+  }
+
+  return { demographics, consumedIndices, dictatedRadiologistName };
+}
+
+function normalizeHeaderLabelKey(text: string): string | null {
+  const k = (text || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!k) return null;
+  if (k === 'NAME' || k === 'PATIENTNAME' || k === 'PTNAME' || k === 'PATIENT') return 'NAME';
+  if (k === 'AGESEX' || k === 'AGEGENDER' || k === 'AGE') return 'AGE_SEX';
+  if (k === 'SEX' || k === 'GENDER') return 'SEX';
+  if (k === 'REFBY' || k === 'REFERREDBY' || k === 'REF' || k === 'REFDR' || k === 'REFDOCTOR') return 'REF_BY';
+  if (k === 'DATE' || k === 'SCANDATE' || k === 'STUDYDATE' || k === 'REGDATE') return 'DATE';
+  if (k === 'IDNO' || k === 'ID' || k === 'UHID' || k === 'MRN' || k === 'REGNO' || k === 'OPNO' || k === 'IPNO') return 'ID_NO';
+  return null;
+}
+
+function escapeXmlAttrText(s: string): string {
+  return (s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function buildContinuationHeaderXml(
+  nameVal: string,
+  ageSexVal: string,
+  style?: { colorHex?: string; fontFamily?: string; borderHex?: string }
+): string {
+  const colorHex = (style?.colorHex || 'FF0000').replace(/^#/, '').toUpperCase();
+  const borderHex = (style?.borderHex || colorHex).replace(/^#/, '').toUpperCase();
+  const fontFamily = escapeXmlAttrText(style?.fontFamily || 'Calibri');
+  const nameDisp = nameVal ? `: ${escapeXmlAttrText(nameVal)}` : ':';
+  const ageDisp = ageSexVal ? `: ${escapeXmlAttrText(ageSexVal)}` : ':';
+  const cellRPr = `<w:rPr><w:rFonts w:ascii="${fontFamily}" w:hAnsi="${fontFamily}" w:cs="${fontFamily}"/><w:b/><w:color w:val="${colorHex}"/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr>`;
+  const makeCell = (w: number, text: string, align: 'left' | 'right' = 'left') =>
+    `<w:tc><w:tcPr><w:tcW w:w="${w}" w:type="dxa"/></w:tcPr><w:p><w:pPr><w:spacing w:before="0" w:after="0"/><w:jc w:val="${align}"/></w:pPr><w:r>${cellRPr}<w:t xml:space="preserve">${text}</w:t></w:r></w:p></w:tc>`;
+
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:tbl>
+    <w:tblPr>
+      <w:tblW w:w="9360" w:type="dxa"/>
+      <w:tblBorders>
+        <w:top w:val="single" w:sz="4" w:space="0" w:color="${borderHex}"/>
+        <w:bottom w:val="single" w:sz="4" w:space="0" w:color="${borderHex}"/>
+        <w:left w:val="none"/><w:right w:val="none"/><w:insideH w:val="none"/><w:insideV w:val="none"/>
+      </w:tblBorders>
+      <w:tblCellMar><w:top w:w="40" w:type="dxa"/><w:bottom w:w="40" w:type="dxa"/><w:left w:w="60" w:type="dxa"/><w:right w:w="60" w:type="dxa"/></w:tblCellMar>
+    </w:tblPr>
+    <w:tblGrid><w:gridCol w:w="1050"/><w:gridCol w:w="3300"/><w:gridCol w:w="1350"/><w:gridCol w:w="2260"/><w:gridCol w:w="1400"/></w:tblGrid>
+    <w:tr>
+      ${makeCell(1050, 'NAME')}
+      ${makeCell(3300, nameDisp)}
+      ${makeCell(1350, 'AGE/SEX')}
+      ${makeCell(2260, ageDisp)}
+      ${makeCell(1400, 'Contd.,', 'right')}
+    </w:tr>
+  </w:tbl>
+  <w:p><w:pPr><w:spacing w:before="0" w:after="60"/></w:pPr></w:p>
+</w:hdr>`;
 }
 
 export interface DocxTextStyle {
@@ -196,7 +381,7 @@ export async function buildDocumentAstFromDocx(docxBase64: string): Promise<{
       let val: string | undefined = txt;
 
       const upper = txt.toUpperCase();
-      if (upper === 'IMPRESSION:' || upper.startsWith('IMPRESSION:') || upper === 'CONCLUSION:' || upper.startsWith('CONCLUSION:')) {
+      if (isImpressionHeaderText(txt)) {
         pType = 'impression_header';
         impressionHeaderId = nodeId;
         inImpressionSection = true;
@@ -266,16 +451,14 @@ export async function buildDocumentAstFromDocx(docxBase64: string): Promise<{
           cellMap.set(cellId, cells[c_i]);
           const cellText = getElementText(cells[c_i]).trim();
 
-          if (r_i > 0 || rows.length === 1) {
-            ast.push({
-              id: cellId,
-              type: 'table_cell',
-              row_label: rowLabel,
-              col_label: headerLabels[c_i] || '',
-              current_text: cellText,
-              current_val: cellText,
-            });
-          }
+          ast.push({
+            id: cellId,
+            type: 'table_cell',
+            row_label: rowLabel,
+            col_label: headerLabels[c_i] || '',
+            current_text: cellText,
+            current_val: cellText,
+          });
         }
       }
     }
@@ -421,7 +604,14 @@ export async function applyAstMutationsToDocx(
     for (let j = 1; j < tTags.length; j++) tTags[j].textContent = '';
   };
 
-  const applyTextToParagraphRuns = (p: Element, rawText: string, defaultBold?: boolean) => {
+  const applyTextToParagraphRuns = (p: Element, inputRawText: string, defaultBold?: boolean) => {
+    // Strip redundant leading bullet glyphs when paragraph already has native Word <w:numPr> numbering/bullets
+    const hasNativeNumPr = Boolean(p.getElementsByTagName('w:numPr')[0]);
+    let rawText = inputRawText;
+    if (hasNativeNumPr) {
+      rawText = rawText.replace(/^(BOLD::\s*)?[\s\u00a0\u2022\u2023\u2043\u2219\u25cf\u25cb\u25e6\u2756\u2013\u2014\-]+\s*/u, '$1');
+    }
+
     const allRuns = getDirectChildren(p, 'r');
     // If the table cell or paragraph is completely empty (0 runs), auto-create run inheriting parent styles!
     if (allRuns.length === 0) {
@@ -438,6 +628,23 @@ export async function applyAstMutationsToDocx(
     }
 
     const firstRun = allRuns[0];
+    // Inline **bold** segment support (e.g. "ACL shows **complete mid-substance tear**.")
+    if (!rawText.includes('BOLD::') && /\*\*[^*]+\*\*/.test(rawText)) {
+      const segments = rawText.split(/(\*\*[^*]+\*\*)/g).filter(s => s.length > 0);
+      const baseRunTemplate = firstRun.cloneNode(true) as Element;
+      for (let j = allRuns.length - 1; j >= 1; j--) {
+        allRuns[j].parentNode?.removeChild(allRuns[j]);
+      }
+      segments.forEach((seg, idx) => {
+        const isSegBold = seg.startsWith('**') && seg.endsWith('**');
+        const cleanSeg = isSegBold ? seg.slice(2, -2) : seg;
+        const targetRun = idx === 0 ? firstRun : (baseRunTemplate.cloneNode(true) as Element);
+        if (idx > 0) p.appendChild(targetRun);
+        ensureBoldOnRun(targetRun, isSegBold || !!defaultBold);
+        setParagraphTextClearTrailing(targetRun, cleanSeg);
+      });
+      return;
+    }
     if (rawText.includes('BOLD::')) {
       const boldIdx = rawText.indexOf('BOLD::');
       const prefix = rawText.substring(0, boldIdx);
@@ -584,8 +791,7 @@ export async function applyAstMutationsToDocx(
     if (!headerEl) {
       pMap.forEach((el) => {
         if (!headerEl) {
-          const t = getElementText(el).trim().toUpperCase();
-          if (t === 'IMPRESSION:' || t.startsWith('IMPRESSION:') || t === 'CONCLUSION:' || t.startsWith('CONCLUSION:')) {
+          if (isImpressionHeaderText(getElementText(el))) {
             headerEl = el;
           }
         }
@@ -646,14 +852,30 @@ export async function applyAstMutationsToDocx(
       pPr.appendChild(rPr);
       p.appendChild(pPr);
 
-      const r = xmlDoc.createElementNS(W_NS, 'w:r');
-      r.appendChild(rPr.cloneNode(true));
-      setBoldOnRun(r, isBold, !isBold && preserveCustomStyle);
-      const t = xmlDoc.createElementNS(W_NS, 'w:t');
-      t.textContent = rawText;
-      t.setAttribute('xml:space', 'preserve');
-      r.appendChild(t);
-      p.appendChild(r);
+      if (/\*\*[^*]+\*\*/.test(rawText)) {
+        const segments = rawText.split(/(\*\*[^*]+\*\*)/g).filter(s => s.length > 0);
+        for (const seg of segments) {
+          const isSegBold = seg.startsWith('**') && seg.endsWith('**');
+          const cleanSeg = isSegBold ? seg.slice(2, -2) : seg;
+          const r = xmlDoc.createElementNS(W_NS, 'w:r');
+          r.appendChild(rPr.cloneNode(true));
+          setBoldOnRun(r, isSegBold || isBold, !(isSegBold || isBold) && preserveCustomStyle);
+          const t = xmlDoc.createElementNS(W_NS, 'w:t');
+          t.textContent = cleanSeg;
+          t.setAttribute('xml:space', 'preserve');
+          r.appendChild(t);
+          p.appendChild(r);
+        }
+      } else {
+        const r = xmlDoc.createElementNS(W_NS, 'w:r');
+        r.appendChild(rPr.cloneNode(true));
+        setBoldOnRun(r, isBold, !isBold && preserveCustomStyle);
+        const t = xmlDoc.createElementNS(W_NS, 'w:t');
+        t.textContent = rawText;
+        t.setAttribute('xml:space', 'preserve');
+        r.appendChild(t);
+        p.appendChild(r);
+      }
 
       return p;
     };
@@ -722,8 +944,7 @@ export async function applyAstMutationsToDocx(
       // Find IMPRESSION: or CONCLUSION: paragraph in DOM
       pMap.forEach((el) => {
         if (!headerEl) {
-          const t = getElementText(el).trim().toUpperCase();
-          if (t === 'IMPRESSION:' || t.startsWith('IMPRESSION:') || t === 'CONCLUSION:' || t.startsWith('CONCLUSION:')) {
+          if (isImpressionHeaderText(getElementText(el))) {
             headerEl = el;
           }
         }
@@ -1004,11 +1225,195 @@ export async function applyAstMutationsToDocx(
     }
   }
 
-  // 2.8. Normalize Paragraph Spacing & Collapse Consecutive Empty Spacers
+  // 2.7. Fill Dictated Demographics in Body Header Tables, Mail-Merge Tags, Plain-Text Headers & Remove Drifting Contd. Tables
   const bodyEl = xmlDoc.getElementsByTagName('w:body')[0];
-  if (bodyEl && !preserveCustomStyle) {
-    const toRemoveEmptyP: Element[] = [];
+  const demographics = options?.demographics || {};
+  const hasDemographics = Object.keys(demographics).length > 0;
+  let hasBodyPatientHeaderTable = false;
+  let removedDriftingContdTable = false;
+  const contdHeaderStyle: { colorHex?: string; fontFamily?: string; borderHex?: string } = {};
+
+  const captureHeaderTableStyle = (tbl: Element) => {
+    if (!contdHeaderStyle.colorHex) {
+      const cEl = tbl.getElementsByTagName('w:color')[0];
+      const rawC = cEl?.getAttribute('w:val') || cEl?.getAttributeNS(W_NS, 'val') || '';
+      const norm = normalizeHexColor(rawC);
+      if (norm) contdHeaderStyle.colorHex = norm;
+    }
+    if (!contdHeaderStyle.fontFamily) {
+      const fEl = tbl.getElementsByTagName('w:rFonts')[0];
+      const rawF = fEl?.getAttribute('w:ascii') || fEl?.getAttributeNS(W_NS, 'ascii') || fEl?.getAttribute('w:hAnsi') || '';
+      if (rawF && rawF.trim()) contdHeaderStyle.fontFamily = rawF.trim();
+    }
+    if (!contdHeaderStyle.borderHex) {
+      const bEl = tbl.getElementsByTagName('w:top')[0] || tbl.getElementsByTagName('w:bottom')[0];
+      const rawB = bEl?.getAttribute('w:color') || bEl?.getAttributeNS(W_NS, 'color') || '';
+      const normB = normalizeHexColor(rawB);
+      if (normB) contdHeaderStyle.borderHex = normB;
+    }
+  };
+
+  const fillCellPreservingStyle = (targetDoc: Document, tc: Element, labelTc: Element | null, valueStr: string) => {
+    let p = getDirectChildren(tc, 'p')[0];
+    if (!p) {
+      p = targetDoc.createElementNS(W_NS, 'w:p');
+      tc.appendChild(p);
+    }
+    const existingText = getElementText(p).trim();
+    const labelText = labelTc ? getElementText(labelTc).trim() : '';
+    const needsColonPrefix = existingText.startsWith(':') || (!labelText.endsWith(':') && existingText === '');
+    const finalText = needsColonPrefix && !valueStr.startsWith(':') ? `: ${valueStr}` : valueStr;
+
+    const runs = getDirectChildren(p, 'r');
+    if (runs.length === 0) {
+      const newRun = targetDoc.createElementNS(W_NS, 'w:r');
+      const cellPPrRPr = p.getElementsByTagName('w:pPr')[0]?.getElementsByTagName('w:rPr')[0];
+      const labelRPr = labelTc?.getElementsByTagName('w:r')[0]?.getElementsByTagName('w:rPr')[0];
+      const srcRPr = cellPPrRPr || labelRPr;
+      if (srcRPr) newRun.appendChild(srcRPr.cloneNode(true));
+      const t = targetDoc.createElementNS(W_NS, 'w:t');
+      t.setAttribute('xml:space', 'preserve');
+      t.textContent = finalText;
+      newRun.appendChild(t);
+      p.appendChild(newRun);
+    } else {
+      const tTags = runs[0].getElementsByTagName('w:t');
+      if (tTags.length > 0) {
+        tTags[0].textContent = finalText;
+        tTags[0].setAttribute('xml:space', 'preserve');
+        for (let k = 1; k < tTags.length; k++) tTags[k].textContent = '';
+      } else {
+        const t = targetDoc.createElementNS(W_NS, 'w:t');
+        t.setAttribute('xml:space', 'preserve');
+        t.textContent = finalText;
+        runs[0].appendChild(t);
+      }
+      for (let j = 1; j < runs.length; j++) {
+        const lt = runs[j].getElementsByTagName('w:t');
+        for (let k = 0; k < lt.length; k++) lt[k].textContent = '';
+      }
+    }
+  };
+
+  const replaceMailMergeInDoc = (targetDoc: Document) => {
+    if (!hasDemographics) return;
+    const tagMap: Record<string, string | undefined> = {
+      '#NAME#': demographics.NAME,
+      '#REGNO#': demographics.ID_NO,
+      '#AGE#': demographics.AGE_SEX ? demographics.AGE_SEX.split('/')[0].trim() : undefined,
+      '#SEX#': demographics.SEX || (demographics.AGE_SEX && demographics.AGE_SEX.includes('/') ? demographics.AGE_SEX.split('/')[1].trim() : undefined),
+      '#REGDATE#': demographics.DATE,
+      '#REFBY#': demographics.REF_BY,
+    };
+    const pEls = Array.from(targetDoc.getElementsByTagName('w:p'));
+    for (const p of pEls) {
+      const full = getElementText(p);
+      if (!full.includes('#')) continue;
+      let updated = full;
+      let changed = false;
+      for (const [tag, val] of Object.entries(tagMap)) {
+        if (!val) continue;
+        const re = new RegExp(tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+        if (re.test(updated)) {
+          updated = updated.replace(re, val);
+          changed = true;
+        }
+      }
+      if (changed) {
+        const runs = getDirectChildren(p, 'r');
+        if (runs.length > 0) {
+          const tTags = runs[0].getElementsByTagName('w:t');
+          if (tTags.length > 0) {
+            tTags[0].textContent = updated;
+            tTags[0].setAttribute('xml:space', 'preserve');
+            for (let k = 1; k < tTags.length; k++) tTags[k].textContent = '';
+          }
+          for (let j = 1; j < runs.length; j++) {
+            const lt = runs[j].getElementsByTagName('w:t');
+            for (let k = 0; k < lt.length; k++) lt[k].textContent = '';
+          }
+        }
+      }
+    }
+  };
+
+  const fillPatientTableInDoc = (targetDoc: Document, tbl: Element): boolean => {
+    const rows = getDirectChildren(tbl, 'tr');
+    const plainRows = rows.map(tr => getDirectChildren(tr, 'tc').map(tc => getElementText(tc).trim()));
+    if (!isPatientHeaderTableText(plainRows)) return false;
+
+    captureHeaderTableStyle(tbl);
+    if (hasDemographics) {
+      for (const tr of rows) {
+        const tcs = getDirectChildren(tr, 'tc');
+        for (let c = 0; c < tcs.length - 1; c++) {
+          const labelTxt = getElementText(tcs[c]).trim();
+          const key = normalizeHeaderLabelKey(labelTxt);
+          if (!key) continue;
+          const val = demographics[key];
+          if (!val) continue;
+          const nextTxt = getElementText(tcs[c + 1]).trim();
+          if (normalizeHeaderLabelKey(nextTxt)) continue;
+          fillCellPreservingStyle(targetDoc, tcs[c + 1], tcs[c], val);
+          c++;
+        }
+      }
+    }
+    return true;
+  };
+
+  if (bodyEl) {
+    const bodyTables = getDirectChildren(bodyEl, 'tbl');
+    for (const tbl of bodyTables) {
+      if (preserveCustomStyle && options?.enableContinuationHeader !== false && isContdTableElement(tbl)) {
+        captureHeaderTableStyle(tbl);
+        tbl.parentNode?.removeChild(tbl);
+        removedDriftingContdTable = true;
+        continue;
+      }
+      if (fillPatientTableInDoc(xmlDoc, tbl)) {
+        hasBodyPatientHeaderTable = true;
+      }
+    }
+
+    replaceMailMergeInDoc(xmlDoc);
+
+    // Fill plain-text top headers (e.g. 3-line USG headers: NAME :, AGE/SEX :, REF BY :, DATE :, ID-NO :)
+    if (hasDemographics && !hasBodyPatientHeaderTable) {
+      const topParas = getDirectChildren(bodyEl, 'p').slice(0, 6);
+      for (const p of topParas) {
+        const txt = getElementText(p);
+        if (!txt.includes(':')) continue;
+        let updated = txt;
+        let changed = false;
+        const replacements: Array<[RegExp, string | undefined]> = [
+          [/(\bNAME\s*:\s*)(?=\s{2,}|\t|$)/i, demographics.NAME],
+          [/(\bAGE\s*\/?\s*SEX\s*:\s*)(?=\s{2,}|\t|$)/i, demographics.AGE_SEX],
+          [/(\bREF\.?\s*BY\s*:\s*)(?=\s{2,}|\t|$)/i, demographics.REF_BY],
+          [/(\bDATE\s*:\s*)(?=\s{2,}|\t|$)/i, demographics.DATE],
+          [/(\bID[\s\-]*NO\.?\s*:\s*)(?=\s{2,}|\t|$)/i, demographics.ID_NO],
+        ];
+        for (const [re, val] of replacements) {
+          if (val && re.test(updated)) {
+            updated = updated.replace(re, `$1${val}`);
+            changed = true;
+          }
+        }
+        if (changed) {
+          applyTextToParagraphRuns(p, updated, false);
+        }
+      }
+    }
+  }
+
+  // 2.8. Surgical Layout Cleanup (runs on custom templates too):
+  //      stray empty <w:numPr> bullets, blank spacers right after headings, double blanks, keepNext on headings, optional signature replacement
+  const targetRadiologistSig = (options?.radiologistName || '').trim();
+
+  if (bodyEl) {
+    const toRemoveP: Element[] = [];
     let prevWasEmpty = false;
+    let prevWasSectionHeading = false;
 
     for (let i = 0; i < bodyEl.childNodes.length; i++) {
       const child = bodyEl.childNodes[i];
@@ -1016,37 +1421,198 @@ export async function applyAstMutationsToDocx(
       const el = child as Element;
       if (el.localName === 'p' || el.nodeName === 'w:p') {
         const txt = getElementText(el).trim();
+        const hasNumPr = Boolean(el.getElementsByTagName('w:numPr')[0]);
+
         if (!txt) {
+          if (hasNumPr) {
+            toRemoveP.push(el);
+            continue;
+          }
+          if (prevWasSectionHeading) {
+            toRemoveP.push(el);
+            continue;
+          }
           if (prevWasEmpty) {
-            toRemoveEmptyP.push(el);
+            toRemoveP.push(el);
           } else {
             prevWasEmpty = true;
           }
         } else {
           prevWasEmpty = false;
+          prevWasSectionHeading = isSectionHeadingForKeepNext(txt);
+
+          if (prevWasSectionHeading) {
+            let pPr = getDirectChildren(el, 'pPr')[0];
+            if (!pPr) {
+              pPr = xmlDoc.createElementNS(W_NS, 'w:pPr');
+              el.insertBefore(pPr, el.firstChild);
+            }
+            if (!pPr.getElementsByTagName('w:keepNext')[0]) {
+              pPr.appendChild(xmlDoc.createElementNS(W_NS, 'w:keepNext'));
+            }
+          }
+
+          if (targetRadiologistSig && isPlaceholderRadiologistLine(txt)) {
+            applyTextToParagraphRuns(el, targetRadiologistSig, true);
+            let pPr = getDirectChildren(el, 'pPr')[0];
+            if (!pPr) {
+              pPr = xmlDoc.createElementNS(W_NS, 'w:pPr');
+              el.insertBefore(pPr, el.firstChild);
+            }
+            const existingJc = pPr.getElementsByTagName('w:jc')[0];
+            if (existingJc) existingJc.parentNode?.removeChild(existingJc);
+            const jc = xmlDoc.createElementNS(W_NS, 'w:jc');
+            jc.setAttribute('w:val', 'right');
+            pPr.appendChild(jc);
+          }
         }
       } else {
         prevWasEmpty = false;
+        prevWasSectionHeading = false;
       }
     }
 
-    for (const emptyEl of toRemoveEmptyP) {
-      if (emptyEl.parentNode) {
-        emptyEl.parentNode.removeChild(emptyEl);
+    for (const rmEl of toRemoveP) {
+      if (rmEl.parentNode) {
+        rmEl.parentNode.removeChild(rmEl);
+      }
+    }
+  }
+
+  // 2.9. Section-Header Table Filling & Native Page 2+ Continuation Header (<w:titlePg/> + word/header_contd.xml)
+  const serializer = new XMLSerializer();
+  const parserLocal = new DOMParser();
+  const updatedHeaderXmlMap = new Map<string, string>();
+  let existingSectionHeaderHasPatientTable = false;
+
+  for (const [name, entry] of zipEntries) {
+    if (/^word\/header\d*\.xml$/i.test(name)) {
+      const rawHdr = new TextDecoder().decode(entry.data);
+      try {
+        const hdrDoc = parserLocal.parseFromString(rawHdr, 'application/xml');
+        const hdrTables = Array.from(hdrDoc.getElementsByTagName('w:tbl'));
+        let hdrModified = false;
+        for (const tbl of hdrTables) {
+          if (fillPatientTableInDoc(hdrDoc, tbl)) {
+            existingSectionHeaderHasPatientTable = true;
+            if (hasDemographics) hdrModified = true;
+          }
+        }
+        if (hasDemographics) {
+          const beforeText = getElementText(hdrDoc.documentElement);
+          replaceMailMergeInDoc(hdrDoc);
+          if (getElementText(hdrDoc.documentElement) !== beforeText) hdrModified = true;
+        }
+        if (hdrModified) {
+          updatedHeaderXmlMap.set(name, serializer.serializeToString(hdrDoc));
+        }
+      } catch {
+        // leave malformed header untouched
+      }
+    }
+  }
+
+  let injectedContdHeader = false;
+  let replaceExistingHdrName: string | null = null;
+  let contdRelId = '';
+  const shouldInjectContdHeader =
+    preserveCustomStyle &&
+    options?.enableContinuationHeader !== false &&
+    (hasBodyPatientHeaderTable || removedDriftingContdTable) &&
+    !existingSectionHeaderHasPatientTable &&
+    Boolean(bodyEl);
+
+  if (shouldInjectContdHeader && bodyEl) {
+    const sectPr = getDirectChildren(bodyEl, 'sectPr')[0];
+    if (sectPr) {
+      const existingDefaultHdr = Array.from(sectPr.getElementsByTagName('w:headerReference')).find(
+        hr => (hr.getAttribute('w:type') || hr.getAttribute('type') || 'default') === 'default'
+      );
+      if (!existingDefaultHdr) {
+        contdRelId = 'rIdContdHdr99';
+        if (!sectPr.getElementsByTagName('w:titlePg')[0]) {
+          sectPr.appendChild(xmlDoc.createElementNS(W_NS, 'w:titlePg'));
+        }
+        const hdrRef = xmlDoc.createElementNS(W_NS, 'w:headerReference');
+        hdrRef.setAttribute('w:type', 'default');
+        hdrRef.setAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'r:id', contdRelId);
+        sectPr.insertBefore(hdrRef, sectPr.firstChild);
+        injectedContdHeader = true;
+      } else {
+        // LibreOffice-converted .doc files frequently attach a blank word/header1.xml as default header.
+        // If that default header has zero text and zero images/drawings, replace its XML cleanly for Page 2+.
+        const refId =
+          existingDefaultHdr.getAttribute('r:id') ||
+          existingDefaultHdr.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id') ||
+          '';
+        const relsEntry = zipEntries.get('word/_rels/document.xml.rels');
+        if (refId && relsEntry) {
+          const relsDoc = parserLocal.parseFromString(new TextDecoder().decode(relsEntry.data), 'application/xml');
+          const rels = Array.from(relsDoc.getElementsByTagName('Relationship'));
+          const matchedRel = rels.find(r => r.getAttribute('Id') === refId);
+          const rawTarget = matchedRel?.getAttribute('Target') || '';
+          const normTarget = rawTarget.replace(/^\/+/, '').startsWith('word/')
+            ? rawTarget.replace(/^\/+/, '')
+            : `word/${rawTarget.replace(/^\/+/, '')}`;
+          const targetEntry = zipEntries.get(normTarget);
+          if (targetEntry) {
+            try {
+              const targetDoc = parserLocal.parseFromString(new TextDecoder().decode(targetEntry.data), 'application/xml');
+              const targetText = getElementText(targetDoc.documentElement).trim();
+              const hasMedia =
+                targetDoc.getElementsByTagName('w:drawing').length > 0 ||
+                targetDoc.getElementsByTagName('w:pict').length > 0 ||
+                targetDoc.getElementsByTagName('a:blip').length > 0;
+              if (!targetText && !hasMedia) {
+                replaceExistingHdrName = normTarget;
+                if (!sectPr.getElementsByTagName('w:titlePg')[0]) {
+                  sectPr.appendChild(xmlDoc.createElementNS(W_NS, 'w:titlePg'));
+                }
+              }
+            } catch {
+              // keep original header if unparseable
+            }
+          }
+        }
       }
     }
   }
 
   // 3. Serialize modified DOM back into DOCX zip
-  const serializer = new XMLSerializer();
   const shouldNormalizeFonts = !preserveCustomStyle;
   const modifiedDocXml = normalizeDocxXmlPart(serializer.serializeToString(xmlDoc), shouldNormalizeFonts);
+
+  const contdXmlIfNeeded = (injectedContdHeader || replaceExistingHdrName)
+    ? buildContinuationHeaderXml(
+        demographics.NAME || '',
+        demographics.AGE_SEX || '',
+        contdHeaderStyle
+      )
+    : '';
 
   const updatedEntries = new Map<string, Uint8Array>();
   for (const [name, entry] of zipEntries) {
     if (name === 'word/document.xml') {
-      const updatedBytes = new TextEncoder().encode(modifiedDocXml);
-      updatedEntries.set(name, updatedBytes);
+      updatedEntries.set(name, new TextEncoder().encode(modifiedDocXml));
+    } else if (replaceExistingHdrName && name === replaceExistingHdrName) {
+      updatedEntries.set(name, new TextEncoder().encode(contdXmlIfNeeded));
+    } else if (updatedHeaderXmlMap.has(name)) {
+      const normalizedHdr = normalizeDocxXmlPart(updatedHeaderXmlMap.get(name)!, false);
+      updatedEntries.set(name, new TextEncoder().encode(normalizedHdr));
+    } else if (injectedContdHeader && name === 'word/_rels/document.xml.rels') {
+      let relsXml = new TextDecoder().decode(entry.data);
+      if (!relsXml.includes(contdRelId)) {
+        const relTag = `<Relationship Id="${contdRelId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header_contd.xml"/>`;
+        relsXml = relsXml.replace('</Relationships>', `${relTag}</Relationships>`);
+      }
+      updatedEntries.set(name, new TextEncoder().encode(relsXml));
+    } else if (injectedContdHeader && name === '[Content_Types].xml') {
+      let ctXml = new TextDecoder().decode(entry.data);
+      if (!ctXml.includes('/word/header_contd.xml')) {
+        const overrideTag = `<Override PartName="/word/header_contd.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>`;
+        ctXml = ctXml.replace('</Types>', `${overrideTag}</Types>`);
+      }
+      updatedEntries.set(name, new TextEncoder().encode(ctXml));
     } else if (name === 'word/styles.xml' || /^word\/(header|footer)\d*\.xml$/i.test(name)) {
       const rawXml = new TextDecoder().decode(entry.data);
       const normalizeThisPart = name === 'word/styles.xml' && shouldNormalizeFonts;
@@ -1055,6 +1621,10 @@ export async function applyAstMutationsToDocx(
     } else {
       updatedEntries.set(name, entry.data);
     }
+  }
+
+  if (injectedContdHeader) {
+    updatedEntries.set('word/header_contd.xml', new TextEncoder().encode(contdXmlIfNeeded));
   }
 
   return createZip(updatedEntries);
@@ -1077,13 +1647,22 @@ export async function mergeFindingsIntoDocxWithAstEngine(
   const impressionItems: string[] = [];
   let isInImpression = false;
 
+  const {
+    demographics: extractedDemographics,
+    consumedIndices: demographicIndices,
+    dictatedRadiologistName,
+  } = extractDictatedDemographics(findings);
+  const mergedDemographics = { ...extractedDemographics, ...(options?.demographics || {}) };
+
   const titleNode = ast.find(n => n.type === 'title');
   const templateTitleNormalized = (titleNode?.current_text || ast[0]?.current_text || '')
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9]/g, '');
+  let pendingTitleMutation: AstMutation | null = null;
 
   for (let fIdx = 0; fIdx < findings.length; fIdx++) {
+    if (demographicIndices.has(fIdx)) continue;
     const f = findings[fIdx];
     let trimmed = (f || '').trim();
     if (!trimmed) continue;
@@ -1093,16 +1672,25 @@ export async function mergeFindingsIntoDocxWithAstEngine(
     const strippedForTitle = trimmed.replace(/^BOLD::\s*/i, '').trim();
     const normalizedF = strippedForTitle.toLowerCase().replace(/[^a-z0-9]/g, '');
 
-    // Skip the document Title line from body findings (never drop a real dictated finding sentence ending in '.')
+    // Skip unchanged document Title line; if updated (e.g. "MRI [SIDE] KNEE JOINT" -> "MRI – LEFT KNEE"), mutate titleNode in place
     if (templateTitleNormalized && normalizedF === templateTitleNormalized) {
       continue;
     }
-    if (fIdx === 0 && isLikelyStudyTitleLine(strippedForTitle)) {
+    if (!pendingTitleMutation && fIdx <= 4 && isLikelyStudyTitleLine(strippedForTitle)) {
+      if (titleNode && !isVisualFooterLine(strippedForTitle)) {
+        const origTitle = titleNode.current_text || '';
+        const hasPlaceholder = /\[SIDE\]|\[___\]|\bSIDE\b/i.test(origTitle);
+        const origTokens = new Set(origTitle.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(w => w.length >= 2));
+        const newTokens = strippedForTitle.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(w => w.length >= 2);
+        const sharesToken = newTokens.some(w => origTokens.has(w));
+        if (hasPlaceholder || sharesToken) {
+          pendingTitleMutation = { node_id: titleNode.id, new_text: strippedForTitle };
+        }
+      }
       continue;
     }
 
-    const strippedUpper = strippedForTitle.toUpperCase();
-    if (strippedUpper === 'IMPRESSION:' || strippedUpper.startsWith('IMPRESSION:') || strippedUpper === 'CONCLUSION:' || strippedUpper.startsWith('CONCLUSION:')) {
+    if (isImpressionHeaderText(strippedForTitle)) {
       isInImpression = true;
       if (strippedForTitle.includes('###')) {
         const parts = strippedForTitle.split('###').slice(1);
@@ -1111,8 +1699,8 @@ export async function mergeFindingsIntoDocxWithAstEngine(
           if (cleanP && !isVisualFooterLine(cleanP)) impressionItems.push(cleanP);
         }
       } else {
-        // Fallback: extract text after "IMPRESSION:" / "CONCLUSION:" directly (handles colon-separated format)
-        const textAfter = strippedForTitle.replace(/^(IMPRESSION|CONCLUSION):\s*(BOLD::)?\s*/i, '').trim();
+        // Fallback: extract text after "IMPRESSION:" / "IMPRESSION" / "IMPRESSION :" / "CONCLUSION:" / "OPINION:" directly
+        const textAfter = strippedForTitle.replace(/^(IMPRESSION|CONCLUSION|OPINION)\s*:?\s*(BOLD::)?\s*/i, '').trim();
         if (textAfter && !isVisualFooterLine(textAfter)) impressionItems.push(textAfter);
       }
       continue;
@@ -1142,6 +1730,10 @@ export async function mergeFindingsIntoDocxWithAstEngine(
 
   const mutations: AstMutation[] = [];
   const usedNodeIds = new Set<string>();
+  if (pendingTitleMutation) {
+    mutations.push(pendingTitleMutation);
+    usedNodeIds.add(pendingTitleMutation.node_id);
+  }
 
   // A. Process Table Row Findings against table_cell nodes
   const tableCellNodes = ast.filter(n => n.type === 'table_cell');
@@ -1326,7 +1918,15 @@ function extractMedicalKeywords(text: string): Set<string> {
     impressionHeaderId,
     insertions,
     findings,
-    options
+    {
+      ...options,
+      demographics: mergedDemographics,
+      ...(options?.radiologistName !== undefined
+        ? { radiologistName: options.radiologistName }
+        : dictatedRadiologistName
+          ? { radiologistName: dictatedRadiologistName }
+          : {}),
+    }
   );
 }
 
