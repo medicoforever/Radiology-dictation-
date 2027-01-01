@@ -121,6 +121,18 @@ function isVisualFooterLine(text: string): boolean {
   );
 }
 
+function isLikelyStudyTitleLine(text: string): boolean {
+  const clean = (text || '').replace(/^BOLD::\s*/i, '').replace(/[*_~`#]+/g, '').trim();
+  if (!clean || clean.length < 4 || clean.length > 120 || clean.endsWith('.')) return false;
+  if (isVisualFooterLine(clean)) return false;
+  if (/^(?:IMPRESSION|CONCLUSION|FINDINGS|OBSERVATIONS|TECHNIQUE|CLINICAL\s*(?:PROFILE|HISTORY))/i.test(clean)) return false;
+  if (/^(?:MRI|M\.?R\.?I\.?|MR|CT|C\.?T\.?|USG|ULTRASOUND|X-?RAY|NCCT|CECT|HRCT|PET-?CT|PET\/CT|DEXA|MAMMOGRAM|DOPPLER|COLOR\s+DOPPLER|HIGH\s+RESOLUTION|PLAIN|CONTRAST|NON-?CONTRAST|SCAN\s+OF|STUDY\s+OF|EXAMINATION\s+OF|RADIOGRAPH)\b/i.test(clean)) {
+    return true;
+  }
+  const letters = clean.replace(/[^A-Za-z]/g, '');
+  return letters.length >= 4 && clean === clean.toUpperCase() && !clean.includes(':');
+}
+
 /**
  * Parses a DOCX template binary into a Semantic Document AST and maps each node ID to DOM elements.
  */
@@ -162,6 +174,7 @@ export async function buildDocumentAstFromDocx(docxBase64: string): Promise<{
   let tableCounter = 0;
   let inImpressionSection = false;
   let currentSection = 'header';
+  let seenRealTitle = false;
 
   for (let i = 0; i < body.childNodes.length; i++) {
     const node = body.childNodes[i];
@@ -198,10 +211,17 @@ export async function buildDocumentAstFromDocx(docxBase64: string): Promise<{
             impressionSlotIds.push(nodeId);
           }
         }
+      } else if (isVisualFooterLine(txt)) {
+        // Keep greeting ("Thanks for your reference.") and RADIOLOGIST footer lines out of 'title' and 'narrative'
+        pType = 'section_heading';
+        currentSection = nodeIndex <= 2 ? 'header' : 'footer';
       } else if (upper.startsWith('*CLINICAL PROFILE') || upper.startsWith('CLINICAL PROFILE:')) {
         pType = 'clinical_profile';
       } else if (upper.startsWith('TECHNIQUE:') || upper.startsWith('SCANNING TECHNIQUE:') || upper.startsWith('PROTOCOL:')) {
         pType = 'technique';
+      } else if (!seenRealTitle && nodeIndex <= 3 && isLikelyStudyTitleLine(txt)) {
+        pType = 'title';
+        seenRealTitle = true;
       } else if (txt.endsWith(':') || (txt.includes(':') && txt.split(':')[0].split(/\s+/).length <= 4 && !txt.split(':')[1].trim())) {
         pType = 'section_heading';
         label = txt.split(':')[0].trim();
@@ -211,8 +231,9 @@ export async function buildDocumentAstFromDocx(docxBase64: string): Promise<{
         const parts = txt.split(':', 2);
         label = parts[0].trim();
         val = parts[1]?.trim();
-      } else if (nodeIndex === 0) {
+      } else if (!seenRealTitle && nodeIndex === 0) {
         pType = 'title';
+        seenRealTitle = true;
       }
 
       ast.push({
@@ -504,7 +525,7 @@ export async function applyAstMutationsToDocx(
       if (!nid.startsWith('node_') || nid === 'node_0') continue;
       if (nid === impressionHeaderId || impressionSlotIds.includes(nid)) continue;
       const t = getElementText(pEl).trim();
-      if (!t || isVisualFooterLine(t) || t.endsWith(':')) continue;
+      if (!t || isVisualFooterLine(t) || isLikelyStudyTitleLine(t) || t.endsWith(':')) continue;
       if (t.length > 25) {
         templateBodyRPr = extractFirstRunRPr(pEl);
         const pPr = pEl.getElementsByTagName('w:pPr')[0];
@@ -1069,27 +1090,29 @@ export async function mergeFindingsIntoDocxWithAstEngine(
     if (trimmed.startsWith('+-') || trimmed.startsWith('|-') || trimmed.startsWith('+=')) continue;
     if (trimmed.toLowerCase().startsWith('title:')) continue;
 
-    const normalizedF = trimmed.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const strippedForTitle = trimmed.replace(/^BOLD::\s*/i, '').trim();
+    const normalizedF = strippedForTitle.toLowerCase().replace(/[^a-z0-9]/g, '');
 
-    // Skip the document Title line from body findings
-    if (fIdx === 0 && (!trimmed.includes(':') || (templateTitleNormalized && normalizedF === templateTitleNormalized))) {
-      continue;
-    }
+    // Skip the document Title line from body findings (never drop a real dictated finding sentence ending in '.')
     if (templateTitleNormalized && normalizedF === templateTitleNormalized) {
       continue;
     }
+    if (fIdx === 0 && isLikelyStudyTitleLine(strippedForTitle)) {
+      continue;
+    }
 
-    if (trimmed.toUpperCase() === 'IMPRESSION:' || trimmed.toUpperCase().startsWith('IMPRESSION:') || trimmed.toUpperCase() === 'CONCLUSION:' || trimmed.toUpperCase().startsWith('CONCLUSION:')) {
+    const strippedUpper = strippedForTitle.toUpperCase();
+    if (strippedUpper === 'IMPRESSION:' || strippedUpper.startsWith('IMPRESSION:') || strippedUpper === 'CONCLUSION:' || strippedUpper.startsWith('CONCLUSION:')) {
       isInImpression = true;
-      if (trimmed.includes('###')) {
-        const parts = trimmed.split('###').slice(1);
+      if (strippedForTitle.includes('###')) {
+        const parts = strippedForTitle.split('###').slice(1);
         for (const p of parts) {
           const cleanP = p.replace(/^BOLD::\s*/, '').replace(/^[\s\u00a0\u200b\u2022\u2023\u2043\u2219\u25cf\u25cb\u25e6\u2013\u2014\-\u2022\*\d\.]+/gu, '').trim();
           if (cleanP && !isVisualFooterLine(cleanP)) impressionItems.push(cleanP);
         }
       } else {
         // Fallback: extract text after "IMPRESSION:" / "CONCLUSION:" directly (handles colon-separated format)
-        const textAfter = trimmed.replace(/^(IMPRESSION|CONCLUSION):\s*(BOLD::)?\s*/i, '').trim();
+        const textAfter = strippedForTitle.replace(/^(IMPRESSION|CONCLUSION):\s*(BOLD::)?\s*/i, '').trim();
         if (textAfter && !isVisualFooterLine(textAfter)) impressionItems.push(textAfter);
       }
       continue;
@@ -1152,8 +1175,15 @@ export async function mergeFindingsIntoDocxWithAstEngine(
     }
   }
 
-  // B. Process Paragraph Findings against paragraph nodes (NEVER table cells)
-  const paragraphNodes = ast.filter(n => n.type !== 'table_cell' && n.type !== 'impression_header' && n.type !== 'impression_item' && n.type !== 'title');
+  // B. Process Paragraph Findings against paragraph nodes (NEVER table cells, greeting, footer, or study title)
+  const paragraphNodes = ast.filter(n =>
+    n.type !== 'table_cell' &&
+    n.type !== 'impression_header' &&
+    n.type !== 'impression_item' &&
+    n.type !== 'title' &&
+    !isVisualFooterLine(n.current_text) &&
+    !(n.section === 'header' && n.current_text && isLikelyStudyTitleLine(n.current_text))
+  );
   let lastMatchedNodeId: string | undefined;
   const insertions: AstInsertion[] = [];
 
