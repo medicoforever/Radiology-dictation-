@@ -371,6 +371,10 @@ export async function importTemplatePack(
     throw new Error('Selected template pack source is no longer available.');
   }
 
+  const sourcePackName = (pack.fileName || source.label || 'Uploaded Pack').trim();
+  const packSlug = sourcePackName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'pack';
+  const sourcePackId = `pack_${packSlug}`;
+
   const incoming: Array<Omit<UserTemplate, 'createdAt' | 'id' | 'templateId' | 'templateNumber'>> = [];
 
   if (source.kind === 'json_entry') {
@@ -399,6 +403,8 @@ export async function importTemplatePack(
         skillPrompt: options.includeSkills ? t.skillPrompt : undefined,
         modality: t.modality || inferTemplateModality(t.name, t.text),
         category: t.category || t.modality || inferTemplateModality(t.name, t.text),
+        sourcePackId,
+        sourcePackName,
       });
     }
   } else {
@@ -470,6 +476,8 @@ export async function importTemplatePack(
         skillPrompt: matchedSkill,
         modality,
         category: modality === 'CUSTOM' ? 'CUSTOM' : modality,
+        sourcePackId,
+        sourcePackName,
       });
     }
   }

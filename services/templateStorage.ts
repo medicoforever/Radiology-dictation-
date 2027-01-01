@@ -22,6 +22,8 @@ export interface UserTemplate {
   category?: string;
   lines?: string[];
   skillPrompt?: string;
+  sourcePackId?: string;
+  sourcePackName?: string;
 }
 
 const DB_NAME = 'RadiologyDictationTemplatesDB';
@@ -510,6 +512,87 @@ export async function deleteUserTemplate(id: string): Promise<void> {
     console.error('deleteUserTemplate error:', err);
     throw err;
   }
+}
+
+export interface BulkDeleteTemplatesResult {
+  deleted: number;
+  totalCustom: number;
+}
+
+/**
+ * Deletes multiple user-created custom templates in ONE IndexedDB transaction
+ * and triggers ONE Google Drive sync (built-in templates are always protected).
+ */
+export async function deleteUserTemplatesBulk(ids: string[]): Promise<BulkDeleteTemplatesResult> {
+  const safeIds = Array.from(
+    new Set(
+      (ids || []).filter(id => id && !id.startsWith('builtin_') && !id.startsWith('tpl_'))
+    )
+  );
+  if (safeIds.length === 0) {
+    const existing = await getUserTemplates();
+    const totalCustom = existing.filter(t => !t.isBuiltIn && !t.id.startsWith('builtin_') && !t.id.startsWith('tpl_')).length;
+    return { deleted: 0, totalCustom };
+  }
+
+  try {
+    const db = await getDB();
+    if (!db) {
+      throw new Error('Database not available');
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_TEMPLATES, 'readwrite');
+      const store = tx.objectStore(STORE_TEMPLATES);
+      for (const id of safeIds) {
+        store.delete(id);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('Failed to delete templates'));
+      tx.onabort = () => reject(tx.error || new Error('Bulk delete transaction aborted'));
+    });
+
+    const remaining = await getUserTemplates();
+    const totalCustom = remaining.filter(
+      t => !t.isBuiltIn && !t.id.startsWith('builtin_') && !t.id.startsWith('tpl_')
+    ).length;
+
+    if (isDriveConnected()) {
+      syncCustomTemplatesToDrive(remaining).catch(() => {});
+    }
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('radiology_templates_updated'));
+    }
+
+    return { deleted: safeIds.length, totalCustom };
+  } catch (err) {
+    console.error('deleteUserTemplatesBulk error:', err);
+    throw err;
+  }
+}
+
+/**
+ * Deletes all custom templates that were imported from a specific uploaded .zip / .json pack.
+ */
+export async function deleteUploadedPack(packKey: string): Promise<BulkDeleteTemplatesResult> {
+  const all = await getUserTemplates();
+  const customOnly = all.filter(t => !t.isBuiltIn && !t.id.startsWith('builtin_') && !t.id.startsWith('tpl_'));
+  const toDelete = customOnly
+    .filter(t => (t.sourcePackId || t.sourcePackName) === packKey)
+    .map(t => t.id);
+  return deleteUserTemplatesBulk(toDelete);
+}
+
+/**
+ * Deletes ALL user-created custom templates in one transaction (never touches the 300 built-in templates).
+ */
+export async function deleteAllCustomTemplates(): Promise<BulkDeleteTemplatesResult> {
+  const all = await getUserTemplates();
+  const toDelete = all
+    .filter(t => !t.isBuiltIn && !t.id.startsWith('builtin_') && !t.id.startsWith('tpl_'))
+    .map(t => t.id);
+  return deleteUserTemplatesBulk(toDelete);
 }
 
 function spokenWordsToNumber(input: string): number | null {
