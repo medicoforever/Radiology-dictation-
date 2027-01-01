@@ -269,6 +269,25 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
     });
   };
 
+  const handleDownloadAllSeparateDocxs = () => {
+    if (!hasMultiPatients) return;
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    patientSegments.forEach((seg, idx) => {
+      const title = getExportTitle(seg.label);
+      const slug = `${title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '')}-${dateStamp}`;
+      setTimeout(async () => {
+        try {
+          const docxBlob = await generateDocxFromHtml(findingsToRichHtml(seg.findings), title);
+          downloadFile(docxBlob, `${slug || `patient-${idx + 1}`}.docx`, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+        } catch (err) {
+          console.error('Failed to export separate docx, falling back to doc:', err);
+          const htmlDoc = generateWordHtmlDoc(findingsToRichHtml(seg.findings), title);
+          downloadFile(htmlDoc, `${slug || `patient-${idx + 1}`}.doc`, 'application/msword');
+        }
+      }, idx * 240);
+    });
+  };
+
   const handleDownloadAllSeparateRtfs = () => {
     if (!hasMultiPatients) return;
     const dateStamp = new Date().toISOString().slice(0, 10);
@@ -399,6 +418,15 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
               >
                 <DownloadIcon className="w-3.5 h-3.5 shrink-0" />
                 <span>All HTMLs ({patientSegments.length})</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadAllSeparateDocxs}
+                className="flex items-center justify-center gap-1 px-2.5 py-2 sm:py-1.5 min-h-[38px] sm:min-h-0 bg-blue-900/90 hover:bg-blue-950 text-white font-bold text-xs rounded-lg shadow-sm transition-all cursor-pointer touch-manipulation"
+                title="Download a separate Word (.docx) file for each patient report"
+              >
+                <DownloadIcon className="w-3.5 h-3.5 shrink-0" />
+                <span>All DOCXs ({patientSegments.length})</span>
               </button>
               <button
                 type="button"

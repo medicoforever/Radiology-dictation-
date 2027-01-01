@@ -55,7 +55,7 @@ import { getTemplateDocxBase64 } from '../services/builtInTemplates';
 import { buildCombinedTemplateBundle, mergeTemplateImages } from '../services/upcomingTemplateService';
 import ImageIcon from './icons/ImageIcon';
 import { mergeAudioBlobs, triggerAudioDownload } from '../services/audioMerger';
-import { generateDocxFromMarkdown, downloadFile, isTableRowFinding, parseTableRow, parseMarkdownTable, tableToPlainText, isSummaryLeadIn, formatImpressionOutput, isReportTitle as isDocxReportTitle, isAnatomicalSubheading, isPureCorrelationOrRecommendation, sanitizeHtmlForClipboard, escapeHtml, findingsToRichHtml, generateRtfDocument, findingsToStandardHtml } from '../services/docxService';
+import { generateDocxFromMarkdown, generateDocxFromHtml, generateWordHtmlDoc, downloadFile, isTableRowFinding, parseTableRow, parseMarkdownTable, tableToPlainText, isSummaryLeadIn, formatImpressionOutput, isReportTitle as isDocxReportTitle, isAnatomicalSubheading, isPureCorrelationOrRecommendation, sanitizeHtmlForClipboard, escapeHtml, findingsToRichHtml, generateRtfDocument, findingsToStandardHtml } from '../services/docxService';
 import { stopRepeatingInterruptedAlert } from '../services/soundService';
 import RichTextReportEditor from './RichTextReportEditor';
 import type { DocxTemplateData } from './ui/CustomPromptInput';
@@ -95,7 +95,7 @@ interface ResultsDisplayProps {
   onAutoSyncModel?: (winningModel: string, requestedModel: string) => void;
   onReprocess: (extraFiles?: File[]) => void;
   onUpdateFinding: (index: number, newText: string) => void;
-  onAllFindingsUpdate: (findings: string[]) => void;
+  onAllFindingsUpdate: (findings: string[], nextSegments?: PatientReportSegment[]) => void;
   onContinueDictation: (
     newAudioBlob: Blob,
     mergedBlob?: Blob,
@@ -491,8 +491,19 @@ const formatLiveMessageForUser = (rawText: string): string => {
 };
 
 const sanitizeSegmentFileBase = (seg: PatientReportSegment, index: number): string => {
-  const raw = (seg.label || `patient-${index + 1}`).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
-  return raw || `patient-${index + 1}`;
+  const labelPart = (seg.label || `patient-${index + 1}`)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/(^-|-$)/g, '');
+  const tplPart = seg.templateName
+    ? seg.templateName
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/(^-|-$)/g, '')
+        .slice(0, 40)
+    : '';
+  const base = labelPart || `patient-${index + 1}`;
+  return tplPart && !base.includes(tplPart) ? `${base}-${tplPart}` : base;
 };
 
 const formatAudioDuration = (totalSeconds: number): string => {
@@ -691,6 +702,9 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
   const [activePatientTabIndex, setActivePatientTabIndex] = useState<number | null>(null);
   const [editingPatientIndex, setEditingPatientIndex] = useState<number | null>(null);
   const [copiedPatientId, setCopiedPatientId] = useState<string | null>(null);
+  const [exportingPatientDocxIndex, setExportingPatientDocxIndex] = useState<number | null>(null);
+  const [singleMergedTemplateName, setSingleMergedTemplateName] = useState<string | null>(null);
+  const undoPatientSegmentsRef = useRef<PatientReportSegment[] | null>(null);
 
   const patientSegments = useMemo<PatientReportSegment[]>(() => {
     const liveSegments = splitMultiPatientFindings(findings);
@@ -725,7 +739,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
     const updatedSegments = patientSegments.map((seg, idx) =>
       idx === patientIdx ? { ...seg, findings: updatedPatientFindings } : seg
     );
-    onAllFindingsUpdate(joinMultiPatientFindings(updatedSegments));
+    onAllFindingsUpdate(joinMultiPatientFindings(updatedSegments), updatedSegments);
   }, [patientSegments, onAllFindingsUpdate]);
 
   const handleCopyPatientReport = async (seg: PatientReportSegment) => {
@@ -755,6 +769,26 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
     downloadFile(htmlContent, `${base}.html`, 'text/html;charset=utf-8');
   };
 
+  const handleDownloadPatientDocx = async (seg: PatientReportSegment, index: number) => {
+    const base = sanitizeSegmentFileBase(seg, index);
+    const title = seg.templateName
+      ? `${seg.label || `Patient ${index + 1}`} - ${seg.templateName} Report`
+      : `${seg.label || `Patient ${index + 1}`} Report`;
+    setExportingPatientDocxIndex(index);
+    try {
+      const richHtml = findingsToRichHtml(seg.findings);
+      const docxBlob = await generateDocxFromHtml(richHtml, title);
+      downloadFile(docxBlob, `${base}.docx`, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+    } catch (err) {
+      console.error('Failed to export patient DOCX, falling back to DOC:', err);
+      const richHtml = findingsToRichHtml(seg.findings);
+      const htmlDoc = generateWordHtmlDoc(richHtml, title);
+      downloadFile(htmlDoc, `${base}.doc`, 'application/msword');
+    } finally {
+      setExportingPatientDocxIndex(prev => (prev === index ? null : prev));
+    }
+  };
+
   const handleDownloadPatientRtf = (seg: PatientReportSegment, index: number) => {
     const base = sanitizeSegmentFileBase(seg, index);
     const richHtml = findingsToRichHtml(seg.findings);
@@ -769,6 +803,13 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
     });
   };
 
+  const handleDownloadAllPatientsDocx = () => {
+    if (patientSegments.length === 0) return;
+    patientSegments.forEach((seg, idx) => {
+      setTimeout(() => { void handleDownloadPatientDocx(seg, idx); }, idx * 240);
+    });
+  };
+
   const handleDownloadAllPatientsRtf = () => {
     if (patientSegments.length === 0) return;
     patientSegments.forEach((seg, idx) => {
@@ -779,6 +820,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
   // Detect if user is in "Merging with template" mode using comprehensive detector
   const detectedTemplate = detectAndExtractTemplate(customPrompt, customImages, customDocx);
   const isTemplateMergeMode = Boolean(
+    singleMergedTemplateName ||
     detectedTemplate.isTemplateMode ||
     customDocx ||
     (customImages && customImages.length > 0) ||
@@ -790,13 +832,15 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
     ))
   );
 
-  const activeTemplateName = detectedTemplate.templateName
-    ? detectedTemplate.templateName
-    : (customDocx?.name
-      ? customDocx.name.replace(/\.[^/.]+$/, '').replace(/^\d+[-_ ]*/, '')
-      : (customImages && customImages.length > 0
-        ? 'Reference Image Template'
-        : (customPrompt?.match(/normal (.*?) report template/i)?.[1] || 'Radiology Template')));
+  const activeTemplateName = singleMergedTemplateName
+    ? singleMergedTemplateName
+    : (detectedTemplate.templateName
+      ? detectedTemplate.templateName
+      : (customDocx?.name
+        ? customDocx.name.replace(/\.[^/.]+$/, '').replace(/^\d+[-_ ]*/, '')
+        : (customImages && customImages.length > 0
+          ? 'Reference Image Template'
+          : (customPrompt?.match(/normal (.*?) report template/i)?.[1] || 'Radiology Template'))));
 
   // State to toggle RTF editor view (defaults to open in template merge mode, auto-opens on any template addition)
   const [showRtfEditor, setShowRtfEditor] = useState<boolean>(true);
@@ -863,7 +907,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
   useEffect(() => {
     if (
       isLive ||
-      isTemplateMergeMode ||
+      (!hasMultiplePatients && isTemplateMergeMode) ||
       isMergingTemplate ||
       !suggestionKey ||
       isUpiGatewayActive()
@@ -878,8 +922,8 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
     const ctrl = new AbortController();
 
     if (hasMultiplePatients) {
-      // Evaluate each patient independently so Patient 1 (e.g. CT Brain) and Patient 2 (e.g. X-Ray Chest)
-      // each receive their own accurate ranked template suggestions.
+      // Evaluate each unmerged patient independently so Patient 1 (e.g. CT Brain) and Patient 2 (e.g. X-Ray Chest)
+      // each receive their own accurate ranked template suggestions, and merging Patient 1 never suppresses Patient 2.
       const timer = setTimeout(() => {
         const nextLoading: Record<number, boolean> = {};
         const nextSuggestions: Record<number, RankedTemplateSuggestion[]> = {};
@@ -888,7 +932,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
           const segKey = patientSuggestionKeys[idx];
           const cacheKey = `${templateSuggestionScope}::${segKey}`;
           const segTextLen = seg.findings.join(' ').trim().length;
-          if (!segKey || segTextLen < 20 || dismissedPatientKeys[idx] === segKey) {
+          if (seg.templateName || !segKey || segTextLen < 20 || dismissedPatientKeys[idx] === segKey) {
             nextSuggestions[idx] = [];
             nextLoading[idx] = false;
             return;
@@ -1040,6 +1084,13 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
           : hasMultiplePatients && activePatientTabIndex !== null
             ? activePatientTabIndex
             : null;
+    if (hasMultiplePatients && (resolvedTargetIdx === null || resolvedTargetIdx < 0 || resolvedTargetIdx >= patientSegments.length)) {
+      setIsTemplateModalOpen(false);
+      setPreviewTemplateTarget(null);
+      setMergeTargetPatientIndex(null);
+      showNotification('Select a patient tab (or click Merge Template on a patient card) so each patient stays segregated as a separate report.');
+      return;
+    }
     const isScopedToPatient =
       hasMultiplePatients &&
       resolvedTargetIdx !== null &&
@@ -1062,6 +1113,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
       phase: 'attempting',
     });
     setUndoState(findings); // Save snapshot for instant undo
+    undoPatientSegmentsRef.current = hasMultiplePatients ? patientSegments.map(s => ({ ...s })) : null;
 
     const templates = Array.isArray(template) ? template : [template];
     const bundle = await buildCombinedTemplateBundle(templates);
@@ -1112,11 +1164,13 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
             ? { ...seg, findings: merged, templateName }
             : seg
         );
-        onAllFindingsUpdate(joinMultiPatientFindings(updatedSegments));
-        showNotification(`Merged ${patientSegments[resolvedTargetIdx].label} with ${templateName}!`);
+        onAllFindingsUpdate(joinMultiPatientFindings(updatedSegments), updatedSegments);
+        setEditingPatientIndex(resolvedTargetIdx);
+        showNotification(`Merged ${patientSegments[resolvedTargetIdx].label} with ${templateName} — separate HTML, DOCX & RTF ready!`);
       } else {
+        setSingleMergedTemplateName(templateName);
         onAllFindingsUpdate(merged);
-        showNotification(`Merged with ${templateName}!`);
+        showNotification(`Merged with ${templateName} — HTML, DOCX & RTF ready!`);
       }
       setShowRtfEditor(true);
     } catch (err) {
@@ -2838,7 +2892,13 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
       if (deleteUndoIntervalRef.current) clearInterval(deleteUndoIntervalRef.current);
       setDeleteUndoCountdown(0);
       setDeleteUndoToastVisible(false);
-      onAllFindingsUpdate(undoState);
+      if (undoPatientSegmentsRef.current) {
+        onAllFindingsUpdate(undoState, undoPatientSegmentsRef.current);
+        undoPatientSegmentsRef.current = null;
+      } else {
+        setSingleMergedTemplateName(null);
+        onAllFindingsUpdate(undoState);
+      }
       setUndoState(null); // Can only undo once.
       showNotification('Finding restored!');
     }
@@ -2869,11 +2929,15 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
           setMergeTargetPatientIndex(null);
         }}
         templates={REPORT_TEMPLATES}
-        onSelectTemplate={handleSelectTemplateToMerge}
-        onSelectTemplates={handleSelectTemplateToMerge}
+        onSelectTemplate={(t) => handleSelectTemplateToMerge(t)}
+        onSelectTemplates={(ts) => handleSelectTemplateToMerge(ts)}
         currentPrompt={customDocx?.templatePrompt || customPrompt}
         initialPreviewTemplate={previewTemplateTarget}
-        suggestedTemplates={templateSuggestions}
+        suggestedTemplates={
+          hasMultiplePatients && mergeTargetPatientIndex !== null
+            ? (suggestionsByPatientIndex[mergeTargetPatientIndex] || [])
+            : templateSuggestions
+        }
       />
       {copier && copier.visible && (
         <SelectionCopier 
@@ -3046,6 +3110,11 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  if (hasMultiplePatients && activePatientTabIndex === null) {
+                    showNotification('Pick a patient tab (e.g. Patient 1 / Patient 2) or click Merge Template on a patient card below.');
+                    return;
+                  }
+                  setMergeTargetPatientIndex(hasMultiplePatients ? activePatientTabIndex : null);
                   setPreviewTemplateTarget(null);
                   setIsTemplateModalOpen(true);
                 }}
@@ -3054,7 +3123,11 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                 title="Select a normal report template and merge with the current dictation findings"
               >
                 <SparklesIcon className="w-3.5 h-3.5 text-yellow-300" />
-                <span>Merge with Template</span>
+                <span>
+                  {hasMultiplePatients && activePatientTabIndex !== null && patientSegments[activePatientTabIndex]
+                    ? `Merge ${patientSegments[activePatientTabIndex].label}`
+                    : 'Merge with Template'}
+                </span>
               </button>
 
               <button
@@ -3072,7 +3145,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
           </div>
 
           {/* Smart Ranked Template Suggester (`gemini-decision-2`, preview first before merging — never auto-overwrites) */}
-          {!isLive && !isTemplateMergeMode && !isMergingTemplate && (!hasMultiplePatients || activePatientTabIndex !== null) && (hasMultiplePatients && activePatientTabIndex !== null ? dismissedPatientKeys[activePatientTabIndex] !== patientSuggestionKeys[activePatientTabIndex] : dismissedSuggestionKey !== suggestionKey) && (isSuggestingTemplates || templateSuggestions.length > 0 || templateSuggestionScope === 'custom_only') && (
+          {!isLive && (!hasMultiplePatients ? !isTemplateMergeMode : (activePatientTabIndex !== null && !patientSegments[activePatientTabIndex]?.templateName)) && !isMergingTemplate && (hasMultiplePatients && activePatientTabIndex !== null ? dismissedPatientKeys[activePatientTabIndex] !== patientSuggestionKeys[activePatientTabIndex] : dismissedSuggestionKey !== suggestionKey) && (isSuggestingTemplates || templateSuggestions.length > 0 || templateSuggestionScope === 'custom_only') && (
             <div className="mt-2.5 px-2.5 py-2.5 rounded-xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                 <span className="font-bold text-emerald-800 dark:text-emerald-300">
@@ -3338,6 +3411,34 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
               </h3>
             </div>
             <div className="flex flex-wrap items-center gap-2">
+              <div
+                className="inline-flex items-center bg-white/90 dark:bg-slate-900 p-0.5 rounded-lg border border-emerald-200 dark:border-emerald-800 text-[10px]"
+                role="group"
+                aria-label="Template suggestion source for all patients"
+              >
+                {([
+                  { id: 'both', label: 'Both' },
+                  { id: 'custom_only', label: 'Custom' },
+                  { id: 'builtin_only', label: 'Built-in' },
+                ] as const).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => handleChangeSuggestionScope(opt.id)}
+                    className={`px-2 py-0.5 rounded-md font-bold transition-colors cursor-pointer ${
+                      templateSuggestionScope === opt.id
+                        ? opt.id === 'custom_only'
+                          ? 'bg-purple-600 text-white shadow-2xs'
+                          : opt.id === 'builtin_only'
+                            ? 'bg-blue-600 text-white shadow-2xs'
+                            : 'bg-emerald-600 text-white shadow-2xs'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-emerald-50 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
               <button
                 type="button"
                 onClick={handleDownloadAllPatientsHtml}
@@ -3345,6 +3446,14 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
               >
                 <DownloadIcon className="w-3.5 h-3.5" />
                 Download All Separate HTMLs
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadAllPatientsDocx}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold shadow-xs cursor-pointer"
+              >
+                <DownloadIcon className="w-3.5 h-3.5" />
+                Download All Separate DOCXs
               </button>
               <button
                 type="button"
@@ -3404,10 +3513,14 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                       <span className="text-xs sm:text-sm font-bold text-slate-800 dark:text-slate-100">
                         {seg.label}
                       </span>
-                      <div className="flex items-center gap-1.5">
-                        {seg.templateName && (
-                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300 border border-blue-200 dark:border-blue-800">
-                            {seg.templateName}
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {seg.templateName ? (
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-100 text-blue-800 dark:bg-blue-950/70 dark:text-blue-200 border border-blue-300 dark:border-blue-700">
+                            Merged: {seg.templateName}
+                          </span>
+                        ) : (
+                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
+                            Separate Report
                           </span>
                         )}
                         <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
@@ -3420,7 +3533,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                         {previewText}
                       </p>
                     )}
-                    {!isLive && !isTemplateMergeMode && !isMergingTemplate && activePatientTabIndex === null && (() => {
+                    {!isLive && !seg.templateName && !isMergingTemplate && activePatientTabIndex === null && (() => {
                       const segKey = patientSuggestionKeys[idx];
                       if (!segKey || dismissedPatientKeys[idx] === segKey) return null;
                       const ptSugs = suggestionsByPatientIndex[idx] || [];
@@ -3498,6 +3611,20 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                   <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-slate-100 dark:border-slate-800">
                     <button
                       type="button"
+                      onClick={() => {
+                        setMergeTargetPatientIndex(idx);
+                        setPreviewTemplateTarget(null);
+                        setIsTemplateModalOpen(true);
+                      }}
+                      disabled={isMergingTemplate}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold bg-amber-600 hover:bg-amber-700 text-white cursor-pointer disabled:opacity-50"
+                      title={seg.templateName ? `Change template merged into ${seg.label}` : `Pick a template to merge into ${seg.label} only`}
+                    >
+                      <SparklesIcon className="w-3.5 h-3.5 text-yellow-200" />
+                      {seg.templateName ? 'Change Template' : 'Merge Template'}
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => handleCopyPatientReport(seg)}
                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white cursor-pointer"
                     >
@@ -3510,7 +3637,17 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold bg-emerald-700 hover:bg-emerald-800 text-white cursor-pointer"
                     >
                       <DownloadIcon className="w-3.5 h-3.5" />
-                      Download HTML
+                      HTML
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { void handleDownloadPatientDocx(seg, idx); }}
+                      disabled={exportingPatientDocxIndex === idx}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold bg-blue-800 hover:bg-blue-900 text-white cursor-pointer disabled:opacity-50"
+                      title={`Download Word (.docx) file for ${seg.label} only`}
+                    >
+                      <DownloadIcon className="w-3.5 h-3.5" />
+                      {exportingPatientDocxIndex === idx ? 'DOCX...' : 'DOCX'}
                     </button>
                     <button
                       type="button"
@@ -3518,7 +3655,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold bg-indigo-700 hover:bg-indigo-800 text-white cursor-pointer"
                     >
                       <DownloadIcon className="w-3.5 h-3.5" />
-                      Download RTF
+                      RTF
                     </button>
                     <button
                       type="button"
@@ -3529,7 +3666,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                           : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 dark:border-slate-700'
                       }`}
                     >
-                      {isEditingThis ? 'Close Editor' : 'Edit in RTF'}
+                      {isEditingThis ? 'Close Editor' : 'Formatted Editor'}
                     </button>
                   </div>
                 </div>
@@ -3538,7 +3675,29 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
           </div>
 
           {editingPatientIndex !== null && patientSegments[editingPatientIndex] && (
-            <div className="pt-2">
+            <div className="pt-2 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800 text-xs">
+                <div>
+                  <span className="font-bold text-blue-900 dark:text-blue-200">
+                    Formatted Report Editor — {patientSegments[editingPatientIndex].label}
+                  </span>
+                  <span className="ml-2 text-blue-700 dark:text-blue-300 font-medium">
+                    {patientSegments[editingPatientIndex].templateName
+                      ? `Template: ${patientSegments[editingPatientIndex].templateName}`
+                      : 'Separate Unmerged Report'}
+                  </span>
+                  <span className="block text-[11px] text-slate-600 dark:text-slate-400">
+                    Edits and exports below (Copy Rich Text, Copy HTML, HTML, Word .docx, RTF, Print) apply ONLY to this patient.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setEditingPatientIndex(null)}
+                  className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-white dark:bg-slate-800 border border-blue-200 dark:border-blue-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer"
+                >
+                  Close Editor
+                </button>
+              </div>
               <RichTextReportEditor
                 findings={patientSegments[editingPatientIndex].findings}
                 templateName={patientSegments[editingPatientIndex].templateName || (isTemplateMergeMode ? activeTemplateName : null)}
@@ -4758,9 +4917,10 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
               onClick={handleDownloadHTML}
               disabled={!findings || findings.length === 0}
               className="bg-emerald-700 text-white font-bold py-2.5 px-5 rounded-xl hover:bg-emerald-800 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:ring-opacity-50 transition-all shadow-sm disabled:bg-emerald-300 dark:disabled:bg-emerald-900/40 disabled:cursor-not-allowed w-full lg:w-auto flex items-center justify-center gap-2 min-h-[44px]"
+              title={hasMultiplePatients ? 'Download all patients together in one combined HTML file' : 'Download report as HTML'}
             >
               <DownloadIcon className="w-4 h-4" />
-              Download HTML
+              {hasMultiplePatients ? 'Combined HTML' : 'Download HTML'}
             </button>
             {hasMultiplePatients && (
               <>
@@ -4771,6 +4931,14 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                 >
                   <DownloadIcon className="w-4 h-4" />
                   Download All Separate HTMLs ({patientSegments.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadAllPatientsDocx}
+                  className="bg-blue-700 text-white font-bold py-2.5 px-5 rounded-xl hover:bg-blue-800 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-opacity-50 transition-all shadow-sm w-full lg:w-auto flex items-center justify-center gap-2 min-h-[44px]"
+                >
+                  <DownloadIcon className="w-4 h-4" />
+                  Download All Separate DOCXs ({patientSegments.length})
                 </button>
                 <button
                   type="button"
