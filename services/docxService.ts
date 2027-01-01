@@ -97,13 +97,93 @@ export function base64ToUint8Array(base64: string): Uint8Array {
   return bytes;
 }
 
+async function inflateZipEntryData(compressedData: Uint8Array, method: number): Promise<Uint8Array> {
+  if (method === 8 && typeof DecompressionStream !== 'undefined') {
+    try {
+      const ds = new DecompressionStream('deflate-raw');
+      const writer = ds.writable.getWriter();
+      writer.write(compressedData as BufferSource);
+      writer.close();
+      const response = new Response(ds.readable);
+      const buf = await response.arrayBuffer();
+      return new Uint8Array(buf);
+    } catch {
+      return compressedData;
+    }
+  }
+  return compressedData;
+}
+
 export async function parseZip(buffer: ArrayBuffer | ArrayBufferLike): Promise<Map<string, ZipEntry>> {
   const view = new DataView(buffer);
   const bytes = new Uint8Array(buffer);
   const entries = new Map<string, ZipEntry>();
-  let offset = 0;
   const len = bytes.length;
+  const decoder = new TextDecoder('utf-8');
 
+  // 1. Prefer Central Directory (handles data-descriptor / streamed ZIPs from macOS, Android, Python, etc.)
+  const minEocdSize = 22;
+  const maxCommentLen = 65535;
+  let eocdOffset = -1;
+  const searchStart = Math.max(0, len - minEocdSize - maxCommentLen);
+  for (let i = len - minEocdSize; i >= searchStart; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+
+  if (eocdOffset !== -1 && eocdOffset + 22 <= len) {
+    const cdSize = view.getUint32(eocdOffset + 12, true);
+    const cdOffset = view.getUint32(eocdOffset + 16, true);
+    const cdEnd = Math.min(len, cdOffset + cdSize);
+
+    let pos = cdOffset;
+    let parsedAny = false;
+    while (pos + 46 <= cdEnd) {
+      if (view.getUint32(pos, true) !== 0x02014b50) break;
+
+      const method = view.getUint16(pos + 10, true);
+      const crc32 = view.getUint32(pos + 16, true);
+      const compressedSize = view.getUint32(pos + 20, true);
+      const nameLen = view.getUint16(pos + 28, true);
+      const extraLen = view.getUint16(pos + 30, true);
+      const commentLen = view.getUint16(pos + 32, true);
+      const localHeaderOffset = view.getUint32(pos + 42, true);
+
+      const nameStart = pos + 46;
+      const nameEnd = nameStart + nameLen;
+      if (nameEnd > len) break;
+      const name = decoder.decode(bytes.subarray(nameStart, nameEnd));
+
+      if (localHeaderOffset + 30 <= len && view.getUint32(localHeaderOffset, true) === 0x04034b50) {
+        const lNameLen = view.getUint16(localHeaderOffset + 26, true);
+        const lExtraLen = view.getUint16(localHeaderOffset + 28, true);
+        const dataStart = localHeaderOffset + 30 + lNameLen + lExtraLen;
+        const dataEnd = dataStart + compressedSize;
+        if (dataEnd <= len) {
+          const compressedData = bytes.slice(dataStart, dataEnd);
+          const uncompressedData = await inflateZipEntryData(compressedData, method);
+          entries.set(name, {
+            name,
+            data: uncompressedData,
+            method,
+            crc32,
+          });
+          parsedAny = true;
+        }
+      }
+
+      pos = nameEnd + extraLen + commentLen;
+    }
+
+    if (parsedAny) {
+      return entries;
+    }
+  }
+
+  // 2. Fallback: sequential local file header scan
+  let offset = 0;
   while (offset + 30 <= len) {
     const sig = view.getUint32(offset, true);
     if (sig !== 0x04034b50) break;
@@ -111,30 +191,15 @@ export async function parseZip(buffer: ArrayBuffer | ArrayBufferLike): Promise<M
     const method = view.getUint16(offset + 8, true);
     const crc32 = view.getUint32(offset + 14, true);
     const compressedSize = view.getUint32(offset + 18, true);
-    const uncompressedSize = view.getUint32(offset + 22, true);
     const nameLen = view.getUint16(offset + 26, true);
     const extraLen = view.getUint16(offset + 28, true);
 
     const nameBytes = bytes.slice(offset + 30, offset + 30 + nameLen);
-    const name = new TextDecoder('utf-8').decode(nameBytes);
+    const name = decoder.decode(nameBytes);
 
     const dataStart = offset + 30 + nameLen + extraLen;
     const compressedData = bytes.slice(dataStart, dataStart + compressedSize);
-    let uncompressedData: Uint8Array = compressedData;
-
-    if (method === 8 && typeof DecompressionStream !== 'undefined') {
-      try {
-        const ds = new DecompressionStream('deflate-raw');
-        const writer = ds.writable.getWriter();
-        writer.write(compressedData);
-        writer.close();
-        const response = new Response(ds.readable);
-        const buf = await response.arrayBuffer();
-        uncompressedData = new Uint8Array(buf);
-      } catch (e) {
-        uncompressedData = compressedData;
-      }
-    }
+    const uncompressedData = await inflateZipEntryData(compressedData, method);
 
     entries.set(name, {
       name,
