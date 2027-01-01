@@ -106,6 +106,9 @@ export const setUpcomingTemplate = async (template: ReportTemplate | ReportTempl
       templateIds: cleanIds,
       templateMode: 'merge',
       ...(combinedSkill ? { skillPrompt: combinedSkill } : {}),
+      isUserCustomTemplate: template.some(
+        t => Boolean(t.isCustom) || (!t.isBuiltIn && !String(t.id || '').startsWith('builtin_') && !String(t.id || '').startsWith('tpl_'))
+      ),
     };
 
     const config: UpcomingTemplateConfig = {
@@ -163,6 +166,9 @@ export const setUpcomingTemplate = async (template: ReportTemplate | ReportTempl
     templateIds: tagToken ? [tagToken] : undefined,
     templateMode: 'single',
     ...(singleSkill ? { skillPrompt: singleSkill } : {}),
+    isUserCustomTemplate:
+      Boolean(template.isCustom) ||
+      (!template.isBuiltIn && !String(template.id || '').startsWith('builtin_') && !String(template.id || '').startsWith('tpl_')),
   };
 
   const config: UpcomingTemplateConfig = {
