@@ -243,6 +243,41 @@ export function mergeTemplateImages(
 }
 
 /**
+ * Replaces images previously contributed by an active merged template with the new
+ * template's images, while preserving every user-attached image untouched.
+ */
+export function replaceTemplateImages(
+  currentImages: Array<{ data: string; mimeType: string }> | null | undefined,
+  previousTemplateImageData: ReadonlySet<string> | null | undefined,
+  incomingTemplateImages: Array<{ data: string; mimeType: string }> | null | undefined
+): {
+  combinedImages: Array<{ data: string; mimeType: string }>;
+  nextTemplateImageData: Set<string>;
+  removedCount: number;
+} {
+  const prevSet = previousTemplateImageData || new Set<string>();
+  const userOnly: Array<{ data: string; mimeType: string }> = [];
+  let removedCount = 0;
+  for (const img of currentImages || []) {
+    if (!img?.data) continue;
+    if (prevSet.has(img.data)) {
+      removedCount += 1;
+      continue;
+    }
+    userOnly.push({ data: img.data, mimeType: img.mimeType || 'image/png' });
+  }
+  const userOnlyData = new Set(userOnly.map(img => img.data));
+  const combinedImages = mergeTemplateImages(userOnly, incomingTemplateImages);
+  const nextTemplateImageData = new Set<string>();
+  for (const img of incomingTemplateImages || []) {
+    if (img?.data && !userOnlyData.has(img.data)) {
+      nextTemplateImageData.add(img.data);
+    }
+  }
+  return { combinedImages, nextTemplateImageData, removedCount };
+}
+
+/**
  * Canonicalizes a raw template ID token:
  * - '1' / 'tpl_1' / 'builtin_tpl_001' -> 'tpl_001'
  * - 'add_128' / 'add 128' / 'tpl_add_128' / 'add underscore 128' -> 'tpl_add_128'
