@@ -22,6 +22,7 @@ export interface UserTemplate {
   category?: string;
   lines?: string[];
   skillPrompt?: string;
+  globalSkillPrompt?: string;
   sourcePackId?: string;
   sourcePackName?: string;
 }
@@ -593,6 +594,80 @@ export async function deleteAllCustomTemplates(): Promise<BulkDeleteTemplatesRes
     .filter(t => !t.isBuiltIn && !t.id.startsWith('builtin_') && !t.id.startsWith('tpl_'))
     .map(t => t.id);
   return deleteUserTemplatesBulk(toDelete);
+}
+
+/**
+ * Composes an optional pack-level global skill and an optional per-template skill cleanly
+ * without duplicating identical text. Never touches built-in templates.
+ */
+export function composeSkillPrompt(
+  globalSkill?: string,
+  templateSkill?: string,
+  templateLabel?: string
+): string | undefined {
+  const g = (globalSkill || '').trim();
+  const s = (templateSkill || '').trim();
+  if (!g && !s) return undefined;
+  if (g && !s) return g;
+  if (!g && s) {
+    return templateLabel ? `[TEMPLATE INSTRUCTIONS FOR "${templateLabel}"]: ${s}` : s;
+  }
+  if (g === s) return g;
+  const tplBlock = templateLabel ? `[TEMPLATE-SPECIFIC SKILL FOR "${templateLabel}"]:\n${s}` : `=== TEMPLATE-SPECIFIC SKILL RULES ===\n${s}`;
+  return `=== GLOBAL PACK SKILL RULES ===\n${g}\n\n${tplBlock}`;
+}
+
+/**
+ * Updates (or clears) globalSkillPrompt for every custom template imported from a specific pack
+ * in ONE IndexedDB transaction and ONE Google Drive sync (built-in templates are strictly protected).
+ */
+export async function updateUploadedPackGlobalSkill(
+  packKey: string,
+  globalSkillPrompt?: string
+): Promise<{ updated: number }> {
+  const cleanSkill = (globalSkillPrompt || '').trim() || undefined;
+  const db = await getDB();
+  if (!db) {
+    throw new Error('Database not available');
+  }
+
+  const all = await getUserTemplates();
+  const targets = all.filter(
+    t =>
+      !t.isBuiltIn &&
+      !t.id.startsWith('builtin_') &&
+      !t.id.startsWith('tpl_') &&
+      (t.sourcePackId || t.sourcePackName) === packKey
+  );
+  if (targets.length === 0) {
+    return { updated: 0 };
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_TEMPLATES, 'readwrite');
+    const store = tx.objectStore(STORE_TEMPLATES);
+    for (const tpl of targets) {
+      const updatedTpl: UserTemplate = { ...tpl };
+      if (cleanSkill) {
+        updatedTpl.globalSkillPrompt = cleanSkill;
+      } else {
+        delete updatedTpl.globalSkillPrompt;
+      }
+      store.put(updatedTpl);
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('Failed to update global pack skill'));
+    tx.onabort = () => reject(tx.error || new Error('Update global pack skill aborted'));
+  });
+
+  if (isDriveConnected()) {
+    getUserTemplates().then(remaining => syncCustomTemplatesToDrive(remaining)).catch(() => {});
+  }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('radiology_templates_updated'));
+  }
+
+  return { updated: targets.length };
 }
 
 function spokenWordsToNumber(input: string): number | null {

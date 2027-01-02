@@ -14,7 +14,7 @@ import ImageIcon from '../icons/ImageIcon';
 import CloseIcon from '../icons/CloseIcon';
 import TrashIcon from '../icons/TrashIcon';
 import SearchIcon from '../icons/SearchIcon';
-import { saveUserTemplate, getUserTemplates, deleteUserTemplate, deleteUploadedPack, deleteAllCustomTemplates, UserTemplate, getTemplateDisplayId, allotNextCustomTemplateId } from '../../services/templateStorage';
+import { saveUserTemplate, getUserTemplates, deleteUserTemplate, deleteUploadedPack, deleteAllCustomTemplates, updateUploadedPackGlobalSkill, UserTemplate, getTemplateDisplayId, allotNextCustomTemplateId } from '../../services/templateStorage';
 import { parseDocx } from '../../services/docxService';
 import { getTemplateDocxBase64 } from '../../services/builtInTemplates';
 import { getUpcomingTemplate, setUpcomingTemplate, clearUpcomingTemplate, subscribeToUpcomingTemplate, UpcomingTemplateConfig, buildCombinedTemplateBundle, extractTemplateTagIds } from '../../services/upcomingTemplateService';
@@ -23,6 +23,8 @@ import {
   importTemplatePack,
   exportCustomTemplatesAsZip,
   inferTemplateModality,
+  getGlobalSkillForPackSource,
+  AI_PACK_BUILDER_PROMPT,
   InspectedTemplatePack,
 } from '../../services/templatePackService';
 
@@ -98,12 +100,54 @@ const CustomPromptInput: React.FC<{
   const [inspectedPack, setInspectedPack] = useState<InspectedTemplatePack | null>(null);
   const [selectedPackSourceId, setSelectedPackSourceId] = useState('');
   const [packIncludeSkills, setPackIncludeSkills] = useState(true);
+  const [packIncludeGlobalSkill, setPackIncludeGlobalSkill] = useState(true);
+  const [packGlobalSkillDraft, setPackGlobalSkillDraft] = useState('');
+  const [showPackGlobalSkillEditor, setShowPackGlobalSkillEditor] = useState(false);
+  const [showPackGuide, setShowPackGuide] = useState(false);
+  const [showFullAiPrompt, setShowFullAiPrompt] = useState(false);
+  const [copiedAiPrompt, setCopiedAiPrompt] = useState(false);
   const [packDuplicateMode, setPackDuplicateMode] = useState<'skip' | 'overwrite'>('skip');
   const [isInspectingPack, setIsInspectingPack] = useState(false);
   const [isImportingPack, setIsImportingPack] = useState(false);
   const [isExportingPack, setIsExportingPack] = useState(false);
   const [packProgress, setPackProgress] = useState<{ done: number; total: number; label: string } | null>(null);
   const [packMessage, setPackMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  const [editingPackKey, setEditingPackKey] = useState<string | null>(null);
+  const [editingPackGlobalSkill, setEditingPackGlobalSkill] = useState('');
+  const [isSavingPackGlobalSkill, setIsSavingPackGlobalSkill] = useState(false);
+
+  const applyInspectedPackState = (pack: InspectedTemplatePack) => {
+    setInspectedPack(pack);
+    setSelectedPackSourceId(pack.defaultSourceId);
+    const defaultSource = pack.sources.find(s => s.id === pack.defaultSourceId) || pack.sources[0];
+    setPackIncludeSkills(Boolean(defaultSource && defaultSource.withSkillsCount > 0));
+    const detectedGlobal = getGlobalSkillForPackSource(pack, pack.defaultSourceId);
+    setPackGlobalSkillDraft(detectedGlobal?.text || '');
+    setPackIncludeGlobalSkill(Boolean(detectedGlobal?.text));
+    setShowPackGlobalSkillEditor(false);
+  };
+
+  const handleCopyAiPackPrompt = async () => {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(AI_PACK_BUILDER_PROMPT);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = AI_PACK_BUILDER_PROMPT;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setCopiedAiPrompt(true);
+      setTimeout(() => setCopiedAiPrompt(false), 3000);
+    } catch {
+      setShowFullAiPrompt(true);
+    }
+  };
 
   const handleTemplatePackSelect = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -113,10 +157,7 @@ const CustomPromptInput: React.FC<{
     setIsInspectingPack(true);
     try {
       const pack = await inspectTemplatePack(file);
-      setInspectedPack(pack);
-      setSelectedPackSourceId(pack.defaultSourceId);
-      const defaultSource = pack.sources.find(s => s.id === pack.defaultSourceId) || pack.sources[0];
-      setPackIncludeSkills(Boolean(defaultSource && defaultSource.withSkillsCount > 0));
+      applyInspectedPackState(pack);
       setActiveTab('saved');
     } catch (err) {
       setInspectedPack(null);
@@ -135,9 +176,12 @@ const CustomPromptInput: React.FC<{
     setPackMessage(null);
     setPackProgress({ done: 0, total: 1, label: 'Starting import...' });
     try {
+      const hasDraftGlobal = packGlobalSkillDraft.trim().length > 0;
       const result = await importTemplatePack(inspectedPack, {
         sourceId: selectedPackSourceId || inspectedPack.defaultSourceId,
         includeSkills: packIncludeSkills,
+        includeGlobalSkill: packIncludeGlobalSkill && hasDraftGlobal,
+        globalSkillOverride: hasDraftGlobal ? packGlobalSkillDraft : '',
         duplicateMode: packDuplicateMode,
         onProgress: (done, total, currentName) => {
           setPackProgress({ done, total, label: currentName });
@@ -145,6 +189,8 @@ const CustomPromptInput: React.FC<{
       });
       await loadSavedTemplates();
       setInspectedPack(null);
+      setPackGlobalSkillDraft('');
+      setShowPackGlobalSkillEditor(false);
       setPackMessage({
         type: 'success',
         text: `Imported ${result.added} new, ${result.updated} updated, ${result.skipped} skipped (${result.totalCustom} custom total).`,
@@ -197,21 +243,56 @@ const CustomPromptInput: React.FC<{
   );
 
   const uploadedPacks = useMemo(() => {
-    const groups = new Map<string, { key: string; name: string; count: number; latestAt: number }>();
+    const groups = new Map<string, { key: string; name: string; count: number; latestAt: number; globalSkillPrompt?: string; perTemplateSkillsCount: number }>();
     for (const tpl of customTemplatesList) {
       const key = tpl.sourcePackId || tpl.sourcePackName;
       if (!key) continue;
       const name = tpl.sourcePackName || tpl.sourcePackId || 'Uploaded Pack';
+      const hasTplSkill = Boolean(tpl.skillPrompt && tpl.skillPrompt.trim());
+      const gSkill = tpl.globalSkillPrompt && tpl.globalSkillPrompt.trim() ? tpl.globalSkillPrompt.trim() : undefined;
       const existing = groups.get(key);
       if (existing) {
         existing.count += 1;
+        if (hasTplSkill) existing.perTemplateSkillsCount += 1;
+        if (!existing.globalSkillPrompt && gSkill) existing.globalSkillPrompt = gSkill;
         if ((tpl.createdAt || 0) > existing.latestAt) existing.latestAt = tpl.createdAt || 0;
       } else {
-        groups.set(key, { key, name, count: 1, latestAt: tpl.createdAt || 0 });
+        groups.set(key, {
+          key,
+          name,
+          count: 1,
+          latestAt: tpl.createdAt || 0,
+          globalSkillPrompt: gSkill,
+          perTemplateSkillsCount: hasTplSkill ? 1 : 0,
+        });
       }
     }
     return Array.from(groups.values()).sort((a, b) => b.latestAt - a.latestAt);
   }, [customTemplatesList]);
+
+  const handleSavePackGlobalSkill = async (packKey: string, packName: string) => {
+    setIsSavingPackGlobalSkill(true);
+    setPackMessage(null);
+    try {
+      const { updated } = await updateUploadedPackGlobalSkill(packKey, editingPackGlobalSkill);
+      await loadSavedTemplates();
+      setEditingPackKey(null);
+      setPackMessage({
+        type: 'success',
+        text: editingPackGlobalSkill.trim()
+          ? `Saved global skill for "${packName}" (${updated} template${updated === 1 ? '' : 's'} updated).`
+          : `Cleared global skill for "${packName}" (${updated} template${updated === 1 ? '' : 's'} updated).`,
+      });
+      setTimeout(() => setPackMessage(null), 5000);
+    } catch (err) {
+      setPackMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to save global pack skill.',
+      });
+    } finally {
+      setIsSavingPackGlobalSkill(false);
+    }
+  };
 
   const handleDeleteUploadedPack = async (packKey: string, packName: string, count: number) => {
     const confirmed = window.confirm(
@@ -536,10 +617,7 @@ const CustomPromptInput: React.FC<{
           setActiveTab('saved');
           inspectTemplatePack(file)
             .then((pack) => {
-              setInspectedPack(pack);
-              setSelectedPackSourceId(pack.defaultSourceId);
-              const defaultSource = pack.sources.find(s => s.id === pack.defaultSourceId) || pack.sources[0];
-              setPackIncludeSkills(Boolean(defaultSource && defaultSource.withSkillsCount > 0));
+              applyInspectedPackState(pack);
             })
             .catch((err) => {
               setInspectedPack(null);
@@ -710,6 +788,9 @@ const CustomPromptInput: React.FC<{
         text: cleanedText,
         lines: cleanedText ? cleanedText.split('\n').map(l => l.trim()).filter(Boolean) : undefined,
         skillPrompt: cleanedSkill,
+        globalSkillPrompt: existing?.globalSkillPrompt,
+        sourcePackId: existing?.sourcePackId,
+        sourcePackName: existing?.sourcePackName,
         images: templateImages,
         docxFile: templateDocx || undefined,
         modality: inferredModality,
@@ -824,6 +905,7 @@ const CustomPromptInput: React.FC<{
       fileName: t.docxFile?.name,
       images: t.images || [],
       skillPrompt: t.skillPrompt,
+      globalSkillPrompt: t.globalSkillPrompt,
       isCustom,
     };
   };
@@ -1192,17 +1274,17 @@ const CustomPromptInput: React.FC<{
           )}
           
           <div className="pt-4 border-t border-slate-200 dark:border-slate-800">
-            <div className="flex justify-between items-center mb-3">
+            <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-2 mb-3">
               <p className="text-sm font-semibold text-slate-800 dark:text-slate-300">
                 Template Repository
               </p>
               
               {/* Tab Toggles */}
-              <div className="flex border border-slate-200 dark:border-slate-700 rounded-lg p-0.5 bg-slate-100 dark:bg-slate-800">
+              <div className="grid grid-cols-3 sm:flex border border-slate-200 dark:border-slate-700 rounded-lg p-0.5 bg-slate-100 dark:bg-slate-800 w-full sm:w-auto">
                 <button
                   type="button"
                   onClick={() => { setActiveTab('saved'); loadSavedTemplates(); }}
-                  className={`text-[11px] font-bold px-2.5 py-1 rounded-md transition-all ${
+                  className={`text-[11px] font-bold px-2 sm:px-2.5 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 rounded-md transition-all truncate ${
                     activeTab === 'saved'
                       ? 'bg-white dark:bg-slate-700 text-blue-600 dark:text-blue-300 shadow-sm'
                       : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
@@ -1213,7 +1295,7 @@ const CustomPromptInput: React.FC<{
                 <button
                   type="button"
                   onClick={() => setActiveTab('create')}
-                  className={`text-[11px] font-bold px-2.5 py-1 rounded-md transition-all ${
+                  className={`text-[11px] font-bold px-2 sm:px-2.5 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 rounded-md transition-all truncate ${
                     activeTab === 'create'
                       ? 'bg-white dark:bg-slate-700 text-blue-600 dark:text-blue-300 shadow-sm'
                       : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
@@ -1224,7 +1306,7 @@ const CustomPromptInput: React.FC<{
                 <button
                   type="button"
                   onClick={() => setActiveTab('builtin')}
-                  className={`text-[11px] font-bold px-2.5 py-1 rounded-md transition-all ${
+                  className={`text-[11px] font-bold px-2 sm:px-2.5 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 rounded-md transition-all truncate ${
                     activeTab === 'builtin'
                       ? 'bg-white dark:bg-slate-700 text-blue-600 dark:text-blue-300 shadow-sm'
                       : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
@@ -1319,7 +1401,7 @@ const CustomPromptInput: React.FC<{
                 </div>
 
                 {/* Universal Template Pack Import / Export Bar (.zip / .json) */}
-                <div className="flex flex-wrap items-center gap-2 justify-between px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200/80 dark:border-slate-700/70">
+                <div className="flex flex-col gap-2 px-2.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/80 dark:border-slate-700/70">
                   <input
                     type="file"
                     ref={templatePackInputRef}
@@ -1327,33 +1409,46 @@ const CustomPromptInput: React.FC<{
                     className="hidden"
                     accept=".zip,.json,application/zip,application/x-zip-compressed,application/json"
                   />
-                  <div className="flex items-center gap-1.5 flex-wrap">
+                  <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() => templatePackInputRef.current?.click()}
                       disabled={isInspectingPack || isImportingPack}
-                      className="inline-flex items-center gap-1.5 text-[11px] font-bold px-2.5 py-1 rounded-md bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white shadow-xs transition-colors cursor-pointer"
-                      title="Upload a .zip of .docx files (with or without matching *_skill.txt files) or a .json template pack — saved privately to your browser & Google Drive"
+                      className="col-span-2 sm:col-span-1 inline-flex items-center justify-center gap-1.5 text-xs sm:text-[11px] font-bold px-3 py-2 sm:py-1.5 min-h-[42px] sm:min-h-0 rounded-lg sm:rounded-md bg-blue-600 hover:bg-blue-700 active:scale-[0.99] disabled:opacity-60 text-white shadow-xs transition-all cursor-pointer"
+                      title="Upload a .zip of .docx files (with optional global_skill.txt and *_skill.txt files) or a .json template pack — saved privately to your browser & Google Drive"
                     >
-                      {isInspectingPack ? <Spinner className="w-3 h-3 text-white" /> : <span>📦</span>}
+                      {isInspectingPack ? <Spinner className="w-3.5 h-3.5 text-white" /> : <span>📦</span>}
                       <span>{isInspectingPack ? 'Reading Pack...' : 'Import Pack (.zip / .json)'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowPackGuide(prev => !prev)}
+                      className={`inline-flex items-center justify-center gap-1 text-[11px] font-semibold px-2.5 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 rounded-lg sm:rounded-md border transition-colors cursor-pointer ${
+                        showPackGuide
+                          ? 'bg-indigo-600 text-white border-indigo-600'
+                          : 'bg-indigo-50 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800/70'
+                      }`}
+                      title="Step-by-step guide and copy-paste AI prompt to prepare your custom template .zip pack"
+                    >
+                      <span>{showPackGuide ? '✕' : '✨'}</span>
+                      <span className="truncate">{showPackGuide ? 'Hide Guide' : 'ZIP Guide & AI Prompt'}</span>
                     </button>
                     <button
                       type="button"
                       onClick={handleExportCustomPack}
                       disabled={isExportingPack || isImportingPack || deletingPackKey !== null || customTemplatesList.length === 0}
-                      className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-1 rounded-md bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 transition-colors cursor-pointer"
-                      title="Export your custom templates (original .docx + optional AI skills + manifest JSON) as a backup ZIP"
+                      className="inline-flex items-center justify-center gap-1 text-[11px] font-semibold px-2.5 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 rounded-lg sm:rounded-md bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 transition-colors cursor-pointer"
+                      title="Export your custom templates (original .docx + optional global & per-template skills + manifest JSON) as a backup ZIP"
                     >
                       {isExportingPack ? <Spinner className="w-3 h-3 text-blue-600" /> : <span>⬇️</span>}
-                      <span>Export Custom (.zip)</span>
+                      <span>Export (.zip)</span>
                     </button>
                     {customTemplatesList.length > 0 && (
                       <button
                         type="button"
                         onClick={() => { void handleDeleteAllCustom(); }}
                         disabled={isImportingPack || deletingPackKey !== null}
-                        className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-1 rounded-md bg-red-50 dark:bg-red-950/40 hover:bg-red-100 dark:hover:bg-red-900/50 disabled:opacity-40 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800/70 transition-colors cursor-pointer"
+                        className="col-span-2 sm:col-span-1 sm:ml-auto inline-flex items-center justify-center gap-1 text-[11px] font-semibold px-2.5 py-2 sm:py-1.5 min-h-[38px] sm:min-h-0 rounded-lg sm:rounded-md bg-red-50 dark:bg-red-950/40 hover:bg-red-100 dark:hover:bg-red-900/50 disabled:opacity-40 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800/70 transition-colors cursor-pointer"
                         title="Delete all custom templates at once (your 300 built-in templates are never affected)"
                       >
                         {deletingPackKey === '__all__' ? <Spinner className="w-3 h-3 text-red-600" /> : <TrashIcon className="w-3 h-3" />}
@@ -1361,53 +1456,229 @@ const CustomPromptInput: React.FC<{
                       </button>
                     )}
                   </div>
-                  <span className="text-[10px] text-slate-400 dark:text-slate-500">
-                    Private (local &amp; your Drive only)
-                  </span>
+                  <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                    Private — stored in your browser &amp; Google Drive only. Your 300 built-in templates are never modified.
+                  </p>
                 </div>
 
-                {/* Uploaded Packs (.zip / .json) — 1-click delete of every template imported from a pack */}
+                {/* Collapsible 3-Step ZIP Guide & Copy-Paste AI Builder Prompt */}
+                {showPackGuide && (
+                  <div className="p-3 sm:p-3.5 rounded-xl bg-gradient-to-br from-indigo-50 via-white to-blue-50 dark:from-indigo-950/50 dark:via-slate-900 dark:to-slate-900 border border-indigo-200/90 dark:border-indigo-800/80 space-y-3 shadow-xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <h5 className="text-xs sm:text-[13px] font-bold text-indigo-950 dark:text-indigo-100">
+                          How to Add Custom Templates (Single or Bulk ZIP)
+                        </h5>
+                        <p className="text-[11px] sm:text-[10px] text-slate-600 dark:text-slate-300 mt-0.5 leading-relaxed">
+                          Pick the simplest option — single Word uploads work immediately, and bulk ZIPs can optionally include shared &amp; per-template AI rules.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowPackGuide(false)}
+                        className="p-1 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+                        aria-label="Close ZIP guide"
+                      >
+                        ✕
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <div className="p-2.5 rounded-lg bg-white/90 dark:bg-slate-900/90 border border-slate-200/80 dark:border-slate-700/80 space-y-1">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-[11px] font-bold text-slate-800 dark:text-slate-100">1. Single .docx</span>
+                          <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">Default</span>
+                        </div>
+                        <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                          Use <strong>+ New Template</strong> to add one Word file. All colors, tables &amp; fonts stay intact automatically.
+                        </p>
+                      </div>
+
+                      <div className="p-2.5 rounded-lg bg-white/90 dark:bg-slate-900/90 border border-slate-200/80 dark:border-slate-700/80 space-y-1">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-[11px] font-bold text-slate-800 dark:text-slate-100">2. Plain .zip</span>
+                          <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded-full bg-blue-100 dark:bg-blue-900/50 text-blue-700 dark:text-blue-300">Fast</span>
+                        </div>
+                        <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                          Zip your clean normal <code>.docx</code> files together (any folder layout). Skills are optional.
+                        </p>
+                      </div>
+
+                      <div className="p-2.5 rounded-lg bg-indigo-50/80 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-700/70 space-y-1">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-[11px] font-bold text-indigo-950 dark:text-indigo-100">3. Smart .zip</span>
+                          <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded-full bg-indigo-600 text-white">Best</span>
+                        </div>
+                        <p className="text-[10px] text-indigo-800/90 dark:text-indigo-200/90 leading-relaxed">
+                          Include one <code>global_skill.txt</code> (shared rules) + <code>skills/*_skill.txt</code> only for unique/complex templates.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg bg-slate-900 dark:bg-slate-950 text-slate-100 p-2.5 text-[10px] font-mono overflow-x-auto leading-relaxed border border-slate-700/80">
+                      <div className="text-slate-400 mb-1 font-sans text-[9px] font-bold uppercase tracking-wider">Optional Smart ZIP Layout</div>
+                      <pre className="m-0 whitespace-pre">{`my_scan_center_pack.zip
+├── global_skill.txt                (optional — center-wide style & rules)
+├── pack_manifest.json              (optional — {"packName": "My Center"})
+├── templates/CT/001_CT_BRAIN.docx  (original clean .docx files)
+└── skills/001_CT_BRAIN_skill.txt   (optional — unique rules/tables only)`}</pre>
+                    </div>
+
+                    <div className="space-y-2">
+                      <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => { void handleCopyAiPackPrompt(); }}
+                          className={`flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 sm:py-2 min-h-[44px] sm:min-h-0 rounded-lg text-xs font-bold shadow-xs transition-all cursor-pointer ${
+                            copiedAiPrompt
+                              ? 'bg-emerald-600 text-white'
+                              : 'bg-indigo-600 hover:bg-indigo-700 text-white'
+                          }`}
+                        >
+                          <span>{copiedAiPrompt ? '✓' : '📋'}</span>
+                          <span>{copiedAiPrompt ? 'Copied! Paste into Gemini / ChatGPT / Claude' : 'Copy AI Agent Prompt'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowFullAiPrompt(prev => !prev)}
+                          className="inline-flex items-center justify-center gap-1 px-3 py-2 min-h-[40px] sm:min-h-0 rounded-lg text-[11px] font-semibold bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                        >
+                          <span>{showFullAiPrompt ? 'Hide Prompt Text' : 'Preview Prompt Text'}</span>
+                        </button>
+                      </div>
+                      <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                        <strong>Don&apos;t want to organize files manually?</strong> Copy the prompt above, attach your raw Word reports to Gemini, ChatGPT, or Claude, and ask it to build the <code>.zip</code>. Verify no patient names remain before importing.
+                      </p>
+                      {showFullAiPrompt && (
+                        <textarea
+                          readOnly
+                          value={AI_PACK_BUILDER_PROMPT}
+                          onFocus={(e) => e.currentTarget.select()}
+                          rows={9}
+                          className="w-full p-2.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-white dark:bg-slate-950 text-slate-800 dark:text-slate-200 font-mono text-[11px] sm:text-[10px] leading-relaxed focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                        />
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Uploaded Packs (.zip / .json) — Edit global skill or 1-click delete entire pack */}
                 {uploadedPacks.length > 0 && (
-                  <div className="px-2.5 py-2 rounded-lg bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200/80 dark:border-amber-800/60 space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
+                  <div className="px-2.5 py-2.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200/80 dark:border-amber-800/60 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
                       <span className="text-[10px] font-bold uppercase tracking-wider text-amber-900 dark:text-amber-300">
                         Uploaded Packs ({uploadedPacks.length})
                       </span>
                       <span className="text-[10px] text-amber-700/80 dark:text-amber-400/80">
-                        Delete removes all templates from that pack
+                        Edit shared pack rules or delete all templates from a pack
                       </span>
                     </div>
-                    <div className="space-y-1">
-                      {uploadedPacks.map(pack => (
-                        <div
-                          key={pack.key}
-                          className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-md bg-white/90 dark:bg-slate-900/80 border border-amber-200/70 dark:border-amber-800/50 text-[11px]"
-                        >
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            <span className="shrink-0">📦</span>
-                            <span className="font-semibold text-slate-800 dark:text-slate-100 truncate" title={pack.name}>
-                              {pack.name}
-                            </span>
-                            <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-200 font-bold shrink-0">
-                              {pack.count}
-                            </span>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => { void handleDeleteUploadedPack(pack.key, pack.name, pack.count); }}
-                            disabled={deletingPackKey !== null || isImportingPack}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-[10px] font-bold transition-colors cursor-pointer shrink-0"
-                            title={`Delete all ${pack.count} templates imported from ${pack.name}`}
+                    <div className="space-y-1.5">
+                      {uploadedPacks.map(pack => {
+                        const isEditingThisPack = editingPackKey === pack.key;
+                        return (
+                          <div
+                            key={pack.key}
+                            className="p-2 rounded-lg bg-white/95 dark:bg-slate-900/85 border border-amber-200/70 dark:border-amber-800/50 space-y-2"
                           >
-                            {deletingPackKey === pack.key ? (
-                              <Spinner className="w-2.5 h-2.5 text-white" />
-                            ) : (
-                              <TrashIcon className="w-2.5 h-2.5" />
+                            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-[11px]">
+                              <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                                <span className="shrink-0">📦</span>
+                                <span className="font-semibold text-slate-800 dark:text-slate-100 truncate max-w-[200px] sm:max-w-[260px]" title={pack.name}>
+                                  {pack.name}
+                                </span>
+                                <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-200 font-bold shrink-0">
+                                  {pack.count}
+                                </span>
+                                {pack.globalSkillPrompt && (
+                                  <span
+                                    className="text-[9px] px-1.5 py-0.5 rounded-full bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-200 font-bold shrink-0"
+                                    title="This pack has shared global skill rules applied to all its templates"
+                                  >
+                                    Global Skill
+                                  </span>
+                                )}
+                                {pack.perTemplateSkillsCount > 0 && (
+                                  <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-200 font-semibold shrink-0">
+                                    {pack.perTemplateSkillsCount} tpl skills
+                                  </span>
+                                )}
+                              </div>
+                              <div className="grid grid-cols-2 sm:flex items-center gap-1.5 w-full sm:w-auto shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (isEditingThisPack) {
+                                      setEditingPackKey(null);
+                                    } else {
+                                      setEditingPackKey(pack.key);
+                                      setEditingPackGlobalSkill(pack.globalSkillPrompt || '');
+                                    }
+                                  }}
+                                  disabled={isSavingPackGlobalSkill || deletingPackKey !== null || isImportingPack}
+                                  className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 sm:py-1 min-h-[38px] sm:min-h-0 rounded-md bg-indigo-50 dark:bg-indigo-950/50 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 disabled:opacity-50 text-indigo-700 dark:text-indigo-200 border border-indigo-200 dark:border-indigo-800 text-[10px] font-bold transition-colors cursor-pointer"
+                                  title="View or edit the shared global_skill.txt rules for every template in this pack"
+                                >
+                                  <span>{isEditingThisPack ? 'Close' : pack.globalSkillPrompt ? 'Edit Global Skill' : '+ Global Skill'}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => { void handleDeleteUploadedPack(pack.key, pack.name, pack.count); }}
+                                  disabled={deletingPackKey !== null || isImportingPack || isSavingPackGlobalSkill}
+                                  className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 sm:py-1 min-h-[38px] sm:min-h-0 rounded-md bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-[10px] font-bold transition-colors cursor-pointer"
+                                  title={`Delete all ${pack.count} templates imported from ${pack.name}`}
+                                >
+                                  {deletingPackKey === pack.key ? (
+                                    <Spinner className="w-2.5 h-2.5 text-white" />
+                                  ) : (
+                                    <TrashIcon className="w-2.5 h-2.5" />
+                                  )}
+                                  <span>{deletingPackKey === pack.key ? 'Deleting...' : 'Delete Pack'}</span>
+                                </button>
+                              </div>
+                            </div>
+
+                            {isEditingThisPack && (
+                              <div className="pt-2 border-t border-amber-200/70 dark:border-amber-800/40 space-y-2">
+                                <label className="block text-[10px] font-bold uppercase tracking-wider text-indigo-800 dark:text-indigo-300">
+                                  Global Pack Skill (applies to all {pack.count} templates in this pack)
+                                </label>
+                                <textarea
+                                  value={editingPackGlobalSkill}
+                                  onChange={(e) => setEditingPackGlobalSkill(e.target.value)}
+                                  rows={5}
+                                  placeholder="Shared center-wide rules: modality color/font rules, greeting/footer style, IMPRESSION formatting, zero-fabrication demographics..."
+                                  className="w-full p-2 rounded-lg border border-indigo-200 dark:border-indigo-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 text-xs sm:text-[11px] leading-relaxed focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                                />
+                                <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-between gap-2">
+                                  <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                                    Leave blank and save to clear global rules for this pack. Built-in templates are unaffected.
+                                  </span>
+                                  <div className="flex items-center gap-1.5 justify-end shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingPackKey(null)}
+                                      disabled={isSavingPackGlobalSkill}
+                                      className="px-3 py-1.5 min-h-[38px] sm:min-h-0 rounded-md text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                                    >
+                                      Cancel
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => { void handleSavePackGlobalSkill(pack.key, pack.name); }}
+                                      disabled={isSavingPackGlobalSkill}
+                                      className="inline-flex items-center justify-center gap-1 px-3 py-1.5 min-h-[38px] sm:min-h-0 rounded-md bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-[11px] font-bold cursor-pointer"
+                                    >
+                                      {isSavingPackGlobalSkill && <Spinner className="w-3 h-3 text-white" />}
+                                      <span>{isSavingPackGlobalSkill ? 'Saving...' : 'Save Global Skill'}</span>
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
                             )}
-                            <span>{deletingPackKey === pack.key ? 'Deleting...' : 'Delete Pack'}</span>
-                          </button>
-                        </div>
-                      ))}
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
                 )}
@@ -1415,17 +1686,17 @@ const CustomPromptInput: React.FC<{
                 {/* Pack status message */}
                 {packMessage && (
                   <div
-                    className={`p-2 rounded-lg text-[11px] font-semibold border flex items-center justify-between gap-2 ${
+                    className={`p-2.5 rounded-lg text-[11px] font-semibold border flex items-start justify-between gap-2 ${
                       packMessage.type === 'success'
                         ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
                         : 'bg-red-50 dark:bg-red-950/50 border-red-200 dark:border-red-800 text-red-700 dark:text-red-300'
                     }`}
                   >
-                    <span>{packMessage.text}</span>
+                    <span className="leading-relaxed">{packMessage.text}</span>
                     <button
                       type="button"
                       onClick={() => setPackMessage(null)}
-                      className="text-current opacity-70 hover:opacity-100 font-bold cursor-pointer shrink-0"
+                      className="text-current opacity-70 hover:opacity-100 font-bold cursor-pointer shrink-0 p-0.5"
                     >
                       ✕
                     </button>
@@ -1437,25 +1708,33 @@ const CustomPromptInput: React.FC<{
                   const activeSource =
                     inspectedPack.sources.find(s => s.id === selectedPackSourceId) ||
                     inspectedPack.sources[0];
+                  const detectedGlobalInfo = getGlobalSkillForPackSource(inspectedPack, activeSource.id);
+                  const hasGlobalDraft = packGlobalSkillDraft.trim().length > 0;
                   return (
-                    <div className="p-3 bg-indigo-50/90 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 rounded-xl flex flex-col gap-2.5 shadow-xs">
+                    <div className="p-3 sm:p-3.5 bg-indigo-50/90 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 rounded-xl flex flex-col gap-2.5 shadow-xs">
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
-                          <h5 className="text-xs font-bold text-indigo-950 dark:text-indigo-100 truncate">
-                            📦 Ready to import: {inspectedPack.fileName}
+                          <h5 className="text-xs font-bold text-indigo-950 dark:text-indigo-100 break-words">
+                            📦 Ready to import: {inspectedPack.packManifestName || inspectedPack.fileName}
                           </h5>
-                          <p className="text-[10px] text-indigo-700 dark:text-indigo-300">
+                          <p className="text-[11px] sm:text-[10px] text-indigo-700 dark:text-indigo-300 mt-0.5 leading-relaxed">
                             {activeSource.count} templates selected
+                            {detectedGlobalInfo?.text
+                              ? ` • global skill (${detectedGlobalInfo.fileName})`
+                              : ' • no global skill file'}
                             {activeSource.withSkillsCount > 0
-                              ? ` • ${activeSource.withSkillsCount} with optional AI skill rules`
-                              : ' • no skill files detected (normal templates only)'}
+                              ? ` • ${activeSource.withSkillsCount} template skills`
+                              : ' • no per-template skills'}
                           </p>
                         </div>
                         {!isImportingPack && (
                           <button
                             type="button"
-                            onClick={() => setInspectedPack(null)}
-                            className="text-[11px] font-bold text-slate-500 hover:text-red-600 cursor-pointer shrink-0"
+                            onClick={() => {
+                              setInspectedPack(null);
+                              setShowPackGlobalSkillEditor(false);
+                            }}
+                            className="text-[11px] font-bold text-slate-500 hover:text-red-600 cursor-pointer shrink-0 px-1.5 py-0.5"
                           >
                             Cancel
                           </button>
@@ -1476,50 +1755,101 @@ const CustomPromptInput: React.FC<{
                               if (nextSrc) {
                                 setPackIncludeSkills(nextSrc.withSkillsCount > 0);
                               }
+                              const nextGlobal = getGlobalSkillForPackSource(inspectedPack, nextId);
+                              setPackGlobalSkillDraft(nextGlobal?.text || '');
+                              setPackIncludeGlobalSkill(Boolean(nextGlobal?.text));
                             }}
                             disabled={isImportingPack}
-                            className="w-full text-xs p-1.5 rounded-md border border-indigo-200 dark:border-indigo-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                            className="w-full text-xs p-2 sm:p-1.5 rounded-lg sm:rounded-md border border-indigo-200 dark:border-indigo-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
                           >
                             {inspectedPack.sources.map(src => (
                               <option key={src.id} value={src.id}>
                                 {src.label}
-                                {src.withSkillsCount > 0 ? ` — ${src.withSkillsCount} skills` : ''}
+                                {src.hasGlobalSkill ? ' — global skill' : ''}
+                                {src.withSkillsCount > 0 ? ` — ${src.withSkillsCount} tpl skills` : ''}
                               </option>
                             ))}
                           </select>
                         </div>
                       )}
 
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                        <label className={`inline-flex items-center gap-1.5 font-medium ${activeSource.withSkillsCount > 0 ? 'text-slate-800 dark:text-slate-200 cursor-pointer' : 'text-slate-400 cursor-not-allowed'}`}>
-                          <input
-                            type="checkbox"
-                            checked={packIncludeSkills && activeSource.withSkillsCount > 0}
-                            disabled={isImportingPack || activeSource.withSkillsCount === 0}
-                            onChange={(e) => setPackIncludeSkills(e.target.checked)}
-                            className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
-                          />
-                          <span>Include matching AI skills (optional)</span>
-                        </label>
+                      <div className="space-y-2 text-[11px]">
+                        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                          <label className={`inline-flex items-center gap-2 font-medium ${activeSource.withSkillsCount > 0 ? 'text-slate-800 dark:text-slate-200 cursor-pointer' : 'text-slate-400 cursor-not-allowed'}`}>
+                            <input
+                              type="checkbox"
+                              checked={packIncludeSkills && activeSource.withSkillsCount > 0}
+                              disabled={isImportingPack || activeSource.withSkillsCount === 0}
+                              onChange={(e) => setPackIncludeSkills(e.target.checked)}
+                              className="w-4 h-4 sm:w-3.5 sm:h-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                            />
+                            <span>Include matching per-template skills (optional)</span>
+                          </label>
 
-                        <div className="inline-flex items-center gap-1 bg-white dark:bg-slate-900 p-0.5 rounded-md border border-indigo-200 dark:border-indigo-800 text-[10px]">
+                          <div className="inline-flex items-center gap-1 bg-white dark:bg-slate-900 p-0.5 rounded-lg border border-indigo-200 dark:border-indigo-800 text-[11px] sm:text-[10px] self-start sm:self-auto">
+                            <button
+                              type="button"
+                              disabled={isImportingPack}
+                              onClick={() => setPackDuplicateMode('skip')}
+                              className={`px-2.5 py-1.5 sm:py-0.5 rounded-md font-semibold cursor-pointer ${packDuplicateMode === 'skip' ? 'bg-indigo-600 text-white' : 'text-slate-600 dark:text-slate-400'}`}
+                            >
+                              Skip Existing
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isImportingPack}
+                              onClick={() => setPackDuplicateMode('overwrite')}
+                              className={`px-2.5 py-1.5 sm:py-0.5 rounded-md font-semibold cursor-pointer ${packDuplicateMode === 'overwrite' ? 'bg-indigo-600 text-white' : 'text-slate-600 dark:text-slate-400'}`}
+                            >
+                              Overwrite
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-indigo-200/70 dark:border-indigo-800/60">
+                          <label className={`inline-flex items-center gap-2 font-medium ${hasGlobalDraft ? 'text-slate-800 dark:text-slate-200 cursor-pointer' : 'text-slate-500 dark:text-slate-400 cursor-not-allowed'}`}>
+                            <input
+                              type="checkbox"
+                              checked={packIncludeGlobalSkill && hasGlobalDraft}
+                              disabled={isImportingPack || !hasGlobalDraft}
+                              onChange={(e) => setPackIncludeGlobalSkill(e.target.checked)}
+                              className="w-4 h-4 sm:w-3.5 sm:h-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                            />
+                            <span>Apply global pack skill (optional)</span>
+                          </label>
                           <button
                             type="button"
                             disabled={isImportingPack}
-                            onClick={() => setPackDuplicateMode('skip')}
-                            className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${packDuplicateMode === 'skip' ? 'bg-indigo-600 text-white' : 'text-slate-600 dark:text-slate-400'}`}
+                            onClick={() => setShowPackGlobalSkillEditor(prev => !prev)}
+                            className="text-[11px] sm:text-[10px] font-bold text-indigo-700 dark:text-indigo-300 hover:underline cursor-pointer"
                           >
-                            Skip Existing
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isImportingPack}
-                            onClick={() => setPackDuplicateMode('overwrite')}
-                            className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${packDuplicateMode === 'overwrite' ? 'bg-indigo-600 text-white' : 'text-slate-600 dark:text-slate-400'}`}
-                          >
-                            Overwrite
+                            {showPackGlobalSkillEditor
+                              ? 'Hide global skill'
+                              : hasGlobalDraft
+                                ? 'View / edit global skill'
+                                : '+ Add global skill rules'}
                           </button>
                         </div>
+
+                        {showPackGlobalSkillEditor && (
+                          <div className="space-y-1">
+                            <textarea
+                              value={packGlobalSkillDraft}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setPackGlobalSkillDraft(val);
+                                if (val.trim().length > 0) setPackIncludeGlobalSkill(true);
+                              }}
+                              rows={5}
+                              disabled={isImportingPack}
+                              placeholder="Optional shared rules for every template in this pack (style matrix, greeting/footer, IMPRESSION conventions, zero-fabrication demographics)..."
+                              className="w-full p-2 rounded-lg border border-indigo-200 dark:border-indigo-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 text-xs sm:text-[11px] leading-relaxed focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                            />
+                            <p className="text-[10px] text-indigo-700/80 dark:text-indigo-300/80">
+                              Stored per pack, deduplicated during multi-template merging, and editable anytime under Uploaded Packs.
+                            </p>
+                          </div>
+                        )}
                       </div>
 
                       {packProgress && (
@@ -1541,7 +1871,7 @@ const CustomPromptInput: React.FC<{
                         type="button"
                         onClick={handleConfirmPackImport}
                         disabled={isImportingPack}
-                        className="w-full py-1.5 px-3 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-bold rounded-lg shadow-xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                        className="w-full py-2.5 sm:py-2 px-3 min-h-[44px] sm:min-h-0 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-bold rounded-lg shadow-xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
                       >
                         {isImportingPack ? (
                           <>
@@ -1760,6 +2090,14 @@ const CustomPromptInput: React.FC<{
                                   📷 {tmpl.images.length} {tmpl.images.length === 1 ? 'screenshot' : 'screenshots'}
                                 </span>
                               )}
+                              {tmpl.globalSkillPrompt && tmpl.globalSkillPrompt.trim() && (
+                                <span
+                                  className="text-[9px] bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-bold px-1.5 py-0.5 rounded border border-indigo-200 dark:border-indigo-900/50"
+                                  title="Inherits shared pack-level global skill rules"
+                                >
+                                  🌐 Global Skill
+                                </span>
+                              )}
                               {tmpl.skillPrompt && tmpl.skillPrompt.trim() && (
                                 <span className="text-[9px] bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 font-bold px-1.5 py-0.5 rounded border border-emerald-200 dark:border-emerald-900/50">
                                   🧠 Skill Rules
@@ -1969,10 +2307,13 @@ const CustomPromptInput: React.FC<{
                     Upload your institution's Word template. All sections and normal wording will be parsed and stored locally.{' '}
                     <button
                       type="button"
-                      onClick={() => setActiveTab('saved')}
+                      onClick={() => {
+                        setActiveTab('saved');
+                        setShowPackGuide(true);
+                      }}
                       className="text-blue-600 dark:text-blue-400 font-semibold hover:underline cursor-pointer"
                     >
-                      Have many templates? Import a .zip / .json pack →
+                      Have many templates? Import a .zip / get AI prompt →
                     </button>
                   </p>
                 </div>

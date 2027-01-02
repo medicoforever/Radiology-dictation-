@@ -14,6 +14,7 @@ export type ModalTemplateItem = ReportTemplate & {
   templateId?: string;
   images?: Array<{ data: string; mimeType: string }>;
   skillPrompt?: string;
+  globalSkillPrompt?: string;
 };
 
 export interface SuggestedTemplatePreviewItem {
@@ -155,6 +156,7 @@ const TemplateSelectionModal: React.FC<TemplateSelectionModalProps> = ({
             fileName: t.docxFile?.name,
             images: t.images || [],
             skillPrompt: t.skillPrompt,
+            globalSkillPrompt: t.globalSkillPrompt,
             isCustom: true,
           }));
         setCustomTemplates(userOnly);

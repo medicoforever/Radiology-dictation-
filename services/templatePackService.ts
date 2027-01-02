@@ -14,6 +14,8 @@ export interface TemplatePackSourceOption {
   jsonEntryName?: string;
   count: number;
   withSkillsCount: number;
+  hasGlobalSkill: boolean;
+  globalSkillFileName?: string;
 }
 
 export interface InspectedTemplatePack {
@@ -23,21 +25,76 @@ export interface InspectedTemplatePack {
   defaultSourceId: string;
   totalDocxCount: number;
   totalSkillTxtCount: number;
+  globalSkillPrompt?: string;
+  globalSkillFileName?: string;
+  packManifestName?: string;
   /** Internal parsed entries reused on import without re-reading the file */
   _zipEntries?: Map<string, ZipEntry>;
   _skillByNum?: Map<string, string>;
   _skillByStem?: Map<string, string>;
+  _globalSkillByPrefix?: Map<string, { text: string; fileName: string }>;
   _jsonTemplates?: UserTemplate[];
 }
 
 export interface ImportTemplatePackOptions {
   sourceId: string;
   includeSkills: boolean;
+  includeGlobalSkill?: boolean;
+  globalSkillOverride?: string;
   duplicateMode: 'skip' | 'overwrite';
   onProgress?: (done: number, total: number, currentName: string) => void;
 }
 
 export type ModalityCode = 'CT' | 'MRI' | 'DX' | 'US' | 'PROC' | 'CUSTOM';
+
+/**
+ * Copy-paste prompt any user can give to Gemini, ChatGPT, or Claude alongside their raw
+ * radiology Word templates to produce a clean, privacy-scrubbed, ready-to-import .zip pack.
+ */
+export const AI_PACK_BUILDER_PROMPT = `You are a radiology template pack engineer. Convert the raw Word report files I attach into ONE clean, ready-to-import .zip pack for my radiology dictation app.
+
+CRITICAL RULES:
+1. PRIVACY & NORMALIZATION (every .docx):
+   - Preserve the ORIGINAL Word .docx file formatting (exact fonts, font sizes, red/blue/black colors, margins, logos/images, bordered header table, and footer line).
+   - Blank ONLY the patient demographic VALUES inside the top header table (Name, Age/Sex, Ref By, Date, ID-No) — keep the labels, borders, fonts, and colors intact. Also check inside textboxes (<w:txbxContent>).
+   - Keep zero real patient names, phones, emails, dates, or old doctor names anywhere.
+   - Remove abnormal findings from the normal baseline template body & IMPRESSION — move any removed abnormal phrasing into that template's per-template *_skill.txt instead.
+   - Replace laterality placeholders with [SIDE] and measurement blanks with [___] (never produce "[SIDE] x").
+   - Give every file a clear sequential filename including modality, protocol, and sex if applicable (e.g., 001_CT ABDOMEN & PELVIS (CONTRAST - MALE).docx).
+
+2. TWO-TIER OPTIONAL SKILLS (ZERO BLOAT — DO NOT REPEAT SHARED RULES IN EVERY FILE):
+   - Create ONE root file: \`global_skill.txt\` containing ONLY rules shared across my whole scan center:
+     • Exact modality style matrix (e.g., CT = red #FF0000 titles/IMPRESSION & blue #0000FF normal impression; MRI = black; X-Ray = red; USG = colonless IMPRESSION)
+     • Greeting line (e.g., "Thanks for your reference.") & footer line style (or my preferred signature if I ask)
+     • House phrasing/spelling preferences, IMPRESSION style (non-verb, bulleted vs flush), and limited-protocol rules (e.g., DWI-only prunes unperformed sequences)
+     • Zero-fabrication demographics rule (fill only dictated header values; leave undictated fields blank)
+   - Create \`skills/<NNN>_<template_name>_skill.txt\` ONLY for templates that actually have UNIQUE rules:
+     • Moved abnormal phrasing / grading criteria from that source report
+     • Special measurement tables to preserve (e.g., spine levels, follicular grid, elastography, AV fistula Doppler)
+     • Any template-specific pitfalls, exceptions, or typos to handle cleanly
+     (Skip creating an empty/boilerplate *_skill.txt for simple normal templates!)
+
+3. PACK LAYOUT (inside ONE .zip):
+   - \`global_skill.txt\` (optional — shared center rules)
+   - \`pack_manifest.json\` (optional): {"packName": "<My Scan Center>", "globalSkillFile": "global_skill.txt"}
+   - \`templates/<MODALITY>/<NNN>_<NAME>.docx\` (CT, MRI, DX, US, PROC)
+   - \`skills/<NNN>_<NAME>_skill.txt\` (optional — only where unique rules exist)
+
+4. Verify before returning:
+   - Every .docx opens cleanly as a valid ZIP/XML with zero leftover patient PII and zero abnormal leaks.
+   - Output the final downloadable .zip plus a short index summary (total count per modality, which templates have unique skills, and any missing templates or quirks found).`;
+
+function isGlobalSkillPath(cleanPath: string): boolean {
+  const lower = cleanPath.toLowerCase();
+  const base = lower.split('/').pop() || '';
+  if (!base.endsWith('.txt') && !base.endsWith('.md')) return false;
+  return /^(?:00[\s._-]*)?(?:global[\s._-]*skill|pack[\s._-]*skill|shared[\s._-]*skill)(?:s)?\.(?:txt|md)$/i.test(base);
+}
+
+function isPackManifestJsonPath(cleanPath: string): boolean {
+  const base = (cleanPath.split('/').pop() || '').toLowerCase();
+  return base === 'pack_manifest.json' || base === 'manifest.json';
+}
 
 function uint8ToBase64(bytes: Uint8Array): string {
   const chunkSize = 0x8000;
@@ -183,6 +240,7 @@ function normalizeJsonTemplateList(raw: unknown): UserTemplate[] {
       images: Array.isArray(obj.images) ? (obj.images as Array<{ data: string; mimeType: string }>) : [],
       docxFile,
       skillPrompt: typeof obj.skillPrompt === 'string' && obj.skillPrompt.trim() ? obj.skillPrompt : undefined,
+      globalSkillPrompt: typeof obj.globalSkillPrompt === 'string' && obj.globalSkillPrompt.trim() ? obj.globalSkillPrompt : undefined,
       createdAt: typeof obj.createdAt === 'number' ? obj.createdAt : Date.now(),
       isBuiltIn: false,
       modality,
@@ -215,6 +273,7 @@ export async function inspectTemplatePack(file: File): Promise<InspectedTemplate
       throw new Error('No valid custom templates were found in this JSON file.');
     }
     const withSkills = templates.filter(t => Boolean(t.skillPrompt && t.skillPrompt.trim())).length;
+    const jsonGlobalSkill = templates.find(t => t.globalSkillPrompt && t.globalSkillPrompt.trim())?.globalSkillPrompt?.trim();
     return {
       fileName: file.name,
       fileType: 'json',
@@ -225,11 +284,15 @@ export async function inspectTemplatePack(file: File): Promise<InspectedTemplate
           kind: 'json_entry',
           count: templates.length,
           withSkillsCount: withSkills,
+          hasGlobalSkill: Boolean(jsonGlobalSkill),
+          globalSkillFileName: jsonGlobalSkill ? file.name : undefined,
         },
       ],
       defaultSourceId: 'json_root',
       totalDocxCount: templates.filter(t => Boolean(t.docxFile?.data)).length,
       totalSkillTxtCount: withSkills,
+      globalSkillPrompt: jsonGlobalSkill,
+      globalSkillFileName: jsonGlobalSkill ? file.name : undefined,
       _jsonTemplates: templates,
     };
   }
@@ -246,6 +309,10 @@ export async function inspectTemplatePack(file: File): Promise<InspectedTemplate
   const jsonPaths: string[] = [];
   const skillByNum = new Map<string, string>();
   const skillByStem = new Map<string, string>();
+  const globalSkillByPrefix = new Map<string, { text: string; fileName: string }>();
+  let packManifestName: string | undefined;
+  let manifestGlobalSkillText: string | undefined;
+  let manifestGlobalSkillFile: string | undefined;
 
   for (const [rawPath, entry] of entries.entries()) {
     const cleanPath = rawPath.replace(/\\/g, '/');
@@ -254,6 +321,34 @@ export async function inspectTemplatePack(file: File): Promise<InspectedTemplate
 
     if (lowerPath.endsWith('.docx')) {
       docxPaths.push(cleanPath);
+    } else if (isGlobalSkillPath(cleanPath)) {
+      const globalText = decoder.decode(entry.data).trim();
+      if (!globalText) continue;
+      // Store under folder prefix (e.g. '' for root, or '01_CORE_SCAN_CENTER/' for subfolder)
+      const parts = cleanPath.split('/');
+      parts.pop();
+      // If placed inside a "skills/" folder, associate it with the parent directory
+      if (parts.length > 0 && parts[parts.length - 1].toLowerCase() === 'skills') {
+        parts.pop();
+      }
+      const prefix = parts.length > 0 ? `${parts.join('/')}/` : '';
+      const shortFile = cleanPath.split('/').pop() || cleanPath;
+      globalSkillByPrefix.set(prefix, { text: globalText, fileName: shortFile });
+    } else if (isPackManifestJsonPath(cleanPath)) {
+      try {
+        const manifest = JSON.parse(decoder.decode(entry.data)) as Record<string, unknown>;
+        if (typeof manifest.packName === 'string' && manifest.packName.trim()) {
+          packManifestName = manifest.packName.trim();
+        }
+        if (typeof manifest.globalSkill === 'string' && manifest.globalSkill.trim()) {
+          manifestGlobalSkillText = manifest.globalSkill.trim();
+        }
+        if (typeof manifest.globalSkillFile === 'string' && manifest.globalSkillFile.trim()) {
+          manifestGlobalSkillFile = manifest.globalSkillFile.trim();
+        }
+      } catch {
+        // Ignore malformed manifest
+      }
     } else if (lowerPath.endsWith('.json')) {
       jsonPaths.push(cleanPath);
     } else if (
@@ -270,6 +365,38 @@ export async function inspectTemplatePack(file: File): Promise<InspectedTemplate
     }
   }
 
+  // If manifest referenced a specific globalSkillFile path and we haven't captured it yet, load it
+  if (!manifestGlobalSkillText && manifestGlobalSkillFile) {
+    const targetLower = manifestGlobalSkillFile.replace(/\\/g, '/').toLowerCase();
+    for (const [rawPath, entry] of entries.entries()) {
+      const cleanPath = rawPath.replace(/\\/g, '/');
+      if (cleanPath.toLowerCase() === targetLower || cleanPath.toLowerCase().endsWith(`/${targetLower}`)) {
+        const text = decoder.decode(entry.data).trim();
+        if (text) {
+          globalSkillByPrefix.set('', { text, fileName: cleanPath.split('/').pop() || cleanPath });
+        }
+        break;
+      }
+    }
+  } else if (manifestGlobalSkillText && !globalSkillByPrefix.has('')) {
+    globalSkillByPrefix.set('', { text: manifestGlobalSkillText, fileName: 'pack_manifest.json' });
+  }
+
+  const resolveGlobalSkillForPrefix = (folderPrefix: string): { text: string; fileName: string } | undefined => {
+    if (globalSkillByPrefix.has(folderPrefix)) return globalSkillByPrefix.get(folderPrefix);
+    // Walk up parent directories to find shared root wrapper global_skill.txt
+    const parts = folderPrefix.split('/').filter(Boolean);
+    while (parts.length > 0) {
+      parts.pop();
+      const parentPrefix = parts.length > 0 ? `${parts.join('/')}/` : '';
+      if (globalSkillByPrefix.has(parentPrefix)) return globalSkillByPrefix.get(parentPrefix);
+    }
+    if (globalSkillByPrefix.has('')) return globalSkillByPrefix.get('');
+    // Fallback if zip has exactly one global skill file inside a shared root wrapper folder
+    if (globalSkillByPrefix.size === 1) return Array.from(globalSkillByPrefix.values())[0];
+    return undefined;
+  };
+
   const sources: TemplatePackSourceOption[] = [];
 
   // Build folder-level choices if zip contains .docx files grouped into distinct sub-packs
@@ -280,6 +407,7 @@ export async function inspectTemplatePack(file: File): Promise<InspectedTemplate
       segLists.every(s => s.length >= 2) &&
       segLists.every(s => s[0] === segLists[0][0]);
     const depthIdx = hasSharedRoot ? 1 : 0;
+    const sharedRootPrefix = hasSharedRoot ? `${segLists[0][0]}/` : '';
 
     const byGroup = new Map<string, string[]>();
     for (const p of docxPaths) {
@@ -293,6 +421,7 @@ export async function inspectTemplatePack(file: File): Promise<InspectedTemplate
     }
 
     const totalWithSkills = docxPaths.filter(p => Boolean(findMatchingSkill(p, skillByNum, skillByStem))).length;
+    const rootGlobal = resolveGlobalSkillForPrefix(sharedRootPrefix);
     sources.push({
       id: 'docx_all',
       label: `All .docx templates in ZIP (${docxPaths.length})`,
@@ -300,12 +429,15 @@ export async function inspectTemplatePack(file: File): Promise<InspectedTemplate
       folderPrefix: '',
       count: docxPaths.length,
       withSkillsCount: totalWithSkills,
+      hasGlobalSkill: Boolean(rootGlobal),
+      globalSkillFileName: rootGlobal?.fileName,
     });
 
     if (byGroup.size >= 2) {
       for (const [prefix, paths] of Array.from(byGroup.entries()).sort((a, b) => a[0].localeCompare(b[0]))) {
         const shortLabel = prefix.split('/').filter(Boolean).pop() || prefix;
         const withSkills = paths.filter(p => Boolean(findMatchingSkill(p, skillByNum, skillByStem))).length;
+        const groupGlobal = resolveGlobalSkillForPrefix(prefix);
         sources.push({
           id: `folder:${prefix}`,
           label: `${shortLabel} (${paths.length} .docx)`,
@@ -313,6 +445,8 @@ export async function inspectTemplatePack(file: File): Promise<InspectedTemplate
           folderPrefix: prefix,
           count: paths.length,
           withSkillsCount: withSkills,
+          hasGlobalSkill: Boolean(groupGlobal),
+          globalSkillFileName: groupGlobal?.fileName,
         });
       }
     }
@@ -326,6 +460,12 @@ export async function inspectTemplatePack(file: File): Promise<InspectedTemplate
       const parsed = normalizeJsonTemplateList(JSON.parse(decoder.decode(entry.data)));
       if (parsed.length > 0) {
         const withSkills = parsed.filter(t => Boolean(t.skillPrompt && t.skillPrompt.trim())).length;
+        const jsonParts = jp.split('/');
+        jsonParts.pop();
+        const jsonPrefix = jsonParts.length > 0 ? `${jsonParts.join('/')}/` : '';
+        const jsonGlobal =
+          parsed.find(t => t.globalSkillPrompt && t.globalSkillPrompt.trim())?.globalSkillPrompt?.trim() ||
+          resolveGlobalSkillForPrefix(jsonPrefix)?.text;
         const shortName = jp.split('/').pop() || jp;
         sources.push({
           id: `json:${jp}`,
@@ -334,6 +474,8 @@ export async function inspectTemplatePack(file: File): Promise<InspectedTemplate
           jsonEntryName: jp,
           count: parsed.length,
           withSkillsCount: withSkills,
+          hasGlobalSkill: Boolean(jsonGlobal),
+          globalSkillFileName: jsonGlobal ? (resolveGlobalSkillForPrefix(jsonPrefix)?.fileName || shortName) : undefined,
         });
       }
     } catch {
@@ -345,6 +487,8 @@ export async function inspectTemplatePack(file: File): Promise<InspectedTemplate
     throw new Error('No .docx templates or valid template pack .json files were found in this ZIP.');
   }
 
+  const defaultGlobal = resolveGlobalSkillForPrefix(sources[0].folderPrefix || '');
+
   return {
     fileName: file.name,
     fileType: 'zip',
@@ -352,10 +496,46 @@ export async function inspectTemplatePack(file: File): Promise<InspectedTemplate
     defaultSourceId: sources[0].id,
     totalDocxCount: docxPaths.length,
     totalSkillTxtCount: Math.max(skillByNum.size, skillByStem.size),
+    globalSkillPrompt: defaultGlobal?.text,
+    globalSkillFileName: defaultGlobal?.fileName,
+    packManifestName,
     _zipEntries: entries,
     _skillByNum: skillByNum,
     _skillByStem: skillByStem,
+    _globalSkillByPrefix: globalSkillByPrefix,
   };
+}
+
+export function getGlobalSkillForPackSource(
+  pack: InspectedTemplatePack,
+  sourceId: string
+): { text: string; fileName: string } | undefined {
+  const source = pack.sources.find(s => s.id === sourceId) || pack.sources[0];
+  if (!source) return undefined;
+  if (source.kind === 'json_entry' && pack._jsonTemplates) {
+    const t = pack._jsonTemplates.find(item => item.globalSkillPrompt && item.globalSkillPrompt.trim());
+    if (t?.globalSkillPrompt) {
+      return { text: t.globalSkillPrompt.trim(), fileName: pack.fileName };
+    }
+  }
+  const map = pack._globalSkillByPrefix;
+  if (map && map.size > 0) {
+    const targetPrefix = source.folderPrefix ||
+      (source.jsonEntryName ? `${source.jsonEntryName.split('/').slice(0, -1).join('/')}/`.replace(/^\/$/, '') : '');
+    if (map.has(targetPrefix)) return map.get(targetPrefix);
+    const parts = targetPrefix.split('/').filter(Boolean);
+    while (parts.length > 0) {
+      parts.pop();
+      const parent = parts.length > 0 ? `${parts.join('/')}/` : '';
+      if (map.has(parent)) return map.get(parent);
+    }
+    if (map.has('')) return map.get('');
+    if (map.size === 1) return Array.from(map.values())[0];
+  }
+  if (pack.globalSkillPrompt) {
+    return { text: pack.globalSkillPrompt, fileName: pack.globalSkillFileName || 'global_skill.txt' };
+  }
+  return undefined;
 }
 
 /**
@@ -371,9 +551,15 @@ export async function importTemplatePack(
     throw new Error('Selected template pack source is no longer available.');
   }
 
-  const sourcePackName = (pack.fileName || source.label || 'Uploaded Pack').trim();
+  const sourcePackName = (pack.packManifestName || pack.fileName || source.label || 'Uploaded Pack').trim();
   const packSlug = sourcePackName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'pack';
   const sourcePackId = `pack_${packSlug}`;
+
+  const includeGlobal = options.includeGlobalSkill !== false;
+  const resolvedSourceGlobal = getGlobalSkillForPackSource(pack, source.id)?.text;
+  const effectiveGlobalSkill = includeGlobal
+    ? ((options.globalSkillOverride !== undefined ? options.globalSkillOverride : resolvedSourceGlobal) || '').trim() || undefined
+    : undefined;
 
   const incoming: Array<Omit<UserTemplate, 'createdAt' | 'id' | 'templateId' | 'templateNumber'>> = [];
 
@@ -394,6 +580,11 @@ export async function importTemplatePack(
     for (let i = 0; i < total; i++) {
       const t = templates[i];
       options.onProgress?.(i + 1, total, t.name);
+      const itemGlobalSkill = includeGlobal
+        ? (options.globalSkillOverride !== undefined
+            ? (options.globalSkillOverride.trim() || undefined)
+            : (t.globalSkillPrompt?.trim() || effectiveGlobalSkill))
+        : undefined;
       incoming.push({
         name: t.name,
         text: t.text,
@@ -401,6 +592,7 @@ export async function importTemplatePack(
         images: t.images || [],
         docxFile: t.docxFile,
         skillPrompt: options.includeSkills ? t.skillPrompt : undefined,
+        globalSkillPrompt: itemGlobalSkill,
         modality: t.modality || inferTemplateModality(t.name, t.text),
         category: t.category || t.modality || inferTemplateModality(t.name, t.text),
         sourcePackId,
@@ -474,6 +666,7 @@ export async function importTemplatePack(
           extractedHtml,
         },
         skillPrompt: matchedSkill,
+        globalSkillPrompt: effectiveGlobalSkill,
         modality,
         category: modality === 'CUSTOM' ? 'CUSTOM' : modality,
         sourcePackId,
@@ -491,6 +684,8 @@ function safeFileSegment(name: string): string {
 
 /**
  * Exports all user-created custom templates (never built-ins) as a universal ZIP containing:
+ *  - Optional global_skill.txt (when a shared pack skill exists)
+ *  - Optional pack_manifest.json
  *  - Original style-preserved .docx files (or .txt if text-only)
  *  - Optional skills/*_skill.txt files
  *  - raddoc_custom_templates.json manifest for lossless 1-click re-import
@@ -504,6 +699,42 @@ export async function exportCustomTemplatesAsZip(): Promise<{ blob: Blob; count:
 
   const encoder = new TextEncoder();
   const entries = new Map<string, Uint8Array>();
+
+  const uniqueGlobals = Array.from(
+    new Set(customOnly.map(t => (t.globalSkillPrompt || '').trim()).filter(Boolean))
+  );
+  if (uniqueGlobals.length === 1) {
+    entries.set('global_skill.txt', encoder.encode(uniqueGlobals[0]));
+  }
+
+  entries.set(
+    'pack_manifest.json',
+    encoder.encode(
+      JSON.stringify(
+        {
+          packName: `Custom Templates Backup`,
+          templateCount: customOnly.length,
+          ...(uniqueGlobals.length === 1 ? { globalSkillFile: 'global_skill.txt' } : {}),
+        },
+        null,
+        2
+      )
+    )
+  );
+
+  entries.set(
+    'README_TEMPLATE_PACK.txt',
+    encoder.encode(
+      [
+        'RADDOC Custom Template Pack Format',
+        '==================================',
+        '- global_skill.txt (optional): Shared rules applied to every template in this pack.',
+        '- templates/<MODALITY>/<NNN>_<NAME>.docx: Original style-preserved Word templates.',
+        '- skills/<NNN>_<NAME>_skill.txt (optional): Template-specific abnormal phrasing / table rules.',
+        '- raddoc_custom_templates.json: Lossless backup manifest for fast 1-click re-import.',
+      ].join('\n')
+    )
+  );
 
   customOnly.forEach((tpl, idx) => {
     const num = String(idx + 1).padStart(3, '0');
