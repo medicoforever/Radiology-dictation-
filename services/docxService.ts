@@ -55,9 +55,76 @@ function isGreetingLine(text: string): boolean {
   return /^thanks\s+for\s+(?:your\s+)?(?:kind\s+)?refer/i.test((text || '').replace(/^BOLD::/i, '').trim());
 }
 
+const DOC_CRED_TOKEN_RE =
+  '(?:M\\.?D\\.?|M\\.?S\\.?|D\\.?M\\.?R\\.?D\\.?|D\\.?N\\.?B\\.?|F\\.?R\\.?C\\.?R\\.?|D\\.?M\\.?|M\\.?Ch\\.?|M\\.?B\\.?B\\.?S\\.?|D\\.?O\\.?M\\.?S\\.?|F\\.?I\\.?C\\.?R\\.?|CONSULTANT|RADIOLOGIST|RADIOLOGY|RADIODIAGNOSIS|FELLOW(?:SHIP)?|REG\\.?\\s*NO\\.?)';
+const DOC_WITH_COMMA_CREDS_RE = new RegExp(
+  `^(?:DR\\.?|DOCTOR)\\s+[A-Z][A-Za-z.'-]*(?:\\s+[A-Z][A-Za-z.'-]*){0,5}\\s*,\\s*${DOC_CRED_TOKEN_RE}(?:[\\s,./()&\\-]|\\b[A-Za-z0-9()./-]+\\b)*$`,
+  'i'
+);
+const DOC_WITH_SPACE_CREDS_RE =
+  /^(?:DR\.?|DOCTOR)\s+[A-Z][A-Za-z.'-]*(?:\s+[A-Z][A-Za-z.'-]*){0,5}\s+(?:D\.?M\.?R\.?D\.?|D\.?N\.?B\.?|F\.?R\.?C\.?R\.?|M\.?B\.?B\.?S\.?|M\.?Ch\.?|M\.?D\.?|CONSULTANT\s+RADIOLOGIST)(?:[\s,./()&-]|RD|RADIOLOGY|RADIODIAGNOSIS)*$/i;
+const DOC_ROLE_LINE_RE =
+  /^(?:(?:SR\.?|SENIOR|JR\.?|JUNIOR|CHIEF|LEAD|ASSOC\.?|ASSOCIATE|DUTY|REPORTING|CONSULTANT|HON\.?|VISITING)\s+)*(?:CONSULTANT\s+)?RADIOLOGISTS?(?:\s*\([^)]*\))?\.?$/i;
+const DOC_REPORTED_BY_RE =
+  /^(?:REPORTED|REPORT|SIGNED|ELECTRONICALLY\s+SIGNED|DICTATED|VERIFIED|APPROVED)\s+BY\s*:(?:\s*.*)?$/i;
+const DOC_REG_NO_RE =
+  /^(?:(?:KMC|MCI|TCMC|MMC|SMC|DMC|GMC|NMC|REG(?:ISTRATION)?)\.?\s*(?:NO\.?|#|:)\s*[A-Z0-9\/-]+)$/i;
+const NON_SIG_HEADER_PREFIX_RE =
+  /^(?:REF\.?\s*BY|REFERRED\s*BY|REF\.?\s*:|PATIENT|PT\.?\s*NAME|NAME\s*:|AGE|SEX|GENDER|DATE\s*:|ID[\s\-]*NO|UHID|MRN|CLINICAL|FINDINGS|IMPRESSION|CONCLUSION|OPINION|TECHNIQUE|PROTOCOL)/i;
+
+function isPlaceholderRadiologistText(text: string): boolean {
+  const clean = (text || '').replace(/^BOLD::/i, '').replace(/\s+/g, ' ').trim().toUpperCase();
+  if (!clean) return false;
+  const compact = clean.replace(/[^A-Z]/g, '');
+  return compact.length > 0 && /^(RADIOLOGIST)+$/.test(compact);
+}
+
 function isRadiologistFooterLine(text: string): boolean {
-  const clean = (text || '').replace(/^BOLD::/i, '').replace(/\s+/g, ' ').trim();
-  return /^(?:RADIOLOGISTS?\b[\s,./-]*){1,}$/i.test(clean) || /\bRADIOLOGIST\s+RADIOLOGIST\b/i.test(clean);
+  const clean = stripLiteralStyleTags(text || '')
+    .replace(/^BOLD::/i, '')
+    .replace(/[\u00a0\u200b]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean || clean.length > 140 || clean.includes('|')) return false;
+  if (NON_SIG_HEADER_PREFIX_RE.test(clean)) return false;
+  if (/^(?:RADIOLOGISTS?\b[\s,./-]*){1,}$/i.test(clean) || /\bRADIOLOGIST\s+RADIOLOGIST\b/i.test(clean)) return true;
+  if (DOC_ROLE_LINE_RE.test(clean) || DOC_REPORTED_BY_RE.test(clean) || DOC_REG_NO_RE.test(clean)) return true;
+  if (/\b(?:correlate|suggest|advise|review|history|finding|show|shows|noted|seen|detected|visuali[sz]ed|present|absent)\b/i.test(clean)) {
+    return false;
+  }
+  return DOC_WITH_COMMA_CREDS_RE.test(clean) || DOC_WITH_SPACE_CREDS_RE.test(clean);
+}
+
+function isSameRadiologistNameLocal(existingLine: string, candidateName: string): boolean {
+  const splitDoc = (raw: string) => {
+    const clean = stripLiteralStyleTags(raw || '')
+      .replace(/^BOLD::/i, '')
+      .replace(/[\u00a0\u200b]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/^(?:RADIOLOGIST|REPORTED\s*BY|CONSULTANT\s*RADIOLOGIST)\s*:\s*/i, '')
+      .replace(/^(?:DR\.?|DOCTOR)\s+/i, '');
+    const commaIdx = clean.indexOf(',');
+    if (commaIdx !== -1) {
+      return {
+        base: clean.slice(0, commaIdx).toLowerCase().replace(/[^a-z0-9]/g, ''),
+        creds: clean.slice(commaIdx + 1).toLowerCase().replace(/[^a-z0-9]/g, ''),
+      };
+    }
+    const credStart = clean.search(/\b(?:D\.?M\.?R\.?D\.?|D\.?N\.?B\.?|F\.?R\.?C\.?R\.?|M\.?B\.?B\.?S\.?|M\.?Ch\.?|M\.?D\.?|M\.?S\.?|CONSULTANT|RADIOLOGIST)\b/i);
+    if (credStart > 0) {
+      return {
+        base: clean.slice(0, credStart).toLowerCase().replace(/[^a-z0-9]/g, ''),
+        creds: clean.slice(credStart).toLowerCase().replace(/[^a-z0-9]/g, ''),
+      };
+    }
+    return { base: clean.toLowerCase().replace(/[^a-z0-9]/g, ''), creds: '' };
+  };
+  const a = splitDoc(existingLine);
+  const b = splitDoc(candidateName);
+  if (!a.base || !b.base || a.base !== b.base) return false;
+  if (!b.creds || !a.creds) return true;
+  return a.creds === b.creds;
 }
 
 export interface ParsedStyleTags {
@@ -251,13 +318,19 @@ const WORD_SAFE_STYLE_PROPS = new Set([
   'margin-bottom',
   'margin-left',
   'width',
+  'max-width',
   'height',
   'max-height',
+  'object-fit',
   'vertical-align',
   'line-height',
   'white-space',
   'display',
   'list-style-type',
+  'page-break-after',
+  'break-after',
+  'page-break-inside',
+  'break-inside',
   'mso-line-height-rule',
   'mso-para-margin',
 ]);
@@ -2298,7 +2371,13 @@ export function findingsToRichHtml(findings: string[], styleProfile?: DocxStyleP
   let isFirst = true;
   let sectionStartIdx = 0;
   let hasRenderedFooterLine = false;
+  let hasRenderedSignatureHtml = false;
+  let hasExplicitDoctorOverride = false;
+  let renderedFooterKeys = new Set<string>();
   let inImpressionSection = false;
+  const profileFooterKeySet = new Set(
+    (styleProfile?.footerLines || []).map(fl => normStyleLookupKey(fl)).filter(Boolean)
+  );
   const templateImpressionTextStyle: DocxTextStyle | undefined = (() => {
     if (!styleProfile?.roleColors.impressionTextColor) return undefined;
     const target = styleProfile.roleColors.impressionTextColor.replace(/^#/, '').toUpperCase();
@@ -2306,6 +2385,31 @@ export function findingsToRichHtml(findings: string[], styleProfile?: DocxStyleP
       s => s.color && s.color.replace(/^#/, '').toUpperCase() === target
     );
   })();
+
+  const renderFooterLineHtml = (rawFoot: string, marginTopPt = 14, forceBold?: boolean): string => {
+    const cleanFoot = rawFoot.replace(/^BOLD::/i, '').trim();
+    const lineStyle = lookupLineStyle(styleProfile, cleanFoot);
+    const fHex = colorHexNoHash(lineStyle?.color || rc?.footerColor, '0f172a');
+    const fFontName = (lineStyle?.font || fontName).replace(/['"]/g, '').trim();
+    const fFont = formatCssFont(fFontName);
+    const fSize = lineStyle?.sizePt ? `${lineStyle.sizePt}pt` : sizeCss;
+    const fAlign = lineStyle?.align ? `text-align: ${lineStyle.align}; ` : '';
+    const fBold = forceBold !== undefined ? forceBold : (lineStyle?.bold !== false);
+    const fItalic = Boolean(lineStyle?.italic);
+    const innerText = escapeHtml(cleanFoot);
+    let inner = `<font color="#${fHex}" face="${escapeHtml(fFontName)}">${innerText}</font>`;
+    if (fItalic) inner = `<em style="color: #${fHex}; font-family: ${fFont}; font-size: ${fSize}; font-style: italic;">${inner}</em>`;
+    if (fBold) inner = `<strong style="color: #${fHex}; font-family: ${fFont}; font-size: ${fSize}; font-weight: bold;">${inner}</strong>`;
+    return `<p class="docx-footer-line" style="margin: ${marginTopPt}pt 0 0 0; ${fAlign}color: #${fHex}; font-family: ${fFont}; font-size: ${fSize};${fBold ? ' font-weight: bold;' : ''}${fItalic ? ' font-style: italic;' : ''} white-space: pre-wrap;">${inner}</p>`;
+  };
+
+  const wrapWithSignatureIfReady = (footerLineHtml: string, includeSig: boolean): string => {
+    if (includeSig && styleProfile?.signatureHtml && !hasRenderedSignatureHtml && !hasExplicitDoctorOverride) {
+      hasRenderedSignatureHtml = true;
+      return `<div class="docx-signature-block" style="margin-top: 12pt; page-break-inside: avoid; break-inside: avoid;">${styleProfile.signatureHtml}${footerLineHtml}</div>`;
+    }
+    return footerLineHtml;
+  };
 
   if (styleProfile?.hasXmlHeader && styleProfile.headerHtml) {
     htmlParts.push(`<div class="docx-template-header" style="margin-bottom: 10pt; font-family: ${fontCss}; font-size: ${sizeCss};">${styleProfile.headerHtml}</div>`);
@@ -2337,6 +2441,10 @@ export function findingsToRichHtml(findings: string[], styleProfile?: DocxStyleP
       htmlParts.push(`<h2 style="margin-top: 24px; margin-bottom: 12px; font-size: ${sizeCss}; font-weight: bold; border-bottom: 2px solid #3b82f6; padding-bottom: 4px; color: #1d4ed8; font-family: ${fontCss};">${escapeHtml(cleanTitle)}</h2>`);
       isFirst = true;
       inImpressionSection = false;
+      hasRenderedFooterLine = false;
+      hasRenderedSignatureHtml = false;
+      hasExplicitDoctorOverride = false;
+      renderedFooterKeys = new Set<string>();
       sectionStartIdx = idx + 1;
       const chrome = renderSectionChrome(sectionStartIdx);
       hasRenderedHeaderTable = chrome.renderedHeaderTable;
@@ -2353,16 +2461,62 @@ export function findingsToRichHtml(findings: string[], styleProfile?: DocxStyleP
       continue;
     }
 
-    // 0.6 RADIOLOGIST visual footer line
-    if (isRadiologistFooterLine(trimmed)) {
+    // 0.55 Explicit RADIOLOGIST: / REPORTED BY: / CONSULTANT RADIOLOGIST: override directive
+    const explicitSigMatch = trimmed
+      .replace(/^BOLD::/i, '')
+      .trim()
+      .match(/^(?:RADIOLOGIST|REPORTED\s*BY|CONSULTANT\s*RADIOLOGIST)\s*:\s*(.+)$/i);
+    if (explicitSigMatch) {
       inImpressionSection = false;
-      const lineStyle = lookupLineStyle(styleProfile, trimmed);
+      const candidateSig = explicitSigMatch[1].trim();
+      if (!candidateSig || isPlaceholderRadiologistText(candidateSig)) {
+        continue;
+      }
+      const isSameAsTemplate =
+        Boolean(styleProfile?.radiologistName) &&
+        isSameRadiologistNameLocal(styleProfile!.radiologistName!, candidateSig);
+      if (isSameAsTemplate && styleProfile?.radiologistName) {
+        const key = normStyleLookupKey(styleProfile.radiologistName);
+        if (!renderedFooterKeys.has(key)) {
+          htmlParts.push(wrapWithSignatureIfReady(renderFooterLineHtml(styleProfile.radiologistName, 2), true));
+          renderedFooterKeys.add(key);
+        }
+      } else {
+        hasExplicitDoctorOverride = true;
+        const key = normStyleLookupKey(candidateSig);
+        if (!renderedFooterKeys.has(key)) {
+          htmlParts.push(renderFooterLineHtml(candidateSig, 14, true));
+          renderedFooterKeys.add(key);
+        }
+      }
+      hasRenderedFooterLine = true;
+      continue;
+    }
+
+    // 0.6 RADIOLOGIST / bottom doctor signature visual footer line (strictly guarded away from top headers & Ref By)
+    const isNearReportBottom = inImpressionSection || idx >= Math.max(1, findings.length - 5);
+    const isKnownProfileFooter = profileFooterKeySet.has(normStyleLookupKey(trimmed));
+    if (
+      isRadiologistFooterLine(trimmed) &&
+      (isNearReportBottom || isKnownProfileFooter || isPlaceholderRadiologistText(trimmed))
+    ) {
+      inImpressionSection = false;
+      // If template already embeds a real doctor name, suppress echoed bare RADIOLOGIST placeholder lines
+      if (isPlaceholderRadiologistText(trimmed) && styleProfile?.radiologistName) {
+        continue;
+      }
       const cleanFoot = trimmed.replace(/^BOLD::/i, '').trim();
-      const fHex = colorHexNoHash(lineStyle?.color || rc?.footerColor, '0f172a');
-      const fFontName = (lineStyle?.font || fontName).replace(/['"]/g, '').trim();
-      const fFont = formatCssFont(fFontName);
-      const fSize = lineStyle?.sizePt ? `${lineStyle.sizePt}pt` : sizeCss;
-      htmlParts.push(`<p class="docx-footer-line" style="margin: 18pt 0 0 0; color: #${fHex}; font-family: ${fFont}; font-size: ${fSize}; font-weight: bold; white-space: pre-wrap;"><strong style="color: #${fHex}; font-family: ${fFont}; font-size: ${fSize}; font-weight: bold;"><font color="#${fHex}" face="${escapeHtml(fFontName)}">${escapeHtml(cleanFoot)}</font></strong></p>`);
+      const key = normStyleLookupKey(cleanFoot);
+      if (renderedFooterKeys.has(key)) {
+        continue;
+      }
+      const isSameDocAsProfile =
+        !styleProfile?.radiologistName ||
+        isSameRadiologistNameLocal(styleProfile.radiologistName, cleanFoot);
+      const canAttachSig = isSameDocAsProfile && !DOC_REG_NO_RE.test(cleanFoot);
+      const marginTop = hasRenderedSignatureHtml && canAttachSig ? 2 : (hasRenderedFooterLine ? 2 : 12);
+      htmlParts.push(wrapWithSignatureIfReady(renderFooterLineHtml(cleanFoot, marginTop), canAttachSig));
+      renderedFooterKeys.add(key);
       hasRenderedFooterLine = true;
       continue;
     }
@@ -2622,12 +2776,33 @@ export function findingsToRichHtml(findings: string[], styleProfile?: DocxStyleP
     isFirst = false;
   }
 
-  // Append visual footer lines (e.g. RADIOLOGIST... + disclaimer) if template has them and findings omitted them
-  if (styleProfile?.footerLines && styleProfile.footerLines.length > 0 && !hasRenderedFooterLine) {
-    const fHex = colorHexNoHash(rc?.footerColor, '0f172a');
+  // Append embedded signature image + visual footer lines (e.g. doctor name/credentials, RADIOLOGIST, disclaimer)
+  // if template has them and findings omitted them (deduplicating any lines already emitted).
+  if (styleProfile?.footerLines && styleProfile.footerLines.length > 0) {
     for (const fl of styleProfile.footerLines) {
-      htmlParts.push(`<p class="docx-footer-line" style="margin: 14pt 0 0 0; color: #${fHex}; font-family: ${fontCss}; font-size: ${sizeCss}; font-weight: bold; white-space: pre-wrap;"><strong style="color: #${fHex}; font-family: ${fontCss}; font-size: ${sizeCss}; font-weight: bold;"><font color="#${fHex}" face="${escapeHtml(fontName)}">${escapeHtml(fl)}</font></strong></p>`);
+      const flKey = normStyleLookupKey(fl);
+      if (renderedFooterKeys.has(flKey)) continue;
+      if (hasExplicitDoctorOverride) {
+        if (
+          isPlaceholderRadiologistText(fl) ||
+          DOC_REG_NO_RE.test(fl.trim()) ||
+          (styleProfile.radiologistName && isSameRadiologistNameLocal(styleProfile.radiologistName, fl))
+        ) {
+          continue;
+        }
+      }
+      const isDocLine = isRadiologistFooterLine(fl) && !DOC_REG_NO_RE.test(fl.trim());
+      const marginTop = hasRenderedSignatureHtml && isDocLine ? 2 : (hasRenderedFooterLine ? 2 : 12);
+      htmlParts.push(wrapWithSignatureIfReady(renderFooterLineHtml(fl, marginTop), isDocLine));
+      renderedFooterKeys.add(flKey);
+      hasRenderedFooterLine = true;
     }
+  }
+  if (styleProfile?.signatureHtml && !hasRenderedSignatureHtml && !hasExplicitDoctorOverride) {
+    htmlParts.push(
+      `<div class="docx-signature-block" style="margin-top: 12pt; page-break-inside: avoid; break-inside: avoid;">${styleProfile.signatureHtml}</div>`
+    );
+    hasRenderedSignatureHtml = true;
   }
   if (styleProfile?.hasXmlFooter && styleProfile.footerHtml) {
     htmlParts.push(`<div class="docx-template-footer" style="margin-top: 16pt; font-family: ${fontCss}; font-size: ${sizeCss};">${styleProfile.footerHtml}</div>`);

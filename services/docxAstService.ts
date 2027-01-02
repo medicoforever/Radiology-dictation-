@@ -178,6 +178,477 @@ function isPlaceholderRadiologistLine(text: string): boolean {
   return /^(RADIOLOGIST)+$/.test(compact);
 }
 
+const DOCTOR_CRED_TOKEN =
+  '(?:M\\.?D\\.?|M\\.?S\\.?|D\\.?M\\.?R\\.?D\\.?|D\\.?N\\.?B\\.?|F\\.?R\\.?C\\.?R\\.?|D\\.?M\\.?|M\\.?Ch\\.?|M\\.?B\\.?B\\.?S\\.?|D\\.?O\\.?M\\.?S\\.?|F\\.?I\\.?C\\.?R\\.?|CONSULTANT|RADIOLOGIST|RADIOLOGY|RADIODIAGNOSIS|FELLOW(?:SHIP)?|REG\\.?\\s*NO\\.?)';
+const DOCTOR_WITH_COMMA_CREDS_RE = new RegExp(
+  `^(?:DR\\.?|DOCTOR)\\s+[A-Z][A-Za-z.'-]*(?:\\s+[A-Z][A-Za-z.'-]*){0,5}\\s*,\\s*${DOCTOR_CRED_TOKEN}(?:[\\s,./()&\\-]|\\b[A-Za-z0-9()./-]+\\b)*$`,
+  'i'
+);
+const DOCTOR_WITH_SPACE_CREDS_RE =
+  /^(?:DR\.?|DOCTOR)\s+[A-Z][A-Za-z.'-]*(?:\s+[A-Z][A-Za-z.'-]*){0,5}\s+(?:D\.?M\.?R\.?D\.?|D\.?N\.?B\.?|F\.?R\.?C\.?R\.?|M\.?B\.?B\.?S\.?|M\.?Ch\.?|M\.?D\.?|CONSULTANT\s+RADIOLOGIST)(?:[\s,./()&-]|RD|RADIOLOGY|RADIODIAGNOSIS)*$/i;
+const RADIOLOGIST_ROLE_LINE_RE =
+  /^(?:(?:SR\.?|SENIOR|JR\.?|JUNIOR|CHIEF|LEAD|ASSOC\.?|ASSOCIATE|DUTY|REPORTING|CONSULTANT|HON\.?|VISITING)\s+)*(?:CONSULTANT\s+)?RADIOLOGISTS?(?:\s*\([^)]*\))?\.?$/i;
+const REPORTED_BY_LINE_RE =
+  /^(?:REPORTED|REPORT|SIGNED|ELECTRONICALLY\s+SIGNED|DICTATED|VERIFIED|APPROVED)\s+BY\s*:(?:\s*.*)?$/i;
+const REGISTRATION_NO_LINE_RE =
+  /^(?:(?:KMC|MCI|TCMC|MMC|SMC|DMC|GMC|NMC|REG(?:ISTRATION)?)\.?\s*(?:NO\.?|#|:)\s*[A-Z0-9\/-]+)$/i;
+const NON_SIGNATURE_PREFIX_RE =
+  /^(?:REF\.?\s*BY|REFERRED\s*BY|REF\.?\s*:|PATIENT|PT\.?\s*NAME|NAME\s*:|AGE|SEX|GENDER|DATE\s*:|ID[\s\-]*NO|UHID|MRN|CLINICAL|FINDINGS|IMPRESSION|CONCLUSION|OPINION|TECHNIQUE|PROTOCOL)/i;
+
+function normalizeSpaces(raw: string): string {
+  return (raw || '').replace(/[\u00a0\u200b]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function isDoctorSignatureLine(text: string): boolean {
+  const clean = normalizeSpaces(stripStyleTokensOnly(text));
+  if (!clean || clean.length > 140) return false;
+  if (clean.includes('|')) return false;
+  if (NON_SIGNATURE_PREFIX_RE.test(clean)) return false;
+  if (isPlaceholderRadiologistLine(clean)) return true;
+  if (RADIOLOGIST_ROLE_LINE_RE.test(clean)) return true;
+  if (REPORTED_BY_LINE_RE.test(clean)) return true;
+  if (/\b(?:correlate|suggest|advise|review|history|finding|show|shows|noted|seen|detected|visuali[sz]ed|present|absent)\b/i.test(clean)) {
+    return false;
+  }
+  return DOCTOR_WITH_COMMA_CREDS_RE.test(clean) || DOCTOR_WITH_SPACE_CREDS_RE.test(clean);
+}
+
+function isRegistrationNoLine(text: string): boolean {
+  const clean = normalizeSpaces(stripStyleTokensOnly(text));
+  if (!clean || clean.length > 60) return false;
+  return REGISTRATION_NO_LINE_RE.test(clean);
+}
+
+function extractDoctorBaseAndCreds(raw: string): { base: string; creds: string } {
+  const clean = normalizeSpaces(stripStyleTokensOnly(raw))
+    .replace(/^(?:RADIOLOGIST|REPORTED\s*BY|CONSULTANT\s*RADIOLOGIST)\s*:\s*/i, '')
+    .replace(/^(?:DR\.?|DOCTOR)\s+/i, '');
+  const commaIdx = clean.indexOf(',');
+  if (commaIdx !== -1) {
+    return {
+      base: clean.slice(0, commaIdx).toLowerCase().replace(/[^a-z0-9]/g, ''),
+      creds: clean.slice(commaIdx + 1).toLowerCase().replace(/[^a-z0-9]/g, ''),
+    };
+  }
+  const credStart = clean.search(/\b(?:D\.?M\.?R\.?D\.?|D\.?N\.?B\.?|F\.?R\.?C\.?R\.?|M\.?B\.?B\.?S\.?|M\.?Ch\.?|M\.?D\.?|M\.?S\.?|CONSULTANT|RADIOLOGIST)\b/i);
+  if (credStart > 0) {
+    return {
+      base: clean.slice(0, credStart).toLowerCase().replace(/[^a-z0-9]/g, ''),
+      creds: clean.slice(credStart).toLowerCase().replace(/[^a-z0-9]/g, ''),
+    };
+  }
+  return { base: clean.toLowerCase().replace(/[^a-z0-9]/g, ''), creds: '' };
+}
+
+function isSameRadiologistName(existingLine: string, candidateName: string): boolean {
+  const a = extractDoctorBaseAndCreds(existingLine);
+  const b = extractDoctorBaseAndCreds(candidateName);
+  if (!a.base || !b.base || a.base !== b.base) return false;
+  if (!b.creds) return true;
+  if (!a.creds) return true;
+  return a.creds === b.creds;
+}
+
+function hasParagraphMedia(el: Element): boolean {
+  return (
+    el.getElementsByTagName('w:drawing').length > 0 ||
+    el.getElementsByTagName('w:pict').length > 0 ||
+    el.getElementsByTagName('a:blip').length > 0 ||
+    el.getElementsByTagName('v:imagedata').length > 0 ||
+    el.getElementsByTagName('w:txbxContent').length > 0 ||
+    el.getElementsByTagName('w:object').length > 0
+  );
+}
+
+function collectMediaRIds(el: Element): string[] {
+  const rIds: string[] = [];
+  const R_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  const O_NS = 'urn:schemas-microsoft-com:office:office';
+  const blips = Array.from(el.getElementsByTagName('a:blip'));
+  for (const blip of blips) {
+    const id = blip.getAttribute('r:embed') || blip.getAttributeNS(R_NS, 'embed') || blip.getAttribute('r:link');
+    if (id) rIds.push(id);
+  }
+  const vImgs = Array.from(el.getElementsByTagName('v:imagedata'));
+  for (const vi of vImgs) {
+    const id =
+      vi.getAttribute('r:id') ||
+      vi.getAttributeNS(R_NS, 'id') ||
+      vi.getAttribute('o:relid') ||
+      vi.getAttributeNS(O_NS, 'relid');
+    if (id) rIds.push(id);
+  }
+  return rIds;
+}
+
+function stripMediaFromParagraph(p: Element): string[] {
+  const removedRIds = collectMediaRIds(p);
+  const mediaTags = ['w:drawing', 'w:pict', 'w:object'];
+  for (const tagName of mediaTags) {
+    const nodes = Array.from(p.getElementsByTagName(tagName));
+    for (const node of nodes) {
+      const parentRun = node.parentNode;
+      node.parentNode?.removeChild(node);
+      // Remove now-empty <w:r> wrappers that only contained media
+      if (parentRun && parentRun.nodeType === 1) {
+        const prEl = parentRun as Element;
+        if ((prEl.localName === 'r' || prEl.nodeName === 'w:r') && !getElementText(prEl).trim() && !hasParagraphMedia(prEl)) {
+          prEl.parentNode?.removeChild(prEl);
+        }
+      }
+    }
+  }
+  // Remove empty <mc:AlternateContent> wrappers left behind
+  const alts = Array.from(p.getElementsByTagName('mc:AlternateContent'));
+  for (const alt of alts) {
+    if (!getElementText(alt).trim() && !hasParagraphMedia(alt)) {
+      alt.parentNode?.removeChild(alt);
+    }
+  }
+  return removedRIds;
+}
+
+function ensureKeepNextOnParagraph(xmlDoc: Document, p: Element, W_NS: string): void {
+  let pPr = getDirectChildren(p, 'pPr')[0];
+  if (!pPr) {
+    pPr = xmlDoc.createElementNS(W_NS, 'w:pPr');
+    p.insertBefore(pPr, p.firstChild);
+  }
+  if (!pPr.getElementsByTagName('w:keepNext')[0]) {
+    const kn = xmlDoc.createElementNS(W_NS, 'w:keepNext');
+    const anchor =
+      pPr.getElementsByTagName('w:spacing')[0] ||
+      pPr.getElementsByTagName('w:ind')[0] ||
+      pPr.getElementsByTagName('w:jc')[0] ||
+      pPr.getElementsByTagName('w:rPr')[0] ||
+      null;
+    pPr.insertBefore(kn, anchor);
+  }
+}
+
+function setParagraphAlign(xmlDoc: Document, p: Element, align: 'left' | 'center' | 'right' | 'both', W_NS: string): void {
+  let pPr = getDirectChildren(p, 'pPr')[0];
+  if (!pPr) {
+    pPr = xmlDoc.createElementNS(W_NS, 'w:pPr');
+    p.insertBefore(pPr, p.firstChild);
+  }
+  const existingJc = pPr.getElementsByTagName('w:jc')[0];
+  if (existingJc) existingJc.parentNode?.removeChild(existingJc);
+  const jc = xmlDoc.createElementNS(W_NS, 'w:jc');
+  jc.setAttribute('w:val', align);
+  const rPrAnchor = pPr.getElementsByTagName('w:rPr')[0] || null;
+  pPr.insertBefore(jc, rPrAnchor);
+}
+
+interface BottomSignatureBlock {
+  footerElements: Set<Element>;
+  footerParagraphsInOrder: Element[];
+  doctorNameParagraphs: Element[];
+  primaryDoctorNameParagraph?: Element;
+  primaryDoctorNameText?: string;
+  isPlaceholderDoctorName: boolean;
+  signatureImageParagraphs: Element[];
+  keepNextSpacers: Element[];
+  registrationParagraphs: Element[];
+  signatureTable?: Element;
+  signatureTableRows?: Element[];
+}
+
+/**
+ * Walks backward from the end of w:body to identify the bottom-of-document footer/signature block:
+ * - Never touches top-of-document headers, Ref By: lines, patient names, or unrelated clinical images.
+ * - Protects any <w:drawing>/<w:pict> paragraph sitting immediately above a doctor name / radiologist line.
+ */
+function findBottomSignatureBlock(body: Element | null | undefined): BottomSignatureBlock {
+  const result: BottomSignatureBlock = {
+    footerElements: new Set<Element>(),
+    footerParagraphsInOrder: [],
+    doctorNameParagraphs: [],
+    isPlaceholderDoctorName: false,
+    signatureImageParagraphs: [],
+    keepNextSpacers: [],
+    registrationParagraphs: [],
+  };
+  if (!body) return result;
+
+  const children: Element[] = [];
+  for (let i = 0; i < body.childNodes.length; i++) {
+    const n = body.childNodes[i];
+    if (n.nodeType !== 1) continue;
+    const el = n as Element;
+    const tag = el.localName || el.nodeName.replace(/^w:/, '');
+    if (tag === 'sectPr') continue;
+    children.push(el);
+  }
+
+  // Count non-empty body elements so we never mistake a tiny top-header-only doc for a bottom signature block
+  const nonEmptyCount = children.filter(el => {
+    const tag = el.localName || el.nodeName.replace(/^w:/, '');
+    if (tag === 'tbl') return true;
+    return normalizeSpaces(getElementText(el)).length > 0 || hasParagraphMedia(el);
+  }).length;
+
+  let seenDoctorOrRad = false;
+  let allowSignatureImageAbove = false;
+  let seenPlaceholder = false;
+  let seenSpecificDoctor = false;
+  const collectedFooterParasRev: Element[] = [];
+  const pendingSpacers: Element[] = [];
+
+  for (let idx = children.length - 1; idx >= 0; idx--) {
+    const el = children[idx];
+    const tag = el.localName || el.nodeName.replace(/^w:/, '');
+
+    if (tag === 'tbl') {
+      // Support signature image + doctor name placed inside a trailing bottom table (same cell OR upper row in matching grid column / 1-cell span)
+      if (!seenDoctorOrRad && idx >= 1) {
+        const rows = getDirectChildren(el, 'tr');
+        const flatText = normalizeSpaces(getElementText(el));
+        const hasSigDoc = rows.some(tr =>
+          getDirectChildren(tr, 'tc').some(tc =>
+            getDirectChildren(tc, 'p').some(p => isDoctorSignatureLine(getElementText(p)))
+          )
+        );
+        if (rows.length <= 3 && hasSigDoc && flatText.length <= 180) {
+          result.signatureTable = el;
+          result.signatureTableRows = rows;
+          result.footerElements.add(el);
+
+          const getGridSpan = (tc: Element): number => {
+            const tcPr = getDirectChildren(tc, 'tcPr')[0];
+            const gs = tcPr?.getElementsByTagName('w:gridSpan')[0];
+            const val = parseInt(gs?.getAttribute('w:val') || gs?.getAttribute('val') || '1', 10);
+            return Number.isFinite(val) && val > 1 ? val : 1;
+          };
+
+          // Compute total logical grid width across all rows
+          let maxCols = 1;
+          const rowCellLayouts = rows.map(tr => {
+            const tcs = getDirectChildren(tr, 'tc');
+            let colCursor = 0;
+            const layout = tcs.map(tc => {
+              const span = getGridSpan(tc);
+              const start = colCursor;
+              const end = colCursor + span - 1;
+              colCursor += span;
+              return { tc, start, end, span };
+            });
+            if (colCursor > maxCols) maxCols = colCursor;
+            return { tr, cellCount: tcs.length, layout };
+          });
+
+          const activeDocGridCols = new Set<number>();
+          const rangeMatchesActive = (start: number, end: number, isSingleCellRow: boolean): boolean => {
+            if (activeDocGridCols.size === 0) return false;
+            if (isSingleCellRow) return true;
+            for (let c = start; c <= end; c++) {
+              if (activeDocGridCols.has(c)) return true;
+            }
+            return false;
+          };
+
+          for (let ri = rowCellLayouts.length - 1; ri >= 0; ri--) {
+            const { cellCount, layout } = rowCellLayouts[ri];
+            const isSingleCellRow = cellCount === 1;
+            const upperRowImgCandidates: Array<{ tp: Element; spacers: Element[]; start: number; end: number }> = [];
+
+            for (const { tc, start, end } of layout) {
+              const tPs = getDirectChildren(tc, 'p');
+              const overlapsDocCol = rangeMatchesActive(start, end, isSingleCellRow);
+              let cellHasDocBelow = overlapsDocCol;
+              let cellFoundDoc = false;
+              let cellBlockedAbove = false;
+              let cellCapturedUpperSig = false;
+              const cellSpacers: Element[] = [];
+
+              for (let pi = tPs.length - 1; pi >= 0; pi--) {
+                const tp = tPs[pi];
+                const tTxt = normalizeSpaces(getElementText(tp));
+                const tMedia = hasParagraphMedia(tp);
+                if (!tTxt && !tMedia) {
+                  if (cellHasDocBelow && cellSpacers.length < 1) cellSpacers.push(tp);
+                  continue;
+                }
+                if (isDoctorSignatureLine(tTxt) || (cellHasDocBelow && isRegistrationNoLine(tTxt))) {
+                  result.footerElements.add(tp);
+                  if (isDoctorSignatureLine(tTxt)) {
+                    result.doctorNameParagraphs.push(tp);
+                    cellFoundDoc = true;
+                    if (isPlaceholderRadiologistLine(tTxt)) {
+                      seenPlaceholder = true;
+                    } else if (!seenSpecificDoctor && (DOCTOR_WITH_COMMA_CREDS_RE.test(tTxt) || DOCTOR_WITH_SPACE_CREDS_RE.test(tTxt))) {
+                      seenSpecificDoctor = true;
+                      result.primaryDoctorNameParagraph = tp;
+                      result.primaryDoctorNameText = tTxt;
+                    }
+                    if (tMedia) {
+                      result.signatureImageParagraphs.push(tp);
+                      cellHasDocBelow = false;
+                      cellBlockedAbove = true;
+                    } else {
+                      cellHasDocBelow = true;
+                      cellBlockedAbove = false;
+                    }
+                  } else {
+                    result.registrationParagraphs.push(tp);
+                  }
+                  cellSpacers.length = 0;
+                } else if (cellHasDocBelow && tMedia && !tTxt) {
+                  if (cellFoundDoc) {
+                    // Same cell directly above doctor text
+                    result.signatureImageParagraphs.push(tp);
+                    result.footerElements.add(tp);
+                    result.keepNextSpacers.push(...cellSpacers);
+                  } else {
+                    // Upper row matching activeDocGridCols — buffer so we can disambiguate logo+sig above a merged row
+                    upperRowImgCandidates.push({ tp, spacers: [...cellSpacers], start, end });
+                  }
+                  cellHasDocBelow = false;
+                  cellBlockedAbove = true;
+                  cellCapturedUpperSig = true;
+                  cellSpacers.length = 0;
+                } else {
+                  cellHasDocBelow = false;
+                  cellBlockedAbove = true;
+                  cellSpacers.length = 0;
+                }
+              }
+
+              // Update cross-row active doctor grid columns
+              if (cellFoundDoc && !cellBlockedAbove) {
+                for (let c = start; c <= end; c++) activeDocGridCols.add(c);
+              } else if (cellCapturedUpperSig || cellBlockedAbove) {
+                if (isSingleCellRow && cellCapturedUpperSig) {
+                  activeDocGridCols.clear();
+                } else {
+                  for (let c = start; c <= end; c++) activeDocGridCols.delete(c);
+                }
+              }
+            }
+
+            if (upperRowImgCandidates.length === 1) {
+              const cand = upperRowImgCandidates[0];
+              result.signatureImageParagraphs.push(cand.tp);
+              result.footerElements.add(cand.tp);
+              result.keepNextSpacers.push(...cand.spacers);
+            } else if (upperRowImgCandidates.length > 1) {
+              const primaryAlign = result.primaryDoctorNameParagraph
+                ? parseJcAlign(result.primaryDoctorNameParagraph)
+                : undefined;
+              const picked =
+                primaryAlign === 'left'
+                  ? upperRowImgCandidates[0]
+                  : upperRowImgCandidates[upperRowImgCandidates.length - 1];
+              result.signatureImageParagraphs.push(picked.tp);
+              result.footerElements.add(picked.tp);
+              result.keepNextSpacers.push(...picked.spacers);
+            }
+          }
+          seenDoctorOrRad = true;
+        }
+      }
+      break;
+    }
+
+    if (tag !== 'p') break;
+    const txt = normalizeSpaces(getElementText(el));
+    const hasMedia = hasParagraphMedia(el);
+
+    if (!txt && !hasMedia) {
+      if (allowSignatureImageAbove && pendingSpacers.length < 1) {
+        pendingSpacers.push(el);
+      }
+      continue;
+    }
+
+    // Protect signature image paragraph immediately above a doctor name / radiologist line
+    if (allowSignatureImageAbove && hasMedia && !txt) {
+      result.signatureImageParagraphs.push(el);
+      result.footerElements.add(el);
+      result.keepNextSpacers.push(...pendingSpacers);
+      pendingSpacers.length = 0;
+      allowSignatureImageAbove = false;
+      continue;
+    }
+
+    // Never treat the very first line of a tiny document as a bottom doctor signature
+    const allowDoctorMatch = nonEmptyCount >= 3 && idx >= 1 && !/^thanks\s+for/i.test(txt);
+
+    if (allowDoctorMatch && isDoctorSignatureLine(txt)) {
+      result.footerElements.add(el);
+      collectedFooterParasRev.push(el);
+      result.doctorNameParagraphs.push(el);
+      if (isPlaceholderRadiologistLine(txt)) {
+        seenPlaceholder = true;
+      } else if (DOCTOR_WITH_COMMA_CREDS_RE.test(txt) || DOCTOR_WITH_SPACE_CREDS_RE.test(txt) || REPORTED_BY_LINE_RE.test(txt)) {
+        if (!seenSpecificDoctor) {
+          seenSpecificDoctor = true;
+          result.primaryDoctorNameParagraph = el;
+          result.primaryDoctorNameText = txt;
+        }
+      } else if (!result.primaryDoctorNameParagraph && !seenPlaceholder) {
+        result.primaryDoctorNameParagraph = el;
+        result.primaryDoctorNameText = txt;
+      }
+      if (hasMedia) {
+        result.signatureImageParagraphs.push(el);
+        allowSignatureImageAbove = false;
+      } else {
+        allowSignatureImageAbove = true;
+      }
+      seenDoctorOrRad = true;
+      pendingSpacers.length = 0;
+      continue;
+    }
+
+    if (seenDoctorOrRad && isRegistrationNoLine(txt)) {
+      result.footerElements.add(el);
+      collectedFooterParasRev.push(el);
+      result.registrationParagraphs.push(el);
+      pendingSpacers.length = 0;
+      continue;
+    }
+
+    if (isVisualFooterLine(txt) && !/^thanks\s+for/i.test(txt)) {
+      result.footerElements.add(el);
+      collectedFooterParasRev.push(el);
+      if (isPlaceholderRadiologistLine(txt)) {
+        seenDoctorOrRad = true;
+        seenPlaceholder = true;
+        allowSignatureImageAbove = true;
+      } else {
+        // Reset image-above capture on visual dividers/disclaimers so clinical images above *** are never tagged as signatures
+        allowSignatureImageAbove = false;
+      }
+      pendingSpacers.length = 0;
+      continue;
+    }
+
+    // Registration number right at the tail (before seeing doctor name yet)
+    if (!seenDoctorOrRad && allowDoctorMatch && isRegistrationNoLine(txt)) {
+      result.footerElements.add(el);
+      collectedFooterParasRev.push(el);
+      result.registrationParagraphs.push(el);
+      pendingSpacers.length = 0;
+      continue;
+    }
+
+    // Reached clinical body content — stop!
+    break;
+  }
+
+  result.footerParagraphsInOrder = collectedFooterParasRev.reverse();
+  if (!result.primaryDoctorNameParagraph && result.doctorNameParagraphs.length > 0) {
+    result.primaryDoctorNameParagraph = result.doctorNameParagraphs[result.doctorNameParagraphs.length - 1];
+    result.primaryDoctorNameText = normalizeSpaces(getElementText(result.primaryDoctorNameParagraph));
+  }
+  result.isPlaceholderDoctorName =
+    Boolean(result.primaryDoctorNameText && isPlaceholderRadiologistLine(result.primaryDoctorNameText)) ||
+    (seenPlaceholder && !seenSpecificDoctor);
+
+  return result;
+}
+
 interface ExtractedDemographicsResult {
   demographics: Record<string, string>;
   consumedIndices: Set<number>;
@@ -395,6 +866,8 @@ export interface DocxStyleProfile {
   topHeaderTableRows?: string[][];
   greetingText?: string;
   footerLines?: string[];
+  signatureHtml?: string;
+  radiologistName?: string;
   roleColors: DocxRoleColors;
   lineStyles: Record<string, DocxTextStyle>;
 }
@@ -438,12 +911,12 @@ function getDirectChildren(parent: Element, localName: string): Element[] {
 }
 
 function isVisualFooterLine(text: string): boolean {
-  const clean = (text || '').replace(/\s+/g, ' ').trim();
+  const clean = normalizeSpaces(text);
   if (!clean) return false;
   return (
     /^(?:RADIOLOGISTS?\b[\s,./-]*){1,}$/i.test(clean) ||
     /\bRADIOLOGIST\s+RADIOLOGIST\b/i.test(clean) ||
-    /^[-_*]{3,}$/.test(clean) ||
+    /^[-_*\s]{3,}$/.test(clean) && /[-_*]{2,}/.test(clean) ||
     /^(?:disclaimer|electronically\s+signed|correlate\s+clinically\s+and\s+with\s+other\s+investigations|note\s*:\s*this\s+report)/i.test(clean) ||
     /^thanks\s+for\s+(?:your\s+)?(?:kind\s+)?refer/i.test(clean) ||
     /^(?:END\s+OF\s+REPORT|SIGNATURE)\b/i.test(clean)
@@ -453,7 +926,7 @@ function isVisualFooterLine(text: string): boolean {
 function isLikelyStudyTitleLine(text: string): boolean {
   const clean = stripStyleTokensOnly(text).replace(/[*_~`#]+/g, '').trim();
   if (!clean || clean.length < 4 || clean.length > 120 || clean.endsWith('.')) return false;
-  if (isVisualFooterLine(clean)) return false;
+  if (isVisualFooterLine(clean) || isDoctorSignatureLine(clean)) return false;
   if (/^(?:IMPRESSION|CONCLUSION|FINDINGS|OBSERVATIONS|TECHNIQUE|CLINICAL\s*(?:PROFILE|HISTORY))/i.test(clean)) return false;
   if (/^(?:MRI|M\.?R\.?I\.?|MR|CT|C\.?T\.?|USG|ULTRASOUND|X-?RAY|NCCT|CECT|HRCT|PET-?CT|PET\/CT|DEXA|MAMMOGRAM|DOPPLER|COLOR\s+DOPPLER|HIGH\s+RESOLUTION|PLAIN|CONTRAST|NON-?CONTRAST|SCAN\s+OF|STUDY\s+OF|EXAMINATION\s+OF|RADIOGRAPH)\b/i.test(clean)) {
     return true;
@@ -493,6 +966,8 @@ export async function buildDocumentAstFromDocx(docxBase64: string): Promise<{
     throw new Error('w:body element not found in Word XML.');
   }
 
+  const bottomSig = findBottomSignatureBlock(body);
+
   const ast: DocumentAstNode[] = [];
   const pMap = new Map<string, Element>();
   const cellMap = new Map<string, Element>();
@@ -513,7 +988,7 @@ export async function buildDocumentAstFromDocx(docxBase64: string): Promise<{
 
     if (tag === 'p') {
       const txt = stripStyleTokensOnly(getElementText(el)).trim();
-      if (!txt) continue; // Preserve blank spacer lines in DOM without exposing confusing indices to AI
+      if (!txt) continue; // Preserve blank spacer lines (and media-only signature image lines) in DOM without exposing confusing indices to AI
 
       const nodeId = `node_${nodeIndex}`;
       pMap.set(nodeId, el);
@@ -524,19 +999,26 @@ export async function buildDocumentAstFromDocx(docxBase64: string): Promise<{
       let label: string | undefined;
       let val: string | undefined = txt;
 
+      const isProtectedFooterEl = bottomSig.footerElements.has(el);
       const upper = txt.toUpperCase();
       if (isImpressionHeaderText(txt)) {
         pType = 'impression_header';
         impressionHeaderId = nodeId;
         inImpressionSection = true;
         currentSection = 'impression';
+      } else if (isProtectedFooterEl) {
+        // Strictly protect bottom doctor name, credentials, Reg. No., disclaimers, and RADIOLOGIST lines
+        inImpressionSection = false;
+        pType = 'section_heading';
+        currentSection = 'footer';
       } else if (inImpressionSection) {
         if (isVisualFooterLine(txt)) {
           inImpressionSection = false;
           currentSection = 'footer';
+          pType = 'section_heading';
         } else {
           pType = 'impression_item';
-          if (txt && !/\bMD\b/.test(txt) && !txt.includes('RADIOLOGIST') && !txt.includes('Page ')) {
+          if (txt && !/\bMD\b/.test(txt) && !txt.includes('RADIOLOGIST') && !isDoctorSignatureLine(txt) && !txt.includes('Page ')) {
             impressionSlotIds.push(nodeId);
           }
         }
@@ -575,6 +1057,11 @@ export async function buildDocumentAstFromDocx(docxBase64: string): Promise<{
       });
       nodeIndex++;
     } else if (tag === 'tbl') {
+      if (bottomSig.signatureTable === el) {
+        // Keep trailing signature layout table completely protected from AST table-row mutations
+        tableCounter++;
+        continue;
+      }
       const tblIndex = tableCounter++;
       const rows = getDirectChildren(el, 'tr');
       const headerLabels: string[] = [];
@@ -931,6 +1418,10 @@ export async function applyAstMutationsToDocx(
     }
   };
 
+  // Identify bottom doctor signature block before mutations so footer lines/images are protected end-to-end
+  const initialBodyEl = xmlDoc.getElementsByTagName('w:body')[0];
+  const initialBottomSig = findBottomSignatureBlock(initialBodyEl);
+
   // Capture a clean default body paragraph rPr/pPr before mutations for custom style cloning
   let templateBodyRPr: Element | null = null;
   let templateBodyPPr: Element | null = null;
@@ -938,6 +1429,7 @@ export async function applyAstMutationsToDocx(
     for (const [nid, pEl] of pMap) {
       if (!nid.startsWith('node_') || nid === 'node_0') continue;
       if (nid === impressionHeaderId || impressionSlotIds.includes(nid)) continue;
+      if (initialBottomSig.footerElements.has(pEl) || hasParagraphMedia(pEl)) continue;
       const t = getElementText(pEl).trim();
       if (!t || isVisualFooterLine(t) || isLikelyStudyTitleLine(t) || t.endsWith(':')) continue;
       if (t.length > 25) {
@@ -956,6 +1448,11 @@ export async function applyAstMutationsToDocx(
 
     if (pMap.has(nid)) {
       const p = pMap.get(nid)!;
+      if (initialBottomSig.footerElements.has(p) || hasParagraphMedia(p)) {
+        if (!cleanText || preserveCustomStyle) {
+          continue;
+        }
+      }
       if (!cleanText) {
         if (preserveCustomStyle && isVisualFooterLine(getElementText(p))) {
           continue;
@@ -963,7 +1460,12 @@ export async function applyAstMutationsToDocx(
         // Remove the superseded/contradicted paragraph element and its trailing spacer cleanly from DOM
         let next = p.nextSibling;
         while (next && next.nodeType !== 1) next = next.nextSibling;
-        if (next && ((next as Element).localName === 'p' || (next as Element).nodeName === 'w:p') && !getElementText(next as Element).trim()) {
+        if (
+          next &&
+          ((next as Element).localName === 'p' || (next as Element).nodeName === 'w:p') &&
+          !getElementText(next as Element).trim() &&
+          !hasParagraphMedia(next as Element)
+        ) {
           (next as Element).parentNode?.removeChild(next as Element);
         }
         if (p.parentNode) {
@@ -1022,7 +1524,12 @@ export async function applyAstMutationsToDocx(
       const anchorText = anchorEl ? getElementText(anchorEl).trim() : '';
       const anchorIsHeadingOrTitle =
         Boolean(anchorEl) &&
-        (useBodyStyleOnly || anchorText.endsWith(':') || isLikelyStudyTitleLine(anchorText) || isVisualFooterLine(anchorText));
+        (useBodyStyleOnly ||
+          anchorText.endsWith(':') ||
+          isLikelyStudyTitleLine(anchorText) ||
+          isVisualFooterLine(anchorText) ||
+          initialBottomSig.footerElements.has(anchorEl!) ||
+          hasParagraphMedia(anchorEl!));
 
       const anchorPPr = preserveCustomStyle && anchorEl && !anchorIsHeadingOrTitle
         ? anchorEl.getElementsByTagName('w:pPr')[0]
@@ -1147,16 +1654,20 @@ export async function applyAstMutationsToDocx(
 
       const newP = createCleanBodyParagraph(rawText, isBold, anchorEl || beforeEl, isClinicalProfile);
 
-      if (anchorEl && anchorEl.parentNode) {
+      if (anchorEl && anchorEl.parentNode && !initialBottomSig.footerElements.has(anchorEl)) {
         const prevInserted = lastInsertedAfterAnchor.get(anchorEl);
         if (prevInserted && prevInserted.parentNode) {
           prevInserted.parentNode.insertBefore(newP, prevInserted.nextSibling);
           lastInsertedAfterAnchor.set(anchorEl, newP);
         } else {
-          // Check if anchorEl is followed by an empty spacer paragraph in the template
+          // Check if anchorEl is followed by an empty spacer paragraph in the template (never confuse media-only paragraphs for blanks)
           let next = anchorEl.nextSibling;
           while (next && next.nodeType !== 1) next = next.nextSibling;
-          const nextIsBlank = next && ((next as Element).localName === 'p' || (next as Element).nodeName === 'w:p') && !getElementText(next as Element).trim();
+          const nextIsBlank =
+            next &&
+            ((next as Element).localName === 'p' || (next as Element).nodeName === 'w:p') &&
+            !getElementText(next as Element).trim() &&
+            !hasParagraphMedia(next as Element);
 
           // Create a matching spacer paragraph
           const spacerP = xmlDoc.createElementNS(W_NS, 'w:p');
@@ -1360,7 +1871,7 @@ export async function applyAstMutationsToDocx(
         .trim();
 
     // Clean up old slot elements and intermediate empty spacer paragraphs after headerEl
-    // STOP at visual footer lines or tables so RADIOLOGIST/disclaimer footers are NEVER wiped!
+    // STOP at visual footer lines, doctor signature blocks, embedded images/drawings, or tables so signatures/footers are NEVER wiped!
     if (headerEl && headerEl.parentNode) {
       const parent = headerEl.parentNode;
       const toRemove: Element[] = [];
@@ -1373,8 +1884,11 @@ export async function applyAstMutationsToDocx(
             break;
           }
           if (tag === 'p') {
+            if (initialBottomSig.footerElements.has(el) || hasParagraphMedia(el)) {
+              break;
+            }
             const txt = getElementText(el).trim();
-            if (txt && isVisualFooterLine(txt)) {
+            if (txt && (isVisualFooterLine(txt) || isDoctorSignatureLine(txt))) {
               break;
             }
             if (slotElements.includes(el) || !txt) {
@@ -1402,10 +1916,20 @@ export async function applyAstMutationsToDocx(
         lastInserted = newP;
       }
     } else {
-      // If neither slot nor header exists, append IMPRESSION: header and bullets to w:body
+      // If neither slot nor header exists, insert IMPRESSION: header and bullets above the bottom signature block (or before w:sectPr)
       const body = xmlDoc.getElementsByTagName('w:body')[0];
       if (body) {
         const sectPr = body.getElementsByTagName('w:sectPr')[0];
+        let insertAnchor: Element | null = sectPr || null;
+        if (initialBottomSig.footerElements.size > 0) {
+          for (let i = 0; i < body.childNodes.length; i++) {
+            const cn = body.childNodes[i];
+            if (cn.nodeType === 1 && initialBottomSig.footerElements.has(cn as Element)) {
+              insertAnchor = cn as Element;
+              break;
+            }
+          }
+        }
 
         const headP = xmlDoc.createElementNS(W_NS, 'w:p');
         const headR = xmlDoc.createElementNS(W_NS, 'w:r');
@@ -1420,8 +1944,8 @@ export async function applyAstMutationsToDocx(
         headR.appendChild(headT);
         headP.appendChild(headR);
 
-        if (sectPr) {
-          body.insertBefore(headP, sectPr);
+        if (insertAnchor) {
+          body.insertBefore(headP, insertAnchor);
         } else {
           body.appendChild(headP);
         }
@@ -1433,8 +1957,8 @@ export async function applyAstMutationsToDocx(
 
         for (const cleanBullet of validImpItems) {
           const p = buildImpressionParagraph(cleanBullet, singleFlush);
-          if (sectPr) {
-            body.insertBefore(p, sectPr);
+          if (insertAnchor) {
+            body.insertBefore(p, insertAnchor);
           } else {
             body.appendChild(p);
           }
@@ -1446,7 +1970,7 @@ export async function applyAstMutationsToDocx(
   // 2.5 Post-Mutation DOM Reconciliation (ON by default for patient safety on custom & standard templates!)
   // Removes any superseded, stale, or intentionally dropped baseline paragraphs (e.g. old "Sequences:" lines
   // or "No evidence of infarct, hemorrhage, mass lesion or demyelination is seen.") absent from displayFindings,
-  // while strictly protecting greeting, real study title, visual footer, bare section headings, media/textboxes, and tables.
+  // while strictly protecting greeting, real study title, visual footer, doctor signature block, bare section headings, media/textboxes, and tables.
   if (reconcileRemovedNodes && displayFindings && displayFindings.length > 0) {
     const displayTextsNorm = new Set<string>();
     for (const df of displayFindings) {
@@ -1467,14 +1991,10 @@ export async function applyAstMutationsToDocx(
       if (!pEl.parentNode) continue;
       if (nodeId === impressionHeaderId) continue;
       if (impressionSlotIds.includes(nodeId)) continue;
+      if (initialBottomSig.footerElements.has(pEl)) continue;
 
-      // Never delete paragraphs containing embedded drawings, logos, images, or textboxes
-      if (
-        pEl.getElementsByTagName('w:drawing').length > 0 ||
-        pEl.getElementsByTagName('w:pict').length > 0 ||
-        pEl.getElementsByTagName('a:blip').length > 0 ||
-        pEl.getElementsByTagName('w:txbxContent').length > 0
-      ) {
+      // Never delete paragraphs containing embedded drawings, logos, images, signatures, or textboxes
+      if (hasParagraphMedia(pEl)) {
         continue;
       }
 
@@ -1499,7 +2019,12 @@ export async function applyAstMutationsToDocx(
       if (!displayTextsNorm.has(normNodeText)) {
         let next = pEl.nextSibling;
         while (next && next.nodeType !== 1) next = next.nextSibling;
-        if (next && ((next as Element).localName === 'p' || (next as Element).nodeName === 'w:p') && !getElementText(next as Element).trim()) {
+        if (
+          next &&
+          ((next as Element).localName === 'p' || (next as Element).nodeName === 'w:p') &&
+          !getElementText(next as Element).trim() &&
+          !hasParagraphMedia(next as Element)
+        ) {
           (next as Element).parentNode?.removeChild(next as Element);
         }
         pEl.parentNode.removeChild(pEl);
@@ -1717,10 +2242,58 @@ export async function applyAstMutationsToDocx(
   }
 
   // 2.8. Surgical Layout Cleanup (runs on custom templates too):
-  //      stray empty <w:numPr> bullets, blank spacers right after headings, double blanks, keepNext on headings, optional signature replacement
-  const targetRadiologistSig = (options?.radiologistName || '').trim();
+  //      stray empty <w:numPr> bullets, blank spacers right after headings, double blanks, keepNext on headings & signature blocks,
+  //      and safe same-vs-different radiologist signature handling.
+  const rawTargetRadiologistSig = (options?.radiologistName || '').trim();
+  const targetRadiologistSig =
+    rawTargetRadiologistSig && !isPlaceholderRadiologistLine(rawTargetRadiologistSig)
+      ? rawTargetRadiologistSig
+      : '';
+  const removedDocMediaRIds: string[] = [];
+  let didHandleRadiologistInBody = false;
+
+  const removeParagraphSafe = (p: Element, stripIdsOut?: string[]): void => {
+    const parent = p.parentNode;
+    if (!parent) return;
+    const parentEl = parent.nodeType === 1 ? (parent as Element) : null;
+    const parentTag = parentEl ? (parentEl.localName || parentEl.nodeName.replace(/^w:/, '')) : '';
+    if (parentTag === 'tc' && parentEl) {
+      const siblingPs = getDirectChildren(parentEl, 'p');
+      if (siblingPs.length <= 1) {
+        if (hasParagraphMedia(p)) {
+          const ids = stripMediaFromParagraph(p);
+          if (stripIdsOut) stripIdsOut.push(...ids);
+        }
+        const tTags = p.getElementsByTagName('w:t');
+        for (let k = 0; k < tTags.length; k++) tTags[k].textContent = '';
+        // If the whole table row is now empty (no text, no media, no vMerge) and another row remains, drop the empty row cleanly
+        const tr = parentEl.parentNode && parentEl.parentNode.nodeType === 1 ? (parentEl.parentNode as Element) : null;
+        const trTag = tr ? (tr.localName || tr.nodeName.replace(/^w:/, '')) : '';
+        const tbl = tr && tr.parentNode && tr.parentNode.nodeType === 1 ? (tr.parentNode as Element) : null;
+        const tblTag = tbl ? (tbl.localName || tbl.nodeName.replace(/^w:/, '')) : '';
+        if (trTag === 'tr' && tr && tblTag === 'tbl' && tbl && getDirectChildren(tbl, 'tr').length > 1) {
+          const rowCells = getDirectChildren(tr, 'tc');
+          const rowHasContent = rowCells.some(
+            c => normalizeSpaces(getElementText(c)).length > 0 || hasParagraphMedia(c)
+          );
+          const rowHasVMerge = rowCells.some(c => c.getElementsByTagName('w:vMerge').length > 0);
+          if (!rowHasContent && !rowHasVMerge) {
+            tbl.removeChild(tr);
+          }
+        }
+        return;
+      }
+      if (stripIdsOut) stripIdsOut.push(...collectMediaRIds(p));
+      parentEl.removeChild(p);
+      return;
+    }
+    if (stripIdsOut) stripIdsOut.push(...collectMediaRIds(p));
+    parent.removeChild(p);
+  };
 
   if (bodyEl) {
+    const preCleanupBottomSig = findBottomSignatureBlock(bodyEl);
+    const keepNextSpacerSet = new Set(preCleanupBottomSig.keepNextSpacers);
     const toRemoveP: Element[] = [];
     let prevWasEmpty = false;
     let prevWasSectionHeading = false;
@@ -1731,9 +2304,15 @@ export async function applyAstMutationsToDocx(
       const el = child as Element;
       if (el.localName === 'p' || el.nodeName === 'w:p') {
         const txt = getElementText(el).trim();
+        const hasMedia = hasParagraphMedia(el);
         const hasNumPr = Boolean(el.getElementsByTagName('w:numPr')[0]);
 
-        if (!txt) {
+        if (!txt && !hasMedia) {
+          if (keepNextSpacerSet.has(el)) {
+            prevWasEmpty = false;
+            prevWasSectionHeading = false;
+            continue;
+          }
           if (hasNumPr) {
             toRemoveP.push(el);
             continue;
@@ -1747,33 +2326,16 @@ export async function applyAstMutationsToDocx(
           } else {
             prevWasEmpty = true;
           }
+        } else if (!txt && hasMedia) {
+          // NEVER remove image/signature/drawing paragraphs during blank cleanup!
+          prevWasEmpty = false;
+          prevWasSectionHeading = false;
         } else {
           prevWasEmpty = false;
           prevWasSectionHeading = isSectionHeadingForKeepNext(txt);
 
           if (prevWasSectionHeading) {
-            let pPr = getDirectChildren(el, 'pPr')[0];
-            if (!pPr) {
-              pPr = xmlDoc.createElementNS(W_NS, 'w:pPr');
-              el.insertBefore(pPr, el.firstChild);
-            }
-            if (!pPr.getElementsByTagName('w:keepNext')[0]) {
-              pPr.appendChild(xmlDoc.createElementNS(W_NS, 'w:keepNext'));
-            }
-          }
-
-          if (targetRadiologistSig && isPlaceholderRadiologistLine(txt)) {
-            applyTextToParagraphRuns(el, targetRadiologistSig, true);
-            let pPr = getDirectChildren(el, 'pPr')[0];
-            if (!pPr) {
-              pPr = xmlDoc.createElementNS(W_NS, 'w:pPr');
-              el.insertBefore(pPr, el.firstChild);
-            }
-            const existingJc = pPr.getElementsByTagName('w:jc')[0];
-            if (existingJc) existingJc.parentNode?.removeChild(existingJc);
-            const jc = xmlDoc.createElementNS(W_NS, 'w:jc');
-            jc.setAttribute('w:val', 'right');
-            pPr.appendChild(jc);
+            ensureKeepNextOnParagraph(xmlDoc, el, W_NS);
           }
         }
       } else {
@@ -1787,12 +2349,105 @@ export async function applyAstMutationsToDocx(
         rmEl.parentNode.removeChild(rmEl);
       }
     }
+
+    // Re-evaluate final bottom signature block after cleanup
+    const finalBottomSig = findBottomSignatureBlock(bodyEl);
+
+    // Apply radiologist override ONLY when explicitly provided/dictated and non-placeholder
+    if (targetRadiologistSig && finalBottomSig.primaryDoctorNameParagraph) {
+      didHandleRadiologistInBody = true;
+      const primaryP = finalBottomSig.primaryDoctorNameParagraph;
+      const existingDocText = finalBottomSig.primaryDoctorNameText || '';
+
+      if (finalBottomSig.isPlaceholderDoctorName) {
+        applyTextToParagraphRuns(primaryP, targetRadiologistSig, true);
+        setParagraphAlign(xmlDoc, primaryP, 'right', W_NS);
+      } else if (isSameRadiologistName(existingDocText, targetRadiologistSig)) {
+        // Same doctor echoed/confirmed -> keep baked-in signature image + full template credentials verbatim!
+      } else {
+        // Different doctor dictated -> replace name AND remove/suppress Doctor A's baked-in signature image & reg no!
+        for (const sigImgP of finalBottomSig.signatureImageParagraphs) {
+          if (sigImgP === primaryP) {
+            removedDocMediaRIds.push(...stripMediaFromParagraph(sigImgP));
+          } else {
+            removeParagraphSafe(sigImgP, removedDocMediaRIds);
+          }
+        }
+        for (const spacerP of finalBottomSig.keepNextSpacers) {
+          removeParagraphSafe(spacerP);
+        }
+        for (const regP of finalBottomSig.registrationParagraphs) {
+          removeParagraphSafe(regP);
+        }
+        if (/\b(?:CONSULTANT|RADIOLOGIST)\b/i.test(targetRadiologistSig)) {
+          for (const extraDocP of finalBottomSig.doctorNameParagraphs) {
+            if (extraDocP !== primaryP && RADIOLOGIST_ROLE_LINE_RE.test(normalizeSpaces(getElementText(extraDocP)))) {
+              removeParagraphSafe(extraDocP);
+            }
+          }
+        }
+        // Preserve existing template alignment on real doctor name lines; only default to right if none exists
+        const existingPPr = getDirectChildren(primaryP, 'pPr')[0];
+        const hasExplicitAlign = Boolean(existingPPr?.getElementsByTagName('w:jc')[0]);
+        applyTextToParagraphRuns(primaryP, targetRadiologistSig, true);
+        if (!hasExplicitAlign) {
+          setParagraphAlign(xmlDoc, primaryP, 'right', W_NS);
+        }
+      }
+    } else if (targetRadiologistSig) {
+      // Fallback: check if a literal RADIOLOGIST placeholder paragraph survived somewhere outside bottomSig
+      for (const p of getDirectChildren(bodyEl, 'p')) {
+        if (isPlaceholderRadiologistLine(getElementText(p).trim())) {
+          applyTextToParagraphRuns(p, targetRadiologistSig, true);
+          setParagraphAlign(xmlDoc, p, 'right', W_NS);
+          didHandleRadiologistInBody = true;
+        }
+      }
+    }
+
+    // Guarantee <w:keepNext/> on surviving signature image paragraphs, intervening spacers, and stacked signature lines
+    const survivingBottomSig = findBottomSignatureBlock(bodyEl);
+    for (const sigImgP of survivingBottomSig.signatureImageParagraphs) {
+      if (sigImgP.parentNode) {
+        ensureKeepNextOnParagraph(xmlDoc, sigImgP, W_NS);
+      }
+    }
+    for (const spacerP of survivingBottomSig.keepNextSpacers) {
+      if (spacerP.parentNode) {
+        ensureKeepNextOnParagraph(xmlDoc, spacerP, W_NS);
+      }
+    }
+    if (survivingBottomSig.signatureTable && survivingBottomSig.signatureTableRows) {
+      for (const tr of survivingBottomSig.signatureTableRows) {
+        let trPr = getDirectChildren(tr, 'trPr')[0];
+        if (!trPr) {
+          trPr = xmlDoc.createElementNS(W_NS, 'w:trPr');
+          tr.insertBefore(trPr, tr.firstChild);
+        }
+        if (!trPr.getElementsByTagName('w:cantSplit')[0]) {
+          trPr.appendChild(xmlDoc.createElementNS(W_NS, 'w:cantSplit'));
+        }
+      }
+    }
+    if (survivingBottomSig.doctorNameParagraphs.length > 1 && survivingBottomSig.footerParagraphsInOrder.length > 1) {
+      // Keep stacked doctor lines (e.g. Reported By: / DR. NAME / Consultant Radiologist / Reg. No.) together on one page
+      const docSet = new Set([...survivingBottomSig.doctorNameParagraphs, ...survivingBottomSig.registrationParagraphs]);
+      for (let i = 0; i < survivingBottomSig.footerParagraphsInOrder.length - 1; i++) {
+        const curP = survivingBottomSig.footerParagraphsInOrder[i];
+        const nextP = survivingBottomSig.footerParagraphsInOrder[i + 1];
+        if (docSet.has(curP) && docSet.has(nextP) && curP.parentNode) {
+          ensureKeepNextOnParagraph(xmlDoc, curP, W_NS);
+        }
+      }
+    }
   }
 
   // 2.9. Section-Header Table Filling & Native Page 2+ Continuation Header (<w:titlePg/> + word/header_contd.xml)
   const serializer = new XMLSerializer();
   const parserLocal = new DOMParser();
   const updatedHeaderXmlMap = new Map<string, string>();
+  const updatedFooterXmlMap = new Map<string, string>();
+  const removedFooterMediaByPart = new Map<string, string[]>();
 
   for (const [name, entry] of zipEntries) {
     if (/^word\/header\d*\.xml$/i.test(name)) {
@@ -1817,6 +2472,44 @@ export async function applyAstMutationsToDocx(
         }
       } catch {
         // leave malformed header untouched
+      }
+    } else if (/^word\/footer\d*\.xml$/i.test(name) && targetRadiologistSig && !didHandleRadiologistInBody) {
+      const rawFtr = new TextDecoder().decode(entry.data);
+      try {
+        const ftrDoc = parserLocal.parseFromString(rawFtr, 'application/xml');
+        const ftrPs = Array.from(ftrDoc.getElementsByTagName('w:p'));
+        let ftrModified = false;
+        const removedFtrRIds: string[] = [];
+        for (let pi = 0; pi < ftrPs.length; pi++) {
+          const fp = ftrPs[pi];
+          const fTxt = normalizeSpaces(getElementText(fp));
+          if (!fTxt || !isDoctorSignatureLine(fTxt)) continue;
+          if (!isPlaceholderRadiologistLine(fTxt) && isSameRadiologistName(fTxt, targetRadiologistSig)) {
+            break;
+          }
+          // Different doctor in XML footer -> strip any signature image inside/immediately above fp safely
+          if (hasParagraphMedia(fp)) {
+            removedFtrRIds.push(...stripMediaFromParagraph(fp));
+          } else if (pi > 0 && !normalizeSpaces(getElementText(ftrPs[pi - 1])) && hasParagraphMedia(ftrPs[pi - 1])) {
+            removeParagraphSafe(ftrPs[pi - 1], removedFtrRIds);
+          }
+          const runs = getDirectChildren(fp, 'r');
+          if (runs.length > 0) {
+            setParagraphTextClearTrailing(runs[0], targetRadiologistSig);
+            for (let ri = 1; ri < runs.length; ri++) {
+              const tTags = runs[ri].getElementsByTagName('w:t');
+              for (let k = 0; k < tTags.length; k++) tTags[k].textContent = '';
+            }
+          }
+          ftrModified = true;
+          break;
+        }
+        if (ftrModified) {
+          updatedFooterXmlMap.set(name, serializer.serializeToString(ftrDoc));
+          if (removedFtrRIds.length > 0) removedFooterMediaByPart.set(name, removedFtrRIds);
+        }
+      } catch {
+        // leave malformed footer untouched
       }
     }
   }
@@ -1891,6 +2584,88 @@ export async function applyAstMutationsToDocx(
   const shouldNormalizeFonts = !preserveCustomStyle;
   const modifiedDocXml = normalizeDocxXmlPart(serializer.serializeToString(xmlDoc), shouldNormalizeFonts);
 
+  // Prune orphaned signature image relationships & media ONLY when Doctor B replaced Doctor A
+  const updatedRelsXmlMap = new Map<string, string>();
+  const orphanMediaPaths = new Set<string>();
+  const candidateRelsToPrune: Array<{ relsPath: string; partDoc: Document; removedRIds: string[] }> = [];
+
+  if (removedDocMediaRIds.length > 0) {
+    candidateRelsToPrune.push({
+      relsPath: 'word/_rels/document.xml.rels',
+      partDoc: xmlDoc,
+      removedRIds: removedDocMediaRIds,
+    });
+  }
+  for (const [ftrPath, ftrRemovedIds] of removedFooterMediaByPart) {
+    const ftrXmlStr = updatedFooterXmlMap.get(ftrPath);
+    if (ftrXmlStr) {
+      const ftrBase = ftrPath.split('/').pop() || ftrPath;
+      candidateRelsToPrune.push({
+        relsPath: `word/_rels/${ftrBase}.rels`,
+        partDoc: parserLocal.parseFromString(ftrXmlStr, 'application/xml'),
+        removedRIds: ftrRemovedIds,
+      });
+    }
+  }
+
+  const normalizeMediaRelTarget = (target: string): string =>
+    target.startsWith('/') ? target.slice(1) : target.startsWith('word/') ? target : `word/${target.replace(/^\.\//, '')}`;
+
+  if (candidateRelsToPrune.length > 0) {
+    const candidateTargets = new Set<string>();
+    for (const item of candidateRelsToPrune) {
+      const relsEntry = zipEntries.get(item.relsPath);
+      if (!relsEntry) continue;
+      const stillUsedRIds = new Set(collectMediaRIds(item.partDoc.documentElement));
+      const toDropIds = new Set(item.removedRIds.filter(id => !stillUsedRIds.has(id)));
+      if (toDropIds.size === 0) continue;
+      try {
+        const relsDoc = parserLocal.parseFromString(new TextDecoder().decode(relsEntry.data), 'application/xml');
+        const rels = Array.from(relsDoc.getElementsByTagName('Relationship'));
+        let relsChanged = false;
+        for (const rel of rels) {
+          const id = rel.getAttribute('Id') || '';
+          if (toDropIds.has(id)) {
+            const target = rel.getAttribute('Target') || '';
+            if (target) candidateTargets.add(normalizeMediaRelTarget(target));
+            rel.parentNode?.removeChild(rel);
+            relsChanged = true;
+          }
+        }
+        if (relsChanged) {
+          updatedRelsXmlMap.set(item.relsPath, serializer.serializeToString(relsDoc));
+        }
+      } catch {
+        // leave malformed rels untouched
+      }
+    }
+
+    // Verify no remaining .rels file in the entire ZIP still references the candidate media file
+    if (candidateTargets.size > 0) {
+      const stillReferencedTargets = new Set<string>();
+      for (const [entryName, entry] of zipEntries) {
+        if (!entryName.endsWith('.rels')) continue;
+        const xmlText = updatedRelsXmlMap.get(entryName) ?? new TextDecoder().decode(entry.data);
+        try {
+          const rd = parserLocal.parseFromString(xmlText, 'application/xml');
+          for (const rel of Array.from(rd.getElementsByTagName('Relationship'))) {
+            const target = rel.getAttribute('Target') || '';
+            if (target) stillReferencedTargets.add(normalizeMediaRelTarget(target));
+          }
+        } catch {
+          // keep media if any rels file is unparseable
+          candidateTargets.clear();
+          break;
+        }
+      }
+      for (const cand of candidateTargets) {
+        if (!stillReferencedTargets.has(cand) && /^word\/media\//i.test(cand)) {
+          orphanMediaPaths.add(cand);
+        }
+      }
+    }
+  }
+
   const contdXmlIfNeeded = (injectedContdHeader || replaceExistingHdrName)
     ? buildContinuationHeaderXml(
         demographics.NAME || '',
@@ -1901,20 +2676,27 @@ export async function applyAstMutationsToDocx(
 
   const updatedEntries = new Map<string, Uint8Array>();
   for (const [name, entry] of zipEntries) {
-    if (name === 'word/document.xml') {
+    if (orphanMediaPaths.has(name)) {
+      continue;
+    } else if (name === 'word/document.xml') {
       updatedEntries.set(name, new TextEncoder().encode(modifiedDocXml));
     } else if (replaceExistingHdrName && name === replaceExistingHdrName) {
       updatedEntries.set(name, new TextEncoder().encode(contdXmlIfNeeded));
     } else if (updatedHeaderXmlMap.has(name)) {
       const normalizedHdr = normalizeDocxXmlPart(updatedHeaderXmlMap.get(name)!, false);
       updatedEntries.set(name, new TextEncoder().encode(normalizedHdr));
+    } else if (updatedFooterXmlMap.has(name)) {
+      const normalizedFtr = normalizeDocxXmlPart(updatedFooterXmlMap.get(name)!, false);
+      updatedEntries.set(name, new TextEncoder().encode(normalizedFtr));
     } else if (injectedContdHeader && name === 'word/_rels/document.xml.rels') {
-      let relsXml = new TextDecoder().decode(entry.data);
+      let relsXml = updatedRelsXmlMap.get(name) ?? new TextDecoder().decode(entry.data);
       if (!relsXml.includes(contdRelId)) {
         const relTag = `<Relationship Id="${contdRelId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header_contd.xml"/>`;
         relsXml = relsXml.replace('</Relationships>', `${relTag}</Relationships>`);
       }
       updatedEntries.set(name, new TextEncoder().encode(relsXml));
+    } else if (updatedRelsXmlMap.has(name)) {
+      updatedEntries.set(name, new TextEncoder().encode(updatedRelsXmlMap.get(name)!));
     } else if (injectedContdHeader && name === '[Content_Types].xml') {
       let ctXml = new TextDecoder().decode(entry.data);
       if (!ctXml.includes('/word/header_contd.xml')) {
@@ -1949,6 +2731,9 @@ export async function mergeFindingsIntoDocxWithAstEngine(
   options?: AstMergeOptions
 ): Promise<Blob> {
   const { ast, xmlDoc, zipEntries, pMap, cellMap, impressionHeaderId, impressionSlotIds } = await buildDocumentAstFromDocx(templateBase64);
+  const templateBottomSig = findBottomSignatureBlock(xmlDoc.getElementsByTagName('w:body')[0]);
+  const templateHasDoctorSigBlock = Boolean(templateBottomSig.primaryDoctorNameParagraph);
+  const templateDoctorNameText = templateBottomSig.primaryDoctorNameText || '';
 
   // 1. Separate findings into Table Rows, Body Paragraphs, and Impression Items
   const tableRowFindings: string[] = [];
@@ -1964,7 +2749,8 @@ export async function mergeFindingsIntoDocxWithAstEngine(
   const mergedDemographics = { ...extractedDemographics, ...(options?.demographics || {}) };
 
   const titleNode = ast.find(n => n.type === 'title');
-  const templateTitleNormalized = stripStyleTokensOnly(titleNode?.current_text || ast[0]?.current_text || '')
+  const firstNonFooterNode = ast.find(n => n.section !== 'footer');
+  const templateTitleNormalized = stripStyleTokensOnly(titleNode?.current_text || firstNonFooterNode?.current_text || '')
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9]/g, '');
@@ -1986,7 +2772,7 @@ export async function mergeFindingsIntoDocxWithAstEngine(
       continue;
     }
     if (!pendingTitleMutation && fIdx <= 4 && isLikelyStudyTitleLine(strippedForTitle)) {
-      if (titleNode && !isVisualFooterLine(strippedForTitle)) {
+      if (titleNode && !isVisualFooterLine(strippedForTitle) && !isDoctorSignatureLine(strippedForTitle)) {
         const origTitle = titleNode.current_text || '';
         const hasPlaceholder = /\[SIDE\]|\[___\]|\bSIDE\b/i.test(origTitle);
         const origTokens = new Set(origTitle.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(w => w.length >= 2));
@@ -2005,18 +2791,22 @@ export async function mergeFindingsIntoDocxWithAstEngine(
         const parts = strippedForTitle.split('###').slice(1);
         for (const p of parts) {
           const cleanP = stripStyleTokensOnly(p).replace(/^[\s\u00a0\u200b\u2022\u2023\u2043\u2219\u25cf\u25cb\u25e6\u2013\u2014\-\*\d\.]+/gu, '').trim();
-          if (cleanP && !isVisualFooterLine(cleanP)) impressionItems.push(cleanP);
+          if (cleanP && !isVisualFooterLine(cleanP) && !isDoctorSignatureLine(cleanP) && !isRegistrationNoLine(cleanP)) {
+            impressionItems.push(cleanP);
+          }
         }
       } else {
         // Fallback: extract text after "IMPRESSION:" / "IMPRESSION" / "IMPRESSION :" / "CONCLUSION:" / "OPINION:" directly
         const textAfter = strippedForTitle.replace(/^(IMPRESSION|CONCLUSION|OPINION)\s*:?\s*/i, '').trim();
-        if (textAfter && !isVisualFooterLine(textAfter)) impressionItems.push(textAfter);
+        if (textAfter && !isVisualFooterLine(textAfter) && !isDoctorSignatureLine(textAfter) && !isRegistrationNoLine(textAfter)) {
+          impressionItems.push(textAfter);
+        }
       }
       continue;
     }
 
     if (isInImpression) {
-      if (isVisualFooterLine(strippedForTitle)) {
+      if (isVisualFooterLine(strippedForTitle) || isDoctorSignatureLine(strippedForTitle) || isRegistrationNoLine(strippedForTitle)) {
         isInImpression = false;
         continue;
       }
@@ -2025,9 +2815,23 @@ export async function mergeFindingsIntoDocxWithAstEngine(
       continue;
     }
 
-    // Never duplicate greeting / RADIOLOGIST footer lines that already exist in the original DOCX
-    if (options?.preserveCustomStyle && isVisualFooterLine(strippedForTitle)) {
+    // Never duplicate greeting / RADIOLOGIST / echoed doctor signature lines that already exist in the original DOCX
+    if ((options?.preserveCustomStyle || templateHasDoctorSigBlock) && isVisualFooterLine(strippedForTitle)) {
       continue;
+    }
+    if (templateHasDoctorSigBlock) {
+      const isEchoedSameDoc =
+        templateDoctorNameText &&
+        !templateBottomSig.isPlaceholderDoctorName &&
+        isSameRadiologistName(templateDoctorNameText, strippedForTitle);
+      const isNearBottom = fIdx >= Math.max(2, findings.length - 5);
+      if (
+        isPlaceholderRadiologistLine(strippedForTitle) ||
+        isEchoedSameDoc ||
+        (isNearBottom && (isDoctorSignatureLine(strippedForTitle) || isRegistrationNoLine(strippedForTitle)))
+      ) {
+        continue;
+      }
     }
 
     if (trimmed.includes('|')) {
@@ -2088,6 +2892,7 @@ export async function mergeFindingsIntoDocxWithAstEngine(
     n.type !== 'impression_header' &&
     n.type !== 'impression_item' &&
     n.type !== 'title' &&
+    n.section !== 'footer' &&
     !isVisualFooterLine(n.current_text) &&
     !(n.section === 'header' && n.current_text && isLikelyStudyTitleLine(n.current_text))
   );
@@ -2430,68 +3235,178 @@ function buildRelMediaMap(
   return map;
 }
 
+function isInsideMcFallback(node: Element, boundary: Element): boolean {
+  let cur: Node | null = node.parentNode;
+  while (cur && cur !== boundary) {
+    if (cur.nodeType === 1) {
+      const el = cur as Element;
+      const ln = el.localName || el.nodeName.replace(/^[^:]+:/, '');
+      if (ln === 'Fallback') {
+        const parent = el.parentNode;
+        if (parent && parent.nodeType === 1) {
+          const pEl = parent as Element;
+          const choices = Array.from(pEl.childNodes).filter(
+            cn => cn.nodeType === 1 && ((cn as Element).localName === 'Choice' || (cn as Element).nodeName.endsWith(':Choice'))
+          );
+          if (choices.length > 0) return true;
+        }
+      }
+    }
+    cur = cur.parentNode;
+  }
+  return false;
+}
+
+function getDrawingExtentPt(node: Element, boundary: Element): { wPt?: number; hPt?: number } {
+  let cur: Node | null = node;
+  while (cur && cur !== boundary) {
+    if (cur.nodeType === 1) {
+      const el = cur as Element;
+      const ln = el.localName || el.nodeName.replace(/^[^:]+:/, '');
+      if (ln === 'inline' || ln === 'anchor' || ln === 'drawing') {
+        const ext = el.getElementsByTagName('wp:extent')[0];
+        if (ext) {
+          const cx = parseFloat(ext.getAttribute('cx') || '');
+          const cy = parseFloat(ext.getAttribute('cy') || '');
+          const wPt = Number.isFinite(cx) && cx > 0 ? Math.round((cx / 12700) * 10) / 10 : undefined;
+          const hPt = Number.isFinite(cy) && cy > 0 ? Math.round((cy / 12700) * 10) / 10 : undefined;
+          if (wPt || hPt) return { wPt, hPt };
+        }
+      }
+      if (ln === 'shape' || ln === 'rect') {
+        const st = el.getAttribute('style') || '';
+        const toPt = (raw?: string): number | undefined => {
+          if (!raw) return undefined;
+          const m = raw.trim().match(/^([\d.]+)(pt|in|px|cm|mm)?$/i);
+          if (!m) return undefined;
+          const n = parseFloat(m[1]);
+          if (!Number.isFinite(n) || n <= 0) return undefined;
+          const u = (m[2] || 'pt').toLowerCase();
+          if (u === 'in') return Math.round(n * 72 * 10) / 10;
+          if (u === 'px') return Math.round(n * 0.75 * 10) / 10;
+          if (u === 'cm') return Math.round(n * 28.346 * 10) / 10;
+          if (u === 'mm') return Math.round(n * 2.8346 * 10) / 10;
+          return Math.round(n * 10) / 10;
+        };
+        const wm = st.match(/(?:^|;)\s*width\s*:\s*([^;]+)/i);
+        const hm = st.match(/(?:^|;)\s*height\s*:\s*([^;]+)/i);
+        const wPt = toPt(wm?.[1]);
+        const hPt = toPt(hm?.[1]);
+        if (wPt || hPt) return { wPt, hPt };
+      }
+    }
+    cur = cur.parentNode;
+  }
+  return {};
+}
+
+function buildImgHtml(
+  src: string,
+  size: { wPt?: number; hPt?: number },
+  isSignature: boolean
+): string {
+  if (isSignature) {
+    const styleParts: string[] = [];
+    if (size.wPt && size.wPt > 1 && size.wPt <= 300) styleParts.push(`width: ${size.wPt}pt`);
+    if (size.hPt && size.hPt > 1 && size.hPt <= 140) styleParts.push(`height: ${size.hPt}pt`);
+    if (styleParts.length === 0) {
+      styleParts.push('max-height: 44pt', 'width: auto');
+    } else {
+      styleParts.push('max-width: 100%', 'object-fit: contain');
+    }
+    styleParts.push('vertical-align: bottom', 'display: inline-block', 'page-break-after: avoid', 'break-after: avoid');
+    return `<img src="${src}" alt="signature" style="${styleParts.join('; ')};" />`;
+  }
+  return `<img src="${src}" alt="logo" style="max-height: 60px; width: auto; vertical-align: middle; display: inline-block; margin-right: 6px;" />`;
+}
+
 function renderOoxmlParagraphToHtml(
   p: Element,
   themeFonts: { major?: string; minor?: string },
   mediaMap: Map<string, string>,
   defaultFont?: string,
-  defaultSizePt?: number
+  defaultSizePt?: number,
+  renderOpts?: { isSignature?: boolean }
 ): string {
+  const isSignature = Boolean(renderOpts?.isSignature);
   const align = parseJcAlign(p);
-  const pStyleParts: string[] = ['margin: 0', 'padding: 0', 'line-height: 1.2'];
+  const pStyleParts: string[] = isSignature
+    ? ['margin: 6pt 0 2pt 0', 'padding: 0', 'line-height: 1.0', 'page-break-after: avoid', 'break-after: avoid', 'page-break-inside: avoid', 'break-inside: avoid']
+    : ['margin: 0', 'padding: 0', 'line-height: 1.2'];
   if (align) pStyleParts.push(`text-align: ${align}`);
   if (defaultFont) pStyleParts.push(`font-family: '${escapeXmlHtml(defaultFont)}', serif`);
   if (defaultSizePt) pStyleParts.push(`font-size: ${defaultSizePt}pt`);
 
   const runHtmls: string[] = [];
   const children = Array.from(p.childNodes);
+  const collectRunsFromContainer = (container: Element) => {
+    for (const ch of Array.from(container.childNodes)) {
+      if (ch.nodeType !== 1) continue;
+      const el = ch as Element;
+      const tag = el.localName || el.nodeName.replace(/^w:/, '');
+      if (tag !== 'r') continue;
+
+      // Embedded images (DrawingML <a:blip r:embed="..."> or VML <v:imagedata r:id|o:relid="...">)
+      const R_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+      const O_NS = 'urn:schemas-microsoft-com:office:office';
+      const seenRunImgSrc = new Set<string>();
+
+      const blips = Array.from(el.getElementsByTagName('a:blip'));
+      for (const blip of blips) {
+        if (isInsideMcFallback(blip, el)) continue;
+        const rEmbed = blip.getAttribute('r:embed') || blip.getAttributeNS(R_NS, 'embed');
+        const src = rEmbed ? mediaMap.get(rEmbed) : undefined;
+        if (src && !seenRunImgSrc.has(src)) {
+          seenRunImgSrc.add(src);
+          runHtmls.push(buildImgHtml(src, getDrawingExtentPt(blip, el), isSignature));
+        }
+      }
+      const vImgs = Array.from(el.getElementsByTagName('v:imagedata'));
+      for (const vi of vImgs) {
+        if (isInsideMcFallback(vi, el)) continue;
+        const rId =
+          vi.getAttribute('r:id') ||
+          vi.getAttributeNS(R_NS, 'id') ||
+          vi.getAttribute('o:relid') ||
+          vi.getAttributeNS(O_NS, 'relid');
+        const src = rId ? mediaMap.get(rId) : undefined;
+        if (src && !seenRunImgSrc.has(src)) {
+          seenRunImgSrc.add(src);
+          runHtmls.push(buildImgHtml(src, getDrawingExtentPt(vi, el), isSignature));
+        }
+      }
+
+      if (isSignature) continue; // signatureHtml holds only the signature image(s); doctor text is rendered in footerLines
+
+      const text = getElementText(el);
+      if (!text) continue;
+
+      const rStyle = parseRPrStyle(el.getElementsByTagName('w:rPr')[0], themeFonts);
+      const spanStyles: string[] = [];
+      if (rStyle.color) spanStyles.push(`color: #${rStyle.color}`);
+      if (rStyle.font) spanStyles.push(`font-family: '${escapeXmlHtml(rStyle.font)}', serif`);
+      if (rStyle.sizePt) spanStyles.push(`font-size: ${rStyle.sizePt}pt`);
+      if (rStyle.bold) spanStyles.push('font-weight: bold');
+      if (rStyle.italic) spanStyles.push('font-style: italic');
+      if (rStyle.underline) spanStyles.push('text-decoration: underline');
+
+      const escaped = escapeXmlHtml(text);
+      runHtmls.push(spanStyles.length > 0 ? `<span style="${spanStyles.join('; ')}">${escaped}</span>` : escaped);
+    }
+  };
+
   for (const ch of children) {
     if (ch.nodeType !== 1) continue;
     const el = ch as Element;
     const tag = el.localName || el.nodeName.replace(/^w:/, '');
-    if (tag !== 'r') continue;
-
-    // Embedded images (DrawingML <a:blip r:embed="..."> or VML <v:imagedata r:id="...">)
-    const blips = Array.from(el.getElementsByTagName('a:blip'));
-    for (const blip of blips) {
-      const rEmbed =
-        blip.getAttribute('r:embed') ||
-        blip.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'embed');
-      if (rEmbed && mediaMap.has(rEmbed)) {
-        runHtmls.push(
-          `<img src="${mediaMap.get(rEmbed)}" alt="logo" style="max-height: 60px; width: auto; vertical-align: middle; display: inline-block; margin-right: 6px;" />`
-        );
-      }
+    if (tag === 'r') {
+      collectRunsFromContainer(p);
+      break;
     }
-    const vImgs = Array.from(el.getElementsByTagName('v:imagedata'));
-    for (const vi of vImgs) {
-      const rId =
-        vi.getAttribute('r:id') ||
-        vi.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id');
-      if (rId && mediaMap.has(rId)) {
-        runHtmls.push(
-          `<img src="${mediaMap.get(rId)}" alt="logo" style="max-height: 60px; width: auto; vertical-align: middle; display: inline-block; margin-right: 6px;" />`
-        );
-      }
-    }
-
-    const text = getElementText(el);
-    if (!text) continue;
-
-    const rStyle = parseRPrStyle(el.getElementsByTagName('w:rPr')[0], themeFonts);
-    const spanStyles: string[] = [];
-    if (rStyle.color) spanStyles.push(`color: #${rStyle.color}`);
-    if (rStyle.font) spanStyles.push(`font-family: '${escapeXmlHtml(rStyle.font)}', serif`);
-    if (rStyle.sizePt) spanStyles.push(`font-size: ${rStyle.sizePt}pt`);
-    if (rStyle.bold) spanStyles.push('font-weight: bold');
-    if (rStyle.italic) spanStyles.push('font-style: italic');
-    if (rStyle.underline) spanStyles.push('text-decoration: underline');
-
-    const escaped = escapeXmlHtml(text);
-    runHtmls.push(spanStyles.length > 0 ? `<span style="${spanStyles.join('; ')}">${escaped}</span>` : escaped);
   }
-
-  if (runHtmls.length === 0) return '';
+  if (runHtmls.length === 0) {
+    return '';
+  }
   return `<p style="${pStyleParts.join('; ')}">${runHtmls.join('')}</p>`;
 }
 
@@ -2718,7 +3633,26 @@ export async function extractDocxStyleProfile(
     profile.footerHtml = footerHtmlParts.join('');
   }
 
-  // 5. Inspect body tables & paragraphs for visual header table, greeting, footer lines, colors & lineStyles
+  // 5. Inspect body tables & paragraphs for visual header table, greeting, footer/signature block, colors & lineStyles
+  const bottomSig = findBottomSignatureBlock(body);
+  if (bottomSig.signatureImageParagraphs.length > 0) {
+    const sigHtmlParts = bottomSig.signatureImageParagraphs
+      .slice()
+      .reverse()
+      .map(p =>
+        renderOoxmlParagraphToHtml(p, themeFonts, docMediaMap, profile.defaultFont, profile.defaultSizePt, {
+          isSignature: true,
+        })
+      )
+      .filter(Boolean);
+    if (sigHtmlParts.length > 0) {
+      profile.signatureHtml = sigHtmlParts.join('');
+    }
+  }
+  if (bottomSig.primaryDoctorNameText && !bottomSig.isPlaceholderDoctorName) {
+    profile.radiologistName = bottomSig.primaryDoctorNameText;
+  }
+
   const bodyColorCounts = new Map<string, number>();
   const fontCounts = new Map<string, number>();
   const footerLines: string[] = [];
@@ -2733,6 +3667,34 @@ export async function extractDocxStyleProfile(
     const tag = el.localName || el.nodeName.replace(/^w:/, '');
 
     if (tag === 'tbl') {
+      if (bottomSig.signatureTable === el) {
+        // Capture doctor signature lines & styles from trailing signature layout table
+        const sigPs = bottomSig.doctorNameParagraphs
+          .concat(bottomSig.registrationParagraphs)
+          .filter(Boolean);
+        for (const sp of sigPs) {
+          const sTxt = normalizeSpaces(getElementText(sp));
+          if (!sTxt) continue;
+          const sRuns = getDirectChildren(sp, 'r');
+          const longestRun = sRuns.reduce<Element | null>(
+            (best, r) => (!best || getElementText(r).trim().length > getElementText(best).trim().length ? r : best),
+            null
+          );
+          const sStyle = parseRPrStyle(longestRun?.getElementsByTagName('w:rPr')[0], themeFonts);
+          if (!sStyle.color && normalColor) sStyle.color = normalColor;
+          if (!sStyle.font && profile.defaultFont) sStyle.font = profile.defaultFont;
+          if (!sStyle.sizePt && profile.defaultSizePt) sStyle.sizePt = profile.defaultSizePt;
+          const sAlign = parseJcAlign(sp);
+          if (sAlign) sStyle.align = sAlign;
+          const sKey = normalizeStyleKey(sTxt);
+          if (sKey && !profile.lineStyles[sKey]) profile.lineStyles[sKey] = sStyle;
+          if (!footerLines.includes(sTxt)) footerLines.push(sTxt);
+          if (sStyle.color && !profile.roleColors.footerColor) {
+            profile.roleColors.footerColor = sStyle.color;
+          }
+        }
+        continue;
+      }
       if (!seenFirstTable && !seenTitle) {
         const tbl = renderOoxmlTableToHtml(el, themeFonts, docMediaMap, profile.defaultFont, profile.defaultSizePt);
         if (tbl.html && isPatientHeaderTableText(tbl.rows)) {
@@ -2788,7 +3750,11 @@ export async function extractDocxStyleProfile(
       continue;
     }
 
-    if (/^(?:RADIOLOGISTS?\b[\s,./-]*){1,}$/i.test(rawText) || /\bRADIOLOGIST\s+RADIOLOGIST\b/i.test(rawText)) {
+    if (
+      bottomSig.footerElements.has(el) ||
+      /^(?:RADIOLOGISTS?\b[\s,./-]*){1,}$/i.test(rawText) ||
+      /\bRADIOLOGIST\s+RADIOLOGIST\b/i.test(rawText)
+    ) {
       footerLines.push(rawText);
       if (dominantStyle.color && !profile.roleColors.footerColor) {
         profile.roleColors.footerColor = dominantStyle.color;
@@ -2816,7 +3782,10 @@ export async function extractDocxStyleProfile(
     }
 
     if (inImpression) {
-      if (/^(?:disclaimer|electronically\s+signed|note\s*:)/i.test(rawText) || /^[-_*]{3,}$/.test(rawText)) {
+      if (
+        /^(?:disclaimer|electronically\s+signed|note\s*:)/i.test(rawText) ||
+        (/^[-_*\s]{3,}$/.test(rawText) && /[-_*]{2,}/.test(rawText))
+      ) {
         footerLines.push(rawText);
         inImpression = false;
         continue;
