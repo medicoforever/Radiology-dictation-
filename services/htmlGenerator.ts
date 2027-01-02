@@ -1,4 +1,4 @@
-import { parseMarkdownTable, cleanClinicalProfileText, isTableRowFinding, formatImpressionOutput, isReportTitle, isAnatomicalSubheading, findingsToRichHtml } from './docxService';
+import { parseMarkdownTable, cleanClinicalProfileText, isTableRowFinding, formatImpressionOutput, isReportTitle, isAnatomicalSubheading, findingsToRichHtml, stripStyleTags, stripLiteralStyleTags, parseTableRow } from './docxService';
 import type { DocxStyleProfile } from './docxAstService';
 
 // A batch type used for report generation
@@ -311,12 +311,12 @@ const getEmbeddedScript = () => `
         };
         
         const isClinicalProfileFinding = (text) => {
-            const clean = text.replace(/^BOLD::/i, '').replace(/^[*_\\s]+|[*_\\s]+$/g, '').trim();
+            const clean = text.replace(/^BOLD::/i, '').replace(/\\[STYLE:[^\\]]*\\]/gi, '').replace(/^[*_\\s]+|[*_\\s]+$/g, '').trim();
             return /^clinical\\s*(profile|history):/i.test(clean);
         };
 
         const cleanClinicalProfileText = (text) => {
-            let inner = text.replace(/^BOLD::/i, '').trim();
+            let inner = text.replace(/^BOLD::/i, '').replace(/\\[STYLE:[^\\]]*\\]/gi, '').trim();
             inner = inner.replace(/^[*_\\s]+/, '');
             inner = inner.replace(/[*_\\s]+$/, '');
             inner = inner.replace(/\\.\\*+$/, '.');
@@ -333,12 +333,13 @@ const getEmbeddedScript = () => `
             const tableEl = findingEl.querySelector('table');
             if (tableEl) {
                 const plainText = tableEl.innerText || tableEl.textContent || rawFinding;
-                const htmlText = tableEl.outerHTML;
-                return { plainText, htmlText };
+                const htmlText = tableEl.outerHTML.replace(/\\[STYLE:[^\\]]*\\]/gi, '');
+                return { plainText: plainText.replace(/\\[STYLE:[^\\]]*\\]/gi, ''), htmlText };
             }
 
-            const isBold = rawFinding.includes('BOLD::');
-            const cleanFinding = rawFinding.replace(/BOLD::/g, '');
+            const hasStyleBold = /\\[STYLE:[^\\]]*\\bbold\\b[^\\]]*\\]/i.test(rawFinding);
+            const isBold = rawFinding.includes('BOLD::') || hasStyleBold;
+            const cleanFinding = rawFinding.replace(/BOLD::/g, '').replace(/\\[STYLE:[^\\]]*\\]/gi, '').trim();
             const findingTextEl = findingEl.querySelector('.finding-text');
             const isTitle = (findingTextEl && findingTextEl.classList.contains('text-center') && findingTextEl.classList.contains('font-bold')) ||
                             cleanFinding.trim() === 'C.T.SCAN OF BRAIN (PLAIN)' || 
@@ -1571,16 +1572,75 @@ const getHTMLTemplate = (title: string, content: string): string => `
 </html>
 `;
 
+const isHtmlGreetingLine = (text: string): boolean =>
+    /^thanks\s+for\s+(?:your\s+)?(?:kind\s+)?refer/i.test(stripLiteralStyleTags(text).replace(/^BOLD::/i, '').trim());
+
+const isHtmlPatientSeparator = (text: string): boolean => {
+    const clean = stripLiteralStyleTags(text).replace(/^BOLD::/i, '').trim();
+    return /^-{2,}\s*PATIENT\b/i.test(clean) || /^PATIENT\s+\d+\s*(?:REPORT\b|:)/i.test(clean);
+};
+
+const isHtmlPatientHeaderRowOrTable = (raw: string): boolean => {
+    const clean = stripLiteralStyleTags(raw).replace(/^BOLD::/i, '').trim();
+    if (!clean) return false;
+    let joined = '';
+    if (clean.includes('<table')) {
+        joined = clean.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().toUpperCase();
+    } else if (clean.includes('|')) {
+        const rows = clean.split('###').map(r => r.trim()).filter(Boolean).map(r => parseTableRow(r));
+        if (rows.length === 0 || rows.length > 5) return false;
+        joined = rows.flat().join(' ').toUpperCase();
+    } else {
+        return false;
+    }
+    if (!joined) return false;
+    if (/\bCONTD\b/.test(joined)) return true;
+    let hits = 0;
+    if (/\bNAME\b|\bPATIENT(?:\s*NAME)?\b/.test(joined)) hits++;
+    if (/\bAGE\b|\bSEX\b|\bGENDER\b/.test(joined)) hits++;
+    if (/\bDATE\b/.test(joined)) hits++;
+    if (/\bREF\.?\s*BY\b|\bREFERRED\s*BY\b|\bREF\.?\b/.test(joined)) hits++;
+    if (/\bID[\s\-]*NO\.?\b|\bUHID\b|\bMRN\b/.test(joined)) hits++;
+    return hits >= 2;
+};
+
 const renderFindingsList = (findings: string[], batchId: string): string => {
-    const validFindings = (findings || []).filter(f => f && f.trim() !== '');
+    const dedupedFindings: string[] = [];
+    let seenGreeting = false;
+    let seenHeaderTable = false;
+    for (const f of (findings || [])) {
+        if (!f || !f.trim()) continue;
+        if (isHtmlPatientSeparator(f)) {
+            seenGreeting = false;
+            seenHeaderTable = false;
+            dedupedFindings.push(f);
+            continue;
+        }
+        if (isHtmlGreetingLine(f)) {
+            if (seenGreeting) continue;
+            seenGreeting = true;
+            dedupedFindings.push(f);
+            continue;
+        }
+        if (isHtmlPatientHeaderRowOrTable(f)) {
+            if (seenHeaderTable) continue;
+            seenHeaderTable = true;
+            dedupedFindings.push(f);
+            continue;
+        }
+        dedupedFindings.push(f);
+    }
+
+    const validFindings = dedupedFindings;
     if (!validFindings || validFindings.length === 0) {
         return '<p class="text-slate-500">No findings were transcribed.</p>';
     }
     return `
         <div class="space-y-3" data-batch-findings-container-id="${batchId}">
             ${validFindings.map((finding, index) => {
-                const isBold = finding.includes('BOLD::');
-                const cleanFinding = finding.replace(/BOLD::/g, '');
+                const stInfo = stripStyleTags(finding);
+                const isBold = stInfo.text.includes('BOLD::') || stInfo.bold;
+                const cleanFinding = stInfo.text.replace(/BOLD::/g, '').trim();
                 const isTitle = isReportTitle(cleanFinding, index, validFindings) || isAnatomicalSubheading(cleanFinding);
 
                 const parts = cleanFinding.split('###');
@@ -1592,7 +1652,7 @@ const renderFindingsList = (findings: string[], batchId: string): string => {
                 const cleanTitleCandidate = title.replace(/[*_]/g, '').trim().toUpperCase();
                 const startsWithImpression = cleanFinding.replace(/[*_]/g, '').trim().toUpperCase().startsWith('IMPRESSION:');
                 const isImpression = (isStructured && cleanTitleCandidate === 'IMPRESSION:') || startsWithImpression;
-                const isItalic = !isImpression && (isClinicalProfile || (!isStructured && cleanFinding.startsWith('*') && cleanFinding.endsWith('*')));
+                const isItalic = !isImpression && (isClinicalProfile ? stInfo.italic !== false : (!isStructured && cleanFinding.startsWith('*') && cleanFinding.endsWith('*')));
                 const textToDisplay = isClinicalProfile 
                     ? cleanClinicalProfileText(cleanFinding) 
                     : isTitle
@@ -1616,12 +1676,12 @@ const renderFindingsList = (findings: string[], batchId: string): string => {
                     textContainerClasses = 'text-center font-bold underline uppercase';
                 } else if (isClinicalProfile) {
                     findingContent = cleanClinicalProfileText(cleanFinding);
-                    textContainerClasses = 'italic';
+                    textContainerClasses = `${isItalic ? 'italic ' : ''}${isBold ? 'font-bold ' : ''}${stInfo.underline ? 'underline' : ''}`.trim();
                 } else if (isImpression) {
                     let listHtml = '';
                     let inUl = false;
                     points.forEach(p => {
-                        const cleanP = p.replace(/^BOLD::/i, '').trim();
+                        const cleanP = stripLiteralStyleTags(p).replace(/^BOLD::/i, '').trim();
                         const isPureCorr = /^(?:suggested\s+)?clinical\s+correlation(?:\s*[\/\&,]\s*review)?(?:\s+as\s+indicated)?\.?$/i.test(cleanP.replace(/[.]+$/, '')) ||
                                            /^suggested\s+(?:clinical\s+correlation|review(?:\s+as\s+indicated)?)\.?$/i.test(cleanP.replace(/[.]+$/, ''));
                         const isLeadIn = /^findings\s+(?:are\s+)?s\/?o(?:\s*:)?$/i.test(cleanP);
@@ -1645,7 +1705,7 @@ const renderFindingsList = (findings: string[], batchId: string): string => {
                     findingContent = `<strong class="font-bold">${title}</strong>${points.map(p => `<span class="block font-semibold">${p}</span>`).join('')}`;
                 } else {
                     findingContent = textToDisplay;
-                    textContainerClasses = isItalic ? 'italic' : isBold ? 'font-bold' : '';
+                    textContainerClasses = `${isItalic ? 'italic ' : ''}${isBold ? 'font-bold ' : ''}${stInfo.underline ? 'underline' : ''}`.trim();
                 }
 
                 return `
@@ -1653,7 +1713,7 @@ const renderFindingsList = (findings: string[], batchId: string): string => {
                     class="finding-item relative group p-3 pl-10 border-l-4 rounded-r-lg transition-all duration-200 bg-slate-50 border-blue-500"
                     data-batch-id="${batchId}"
                     data-finding-index="${index}"
-                    data-finding-raw="${encodeURIComponent(finding)}"
+                    data-finding-raw="${encodeURIComponent(cleanFinding ? (isBold ? `BOLD::${cleanFinding}` : cleanFinding) : finding)}"
                     draggable="true"
                 >
                     <div

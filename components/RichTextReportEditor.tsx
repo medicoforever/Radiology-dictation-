@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
-import { findingsToRichHtml, generateRtfDocument, generateWordHtmlDoc, generateDocxFromHtml, downloadFile, findingsToStandardHtml, sanitizeHtmlForClipboard } from '../services/docxService';
+import { findingsToRichHtml, generateRtfDocument, generateWordHtmlDoc, generateDocxFromHtml, downloadFile, findingsToStandardHtml, sanitizeHtmlForClipboard, stripLiteralStyleTags } from '../services/docxService';
 import { extractDocxStyleProfile, mergeFindingsIntoDocxWithAstEngine, DocxStyleProfile } from '../services/docxAstService';
 import { generateSingleDictationHTML } from '../services/htmlGenerator';
 import { splitMultiPatientFindings, joinMultiPatientFindings, PatientReportSegment } from '../services/templateHandling';
@@ -56,6 +56,7 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
         if (cancelled) return;
         styleProfileCacheKeyRef.current = cacheKey;
         setStyleProfile(profile);
+        setPreserveStyleOnCopy(true);
       })
       .catch((err) => {
         console.warn('Could not extract DOCX style profile:', err);
@@ -156,9 +157,29 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
       cleanHtml = sanitizeHtmlForClipboard(result.html, false);
       plainText = result.plainText || editorRef.current.innerText || editorRef.current.textContent || '';
     }
-    // Clean any stacked bullets
-    cleanHtml = cleanHtml.replace(/(?:•\s*){2,}/g, '• ').replace(/(?:&bull;\s*){2,}/g, '&bull; ');
-    plainText = plainText.replace(/(?:•\s*){2,}/g, '• ');
+    // Clean any stacked bullets and stray literal [STYLE:...] tokens
+    cleanHtml = stripLiteralStyleTags(cleanHtml).replace(/(?:•\s*){2,}/g, '• ').replace(/(?:&bull;\s*){2,}/g, '&bull; ');
+    plainText = stripLiteralStyleTags(plainText).replace(/(?:•\s*){2,}/g, '• ');
+
+    const tryExecCommandHtmlCopy = (): boolean => {
+      try {
+        let listenerFired = false;
+        const onCopy = (e: ClipboardEvent) => {
+          e.preventDefault();
+          if (e.clipboardData) {
+            e.clipboardData.setData('text/html', cleanHtml);
+            e.clipboardData.setData('text/plain', plainText);
+            listenerFired = true;
+          }
+        };
+        document.addEventListener('copy', onCopy);
+        const ok = document.execCommand('copy');
+        document.removeEventListener('copy', onCopy);
+        return Boolean(ok && listenerFired);
+      } catch {
+        return false;
+      }
+    };
 
     try {
       if (typeof window !== 'undefined' && navigator.clipboard && window.ClipboardItem) {
@@ -171,17 +192,23 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
           }),
         ]);
         setCopyStatus('Formatted Rich Text Copied!');
+      } else if (tryExecCommandHtmlCopy()) {
+        setCopyStatus('Formatted Rich Text Copied!');
       } else {
         await navigator.clipboard.writeText(plainText);
         setCopyStatus('Copied Text!');
       }
     } catch (err) {
       console.warn('Clipboard write error, falling back:', err);
-      try {
-        await navigator.clipboard.writeText(plainText);
-        setCopyStatus('Copied Text!');
-      } catch {
-        setCopyStatus('Failed to copy');
+      if (tryExecCommandHtmlCopy()) {
+        setCopyStatus('Formatted Rich Text Copied!');
+      } else {
+        try {
+          await navigator.clipboard.writeText(plainText);
+          setCopyStatus('Copied Text!');
+        } catch {
+          setCopyStatus('Failed to copy');
+        }
       }
     }
 
@@ -199,6 +226,7 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
     } else {
       cleanHtml = findingsToStandardHtml(displayedFindings).html;
     }
+    cleanHtml = stripLiteralStyleTags(cleanHtml);
 
     try {
       await navigator.clipboard.writeText(cleanHtml);
@@ -818,8 +846,8 @@ export const RichTextReportEditor: React.FC<RichTextReportEditorProps> = ({
               const range = selection.getRangeAt(0);
               const container = document.createElement('div');
               container.appendChild(range.cloneContents());
-              const cleanHtml = sanitizeHtmlForClipboard(container.innerHTML, Boolean(styleProfile && preserveStyleOnCopy));
-              const plainText = selection.toString();
+              const cleanHtml = stripLiteralStyleTags(sanitizeHtmlForClipboard(container.innerHTML, Boolean(styleProfile && preserveStyleOnCopy)));
+              const plainText = stripLiteralStyleTags(selection.toString());
               e.preventDefault();
               if (e.clipboardData) {
                 e.clipboardData.setData('text/html', cleanHtml);

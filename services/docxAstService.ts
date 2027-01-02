@@ -21,6 +21,8 @@ export interface AstMutation {
 
 export interface AstInsertion {
   after_node_id?: string;
+  before_node_id?: string;
+  isClinicalProfile?: boolean;
   text: string;
   bold?: boolean;
 }
@@ -28,23 +30,115 @@ export interface AstInsertion {
 export interface AstMergeOptions {
   /** When true, preserves exact template fonts, sizes, colors, greeting, header tables, and footer lines. */
   preserveCustomStyle?: boolean;
-  /** When true, removes unmatched baseline paragraphs absent from displayFindings. Defaults to !preserveCustomStyle. */
+  /** When true, removes unmatched baseline paragraphs absent from displayFindings. Defaults to true for factual fidelity. */
   reconcileRemovedNodes?: boolean;
   /** Optional reporting radiologist signature replacing placeholder "RADIOLOGIST RADIOLOGIST" lines. Only applied when explicitly provided or dictated. */
   radiologistName?: string;
-  /** When true (default for preserveCustomStyle), strips drifting mid-body Contd. tables and installs a native Page 2+ running header. */
+  /** When true (default for preserveCustomStyle), strips drifting mid-body continuation/Contd. tables and installs a native Page 2+ running header. */
   enableContinuationHeader?: boolean;
   /** Internal: pre-extracted dictated demographics (NAME, AGE_SEX, REF_BY, DATE, ID_NO). */
   demographics?: Record<string, string>;
+  /** Internal: AST node IDs protected from reconciliation (e.g., real study title and explicitly matched nodes). */
+  protectedNodeIds?: string[];
+}
+
+interface ParsedStyleText {
+  text: string;
+  bold?: boolean;
+  underline?: boolean;
+  italic?: boolean;
+  hasStyleToken: boolean;
+}
+
+function stripStyleTokensOnly(raw: string): string {
+  return (raw || '')
+    .replace(/\[STYLE:[^\]]+\]/gi, '')
+    .replace(/^(?:(?:BOLD|UNDERLINE|UNITALIC|NOITALIC)::\s*)+/i, '')
+    .replace(/(?:BOLD|UNDERLINE|UNITALIC|NOITALIC)::/gi, '')
+    .trim();
+}
+
+function parseStyleTokens(raw: string, stripMidLineBold = false): ParsedStyleText {
+  let s = raw || '';
+  let bold: boolean | undefined;
+  let underline: boolean | undefined;
+  let italic: boolean | undefined;
+  let hasStyleToken = false;
+
+  // Parse and remove [STYLE:bold,underline,unitalic] tags anywhere in the string
+  s = s.replace(/\[STYLE:([^\]]+)\]/gi, (_m, inner: string) => {
+    hasStyleToken = true;
+    for (const rawTok of inner.split(/[\s,;]+/)) {
+      const tok = rawTok.trim().toLowerCase();
+      if (tok === 'bold' || tok === 'b') bold = true;
+      else if (tok === 'unbold' || tok === 'nobold' || tok === 'normal' || tok === 'regular') bold = false;
+      else if (tok === 'underline' || tok === 'u') underline = true;
+      else if (tok === 'nounderline' || tok === 'ununderline') underline = false;
+      else if (tok === 'italic' || tok === 'i') italic = true;
+      else if (tok === 'unitalic' || tok === 'noitalic') italic = false;
+    }
+    return '';
+  });
+
+  // Parse and remove leading prefix tokens like BOLD::UNDERLINE::UNITALIC::
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const m = s.match(/^\s*(BOLD|UNDERLINE|UNITALIC|NOITALIC)::\s*/i);
+    if (m) {
+      hasStyleToken = true;
+      const tok = m[1].toUpperCase();
+      if (tok === 'BOLD') bold = true;
+      else if (tok === 'UNDERLINE') underline = true;
+      else if (tok === 'UNITALIC' || tok === 'NOITALIC') italic = false;
+      s = s.slice(m[0].length);
+      changed = true;
+    }
+  }
+
+  // Optionally strip any stray mid-line style tokens (for non-split contexts like clean paragraphs / bullets)
+  if (stripMidLineBold) {
+    if (/(?:BOLD|UNDERLINE|UNITALIC|NOITALIC)::/i.test(s)) {
+      hasStyleToken = true;
+      s = s.replace(/(?:BOLD|UNDERLINE|UNITALIC|NOITALIC)::/gi, '');
+    }
+  }
+
+  return { text: s.trim(), bold, underline, italic, hasStyleToken };
+}
+
+function isClinicalProfileLine(text: string): boolean {
+  const clean = stripStyleTokensOnly(text).replace(/^\*+/, '').trim();
+  return /^clinical\s*(?:profile|history|information)\s*:/i.test(clean);
+}
+
+function isBareSectionHeading(text: string): boolean {
+  const clean = stripStyleTokensOnly(text).replace(/^\*+|\*+$/g, '').trim();
+  if (!clean) return false;
+  if (/^(?:CLINICAL\s+(?:PROFILE|HISTORY|INFORMATION)|STUDY\s+PROTOCOL|PROTOCOL|TECHNIQUE|SCANNING\s+TECHNIQUE|FINDINGS|OBSERVATIONS|IMPRESSION|CONCLUSION|OPINION)\s*:?\s*$/i.test(clean)) {
+    return true;
+  }
+  return clean.endsWith(':') && clean.length <= 70;
+}
+
+function normalizeForReconcile(raw: string): string {
+  return stripStyleTokensOnly(raw)
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/^[\s\u00a0\u200b\u2022\u2023\u2043\u2219\u25cf\u25cb\u25e6\u2756\u2013\u2014\-*]+/u, '')
+    .replace(/[\u2010-\u2015]/g, '-')
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201c\u201d]/g, '"')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '');
 }
 
 function isImpressionHeaderText(text: string): boolean {
-  const t = (text || '').replace(/^BOLD::\s*/i, '').trim().toUpperCase();
+  const t = stripStyleTokensOnly(text).trim().toUpperCase();
   return /^(IMPRESSION|CONCLUSION|OPINION)\s*:/.test(t) || /^(IMPRESSION|CONCLUSION|OPINION)\s*$/.test(t);
 }
 
 function isSectionHeadingForKeepNext(text: string): boolean {
-  const t = (text || '').replace(/^BOLD::\s*/i, '').trim().toUpperCase();
+  const t = stripStyleTokensOnly(text).trim().toUpperCase();
   if (!t) return false;
   if (isImpressionHeaderText(t)) return true;
   if (/^(PROTOCOL|TECHNIQUE|SCANNING TECHNIQUE|FINDINGS|OBSERVATIONS|CLINICAL PROFILE|CLINICAL HISTORY|INDICATION)\s*:?\s*$/.test(t)) {
@@ -58,6 +152,22 @@ function isContdTableElement(tbl: Element): boolean {
   if (rows.length !== 1) return false;
   const txt = getElementText(tbl).toUpperCase();
   return /\bCONTD\b/.test(txt);
+}
+
+function isDuplicateMidBodyHeaderTable(plainRows: string[][]): boolean {
+  if (plainRows.length === 0 || plainRows.length > 2) return false;
+  if (isPatientHeaderTableText(plainRows)) return true;
+  // Also catch 1-row continuation strips like [['NAME', '', '', '', '']] with no Contd./AGE/SEX text
+  if (plainRows.length === 1) {
+    const nonEmpty = plainRows[0].map(c => c.trim()).filter(Boolean);
+    if (nonEmpty.length === 0) return false;
+    const hasNameLabel = nonEmpty.some(c => /^(?:NAME|PATIENT\s*NAME|PT\.?\s*NAME)\s*:?$/i.test(c));
+    if (!hasNameLabel) return false;
+    return nonEmpty.every(c =>
+      /^(?:NAME|PATIENT\s*NAME|PT\.?\s*NAME|AGE\s*\/?\s*SEX|AGE|SEX|GENDER|REF\.?\s*BY|REFERRED\s*BY|DATE|ID[\s\-]*NO\.?|UHID|MRN|REG\.?\s*NO\.?|SCAN\.?\s*NO\.?|CONTD\.?,?|:)$/i.test(c)
+    );
+  }
+  return false;
 }
 
 function isPlaceholderRadiologistLine(text: string): boolean {
@@ -81,14 +191,24 @@ function extractDictatedDemographics(findings: string[]): ExtractedDemographicsR
 
   const setField = (rawKey: string, rawVal: string): boolean => {
     const k = rawKey.toUpperCase().replace(/[^A-Z0-9]/g, '');
-    const v = rawVal.replace(/^[:\-\s]+/, '').trim();
+    const v = stripStyleTokensOnly(rawVal).replace(/^[:\-\s]+/, '').trim();
     if (!v) return false;
     if (k === 'NAME' || k === 'PATIENTNAME' || k === 'PATIENT' || k === 'PTNAME') {
-      demographics.NAME = v;
+      if (!demographics.NAME || v.length > demographics.NAME.length) {
+        demographics.NAME = v;
+      }
       return true;
     }
     if (k === 'AGESEX' || k === 'AGEGENDER' || k === 'AGE') {
-      demographics.AGE_SEX = v;
+      const existing = demographics.AGE_SEX;
+      const hasSlash = v.includes('/');
+      // Never overwrite a full "58Y / F" with a truncated bare "58"
+      if (!existing || hasSlash || (!existing.includes('/') && v.length >= existing.length)) {
+        demographics.AGE_SEX = v;
+      }
+      if (demographics.SEX && demographics.AGE_SEX && !demographics.AGE_SEX.includes('/')) {
+        demographics.AGE_SEX = `${demographics.AGE_SEX} / ${demographics.SEX}`;
+      }
       return true;
     }
     if (k === 'SEX' || k === 'GENDER') {
@@ -99,23 +219,29 @@ function extractDictatedDemographics(findings: string[]): ExtractedDemographicsR
       return true;
     }
     if (k === 'REFBY' || k === 'REFERREDBY' || k === 'REF' || k === 'REFDOCTOR' || k === 'REFDR' || k === 'DOCTOR') {
-      demographics.REF_BY = v;
+      if (!demographics.REF_BY) demographics.REF_BY = v;
       return true;
     }
     if (k === 'DATE' || k === 'SCANDATE' || k === 'EXAMDATE' || k === 'STUDYDATE') {
-      demographics.DATE = v;
+      if (!demographics.DATE) demographics.DATE = v;
       return true;
     }
     if (k === 'IDNO' || k === 'ID' || k === 'UHID' || k === 'MRN' || k === 'REGNO' || k === 'PATIENTID' || k === 'OPNO' || k === 'IPNO') {
-      demographics.ID_NO = v;
+      if (!demographics.ID_NO) demographics.ID_NO = v;
       return true;
     }
     return false;
   };
 
+  let enteredBody = false;
+
   for (let i = 0; i < findings.length; i++) {
-    const raw = (findings[i] || '').replace(/^BOLD::\s*/i, '').trim();
+    const raw = stripStyleTokensOnly(findings[i] || '').trim();
     if (!raw) continue;
+
+    if (/^(?:FINDINGS|OBSERVATIONS|TECHNIQUE|PROTOCOL|IMPRESSION|CONCLUSION|OPINION)\s*:?\s*$/i.test(raw)) {
+      enteredBody = true;
+    }
 
     // Optional explicit radiologist signature line (e.g. "RADIOLOGIST: DR. ...")
     const sigMatch = raw.match(/^(?:RADIOLOGIST|REPORTED\s*BY|CONSULTANT\s*RADIOLOGIST)\s*:\s*(.+)$/i);
@@ -125,28 +251,46 @@ function extractDictatedDemographics(findings: string[]): ExtractedDemographicsR
       continue;
     }
 
-    // Pipe-delimited demographic row (e.g. "NAME | : Karthik | AGE/SEX | : 32Y/M | ID-NO | : 101")
+    // Pipe-delimited demographic row (e.g. "NAME | : Karthik | AGE/SEX | : 32Y / M | ID-NO | : 101"
+    // or a drifting continuation row like "NAME | AGE/SEX | : 58Y / F" or "NAME | | AGE/SEX | | Contd.,")
     if (raw.includes('|')) {
-      const cols = raw.split('|').map(c => c.trim());
+      const cols = raw.split('|').map(c => stripStyleTokensOnly(c).trim());
       let matchedAny = false;
-      for (let c = 0; c < cols.length - 1; c++) {
+      let labelHits = 0;
+      for (let c = 0; c < cols.length; c++) {
         const keyCand = cols[c].replace(/:$/, '').trim();
+        const keyNorm = normalizeHeaderLabelKey(keyCand);
+        if (!keyNorm) continue;
+        labelHits++;
+        if (c + 1 >= cols.length) continue;
         const valCand = cols[c + 1];
-        if (/^(NAME|PATIENT\s*NAME|AGE\s*\/?\s*SEX|AGE|SEX|REF\.?\s*BY|REFERRED\s*BY|DATE|ID[\s\-]*NO\.?|UHID|MRN|REG\.?\s*NO\.?)$/i.test(keyCand)) {
-          if (setField(keyCand, valCand)) {
-            matchedAny = true;
+        // Do NOT swallow an adjacent label (e.g. "NAME | AGE/SEX | : 58Y / F") as the previous label's value
+        if (normalizeHeaderLabelKey(valCand.replace(/:$/, '').trim())) continue;
+        let combinedVal = valCand;
+        // Handle split AGE/SEX cells like "AGE/SEX | : 58Y | F" or "AGE/SEX | : 58 | / F"
+        if ((keyNorm === 'AGE_SEX') && combinedVal && !combinedVal.includes('/') && c + 2 < cols.length) {
+          const nextCell = cols[c + 2].replace(/^[:\-\s]+/, '').trim();
+          if (/^\/?\s*(?:M|F|MALE|FEMALE|OTHER)\.?$/i.test(nextCell)) {
+            const cleanSex = nextCell.replace(/^\/\s*/, '').trim();
+            combinedVal = `${combinedVal.replace(/^[:\-\s]+/, '').trim()} / ${cleanSex}`;
+            c++; // consume split sex cell too
           }
-          c++; // skip value cell
         }
+        if (setField(keyCand, combinedVal)) {
+          matchedAny = true;
+        }
+        c++; // skip value cell
       }
-      if (matchedAny) {
+      const hasContd = cols.some(col => /\bCONTD\b/i.test(col));
+      const isHeaderOnlyStrip = labelHits >= 2 && isDuplicateMidBodyHeaderTable([cols]);
+      if (matchedAny || hasContd || isHeaderOnlyStrip) {
         consumedIndices.add(i);
       }
       continue;
     }
 
-    // Key: Value standalone demographic line (only near the top of the report)
-    if (i <= 8) {
+    // Key: Value standalone demographic line near the top of the report (before FINDINGS/IMPRESSION)
+    if (i <= 12 && !enteredBody) {
       const m = raw.match(/^(NAME|PATIENT\s*NAME|AGE\s*\/?\s*SEX|AGE|SEX|REF\.?\s*BY|REFERRED\s*BY|DATE|ID[\s\-]*NO\.?|UHID|MRN|REG\.?\s*NO\.?)\s*:\s*(.*)$/i);
       if (m) {
         setField(m[1], m[2] || '');
@@ -307,7 +451,7 @@ function isVisualFooterLine(text: string): boolean {
 }
 
 function isLikelyStudyTitleLine(text: string): boolean {
-  const clean = (text || '').replace(/^BOLD::\s*/i, '').replace(/[*_~`#]+/g, '').trim();
+  const clean = stripStyleTokensOnly(text).replace(/[*_~`#]+/g, '').trim();
   if (!clean || clean.length < 4 || clean.length > 120 || clean.endsWith('.')) return false;
   if (isVisualFooterLine(clean)) return false;
   if (/^(?:IMPRESSION|CONCLUSION|FINDINGS|OBSERVATIONS|TECHNIQUE|CLINICAL\s*(?:PROFILE|HISTORY))/i.test(clean)) return false;
@@ -368,7 +512,7 @@ export async function buildDocumentAstFromDocx(docxBase64: string): Promise<{
     const tag = el.localName || el.nodeName.replace(/^w:/, '');
 
     if (tag === 'p') {
-      const txt = getElementText(el).trim();
+      const txt = stripStyleTokensOnly(getElementText(el)).trim();
       if (!txt) continue; // Preserve blank spacer lines in DOM without exposing confusing indices to AI
 
       const nodeId = `node_${nodeIndex}`;
@@ -400,7 +544,7 @@ export async function buildDocumentAstFromDocx(docxBase64: string): Promise<{
         // Keep greeting ("Thanks for your reference.") and RADIOLOGIST footer lines out of 'title' and 'narrative'
         pType = 'section_heading';
         currentSection = nodeIndex <= 2 ? 'header' : 'footer';
-      } else if (upper.startsWith('*CLINICAL PROFILE') || upper.startsWith('CLINICAL PROFILE:')) {
+      } else if (isClinicalProfileLine(txt)) {
         pType = 'clinical_profile';
       } else if (upper.startsWith('TECHNIQUE:') || upper.startsWith('SCANNING TECHNIQUE:') || upper.startsWith('PROTOCOL:')) {
         pType = 'technique';
@@ -449,7 +593,7 @@ export async function buildDocumentAstFromDocx(docxBase64: string): Promise<{
         for (let c_i = 0; c_i < cells.length; c_i++) {
           const cellId = `tbl_${tblIndex}_r_${r_i}_c_${c_i}`;
           cellMap.set(cellId, cells[c_i]);
-          const cellText = getElementText(cells[c_i]).trim();
+          const cellText = stripStyleTokensOnly(getElementText(cells[c_i])).trim();
 
           ast.push({
             id: cellId,
@@ -494,12 +638,12 @@ const LEGACY_HOSPITAL_BRANDING_REPLACEMENTS: Array<[RegExp, string]> = [
 ];
 
 /**
- * Strips any legacy hospital branding text from XML runs and caps oversized
- * heading/style font sizes (> 24 half-points = 12pt) to Times New Roman 12pt.
+ * Strips any legacy hospital branding text and stray [STYLE:...] markers from XML runs,
+ * and caps oversized heading/style font sizes (> 24 half-points = 12pt) to Times New Roman 12pt.
  */
 export function normalizeDocxXmlPart(xml: string, normalizeFontSizes = false): string {
   let out = xml.replace(/(<w:t\b[^>]*>)([^<]*)(<\/w:t>)/gi, (_full, open, text, close) => {
-    let cleaned = text;
+    let cleaned = text.replace(/\[STYLE:[^\]]+\]/gi, '');
       for (const [pattern, replacement] of LEGACY_HOSPITAL_BRANDING_REPLACEMENTS) {
       cleaned = cleaned.replace(pattern, replacement);
     }
@@ -540,7 +684,7 @@ export async function applyAstMutationsToDocx(
 ): Promise<Blob> {
   const preserveCustomStyle = Boolean(options?.preserveCustomStyle);
   const reconcileRemovedNodes =
-    options?.reconcileRemovedNodes !== undefined ? options.reconcileRemovedNodes : !preserveCustomStyle;
+    options?.reconcileRemovedNodes !== undefined ? options.reconcileRemovedNodes : true;
   const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 
   const setBoldOnRun = (run: Element, makeBold: boolean, forceOff = false) => {
@@ -561,6 +705,55 @@ export async function applyAstMutationsToDocx(
       for (const b of bTags) b.parentNode?.removeChild(b);
       const bCsTags = Array.from(rPr.getElementsByTagName('w:bCs'));
       for (const bCs of bCsTags) bCs.parentNode?.removeChild(bCs);
+    }
+  };
+
+  const setUnderlineOnRun = (run: Element, makeUnderline: boolean, forceOff = false) => {
+    let rPr = run.getElementsByTagName('w:rPr')[0];
+    if (makeUnderline) {
+      if (!rPr) {
+        rPr = xmlDoc.createElementNS(W_NS, 'w:rPr');
+        run.insertBefore(rPr, run.firstChild);
+      }
+      let u = rPr.getElementsByTagName('w:u')[0];
+      if (!u) {
+        u = xmlDoc.createElementNS(W_NS, 'w:u');
+        rPr.appendChild(u);
+      }
+      u.setAttributeNS(W_NS, 'w:val', 'single');
+    } else if (forceOff && rPr) {
+      const uTags = Array.from(rPr.getElementsByTagName('w:u'));
+      for (const u of uTags) u.parentNode?.removeChild(u);
+    }
+  };
+
+  const setItalicOnRun = (run: Element, makeItalic: boolean, forceOff = false) => {
+    let rPr = run.getElementsByTagName('w:rPr')[0];
+    if (makeItalic) {
+      if (!rPr) {
+        rPr = xmlDoc.createElementNS(W_NS, 'w:rPr');
+        run.insertBefore(rPr, run.firstChild);
+      }
+      if (!rPr.getElementsByTagName('w:i')[0]) {
+        rPr.appendChild(xmlDoc.createElementNS(W_NS, 'w:i'));
+      }
+      if (!rPr.getElementsByTagName('w:iCs')[0]) {
+        rPr.appendChild(xmlDoc.createElementNS(W_NS, 'w:iCs'));
+      }
+    } else if (forceOff && rPr) {
+      const iTags = Array.from(rPr.getElementsByTagName('w:i'));
+      for (const it of iTags) it.parentNode?.removeChild(it);
+      const iCsTags = Array.from(rPr.getElementsByTagName('w:iCs'));
+      for (const it of iCsTags) it.parentNode?.removeChild(it);
+    }
+  };
+
+  const applyParsedStyleOverrides = (run: Element, parsed: ParsedStyleText) => {
+    if (parsed.underline !== undefined) {
+      setUnderlineOnRun(run, parsed.underline, parsed.underline === false);
+    }
+    if (parsed.italic !== undefined) {
+      setItalicOnRun(run, parsed.italic, parsed.italic === false);
     }
   };
 
@@ -605,9 +798,14 @@ export async function applyAstMutationsToDocx(
   };
 
   const applyTextToParagraphRuns = (p: Element, inputRawText: string, defaultBold?: boolean) => {
+    // Parse and strip [STYLE:...] and leading prefix tokens (BOLD::, UNDERLINE::, UNITALIC::, NOITALIC::)
+    // while keeping any mid-line BOLD:: marker intact for split-run bolding below.
+    const parsed = parseStyleTokens(inputRawText, false);
+    let rawText = parsed.text;
+    const effectiveDefaultBold = parsed.bold !== undefined ? parsed.bold : Boolean(defaultBold);
+
     // Strip redundant leading bullet glyphs when paragraph already has native Word <w:numPr> numbering/bullets
     const hasNativeNumPr = Boolean(p.getElementsByTagName('w:numPr')[0]);
-    let rawText = inputRawText;
     if (hasNativeNumPr) {
       rawText = rawText.replace(/^(BOLD::\s*)?[\s\u00a0\u2022\u2023\u2043\u2219\u25cf\u25cb\u25e6\u2756\u2013\u2014\-]+\s*/u, '$1');
     }
@@ -640,7 +838,8 @@ export async function applyAstMutationsToDocx(
         const cleanSeg = isSegBold ? seg.slice(2, -2) : seg;
         const targetRun = idx === 0 ? firstRun : (baseRunTemplate.cloneNode(true) as Element);
         if (idx > 0) p.appendChild(targetRun);
-        ensureBoldOnRun(targetRun, isSegBold || !!defaultBold);
+        ensureBoldOnRun(targetRun, isSegBold || effectiveDefaultBold);
+        applyParsedStyleOverrides(targetRun, parsed);
         setParagraphTextClearTrailing(targetRun, cleanSeg);
       });
       return;
@@ -648,10 +847,11 @@ export async function applyAstMutationsToDocx(
     if (rawText.includes('BOLD::')) {
       const boldIdx = rawText.indexOf('BOLD::');
       const prefix = rawText.substring(0, boldIdx);
-      const boldText = rawText.substring(boldIdx + 6);
+      const boldText = rawText.substring(boldIdx + 6).replace(/(?:BOLD|UNDERLINE|UNITALIC|NOITALIC)::/gi, '');
 
       if (prefix) {
-        ensureBoldOnRun(firstRun, !!defaultBold);
+        ensureBoldOnRun(firstRun, effectiveDefaultBold);
+        applyParsedStyleOverrides(firstRun, parsed);
         setParagraphTextClearTrailing(firstRun, prefix);
 
         let secondRun: Element;
@@ -662,6 +862,7 @@ export async function applyAstMutationsToDocx(
           firstRun.parentNode?.insertBefore(secondRun, firstRun.nextSibling);
         }
         ensureBoldOnRun(secondRun, true);
+        applyParsedStyleOverrides(secondRun, parsed);
         setParagraphTextClearTrailing(secondRun, boldText);
 
         for (let j = 2; j < allRuns.length; j++) {
@@ -678,8 +879,10 @@ export async function applyAstMutationsToDocx(
           if (r0Label.trim().toLowerCase() === newLabel.trim().toLowerCase()) {
             const newRest = boldText.slice(newColonIdx + 1);
             ensureBoldOnRun(firstRun, true);
+            applyParsedStyleOverrides(firstRun, parsed);
             setParagraphTextClearTrailing(firstRun, newLabel);
             ensureBoldOnRun(allRuns[1], true);
+            applyParsedStyleOverrides(allRuns[1], parsed);
             setParagraphTextClearTrailing(allRuns[1], newRest);
             for (let j = 2; j < allRuns.length; j++) {
               const laterTags = allRuns[j].getElementsByTagName('w:t');
@@ -689,6 +892,7 @@ export async function applyAstMutationsToDocx(
           }
         }
         ensureBoldOnRun(firstRun, true);
+        applyParsedStyleOverrides(firstRun, parsed);
         setParagraphTextClearTrailing(firstRun, boldText);
         for (let j = 1; j < allRuns.length; j++) {
           const laterTags = allRuns[j].getElementsByTagName('w:t');
@@ -704,9 +908,11 @@ export async function applyAstMutationsToDocx(
         const newLabel = rawText.slice(0, newColonIdx + 1);
         if (r0Label.trim().toLowerCase() === newLabel.trim().toLowerCase()) {
           const newRest = rawText.slice(newColonIdx + 1);
-          ensureBoldOnRun(firstRun, !!defaultBold);
+          ensureBoldOnRun(firstRun, effectiveDefaultBold);
+          applyParsedStyleOverrides(firstRun, parsed);
           setParagraphTextClearTrailing(firstRun, newLabel);
-          ensureBoldOnRun(allRuns[1], !!defaultBold);
+          ensureBoldOnRun(allRuns[1], effectiveDefaultBold);
+          applyParsedStyleOverrides(allRuns[1], parsed);
           setParagraphTextClearTrailing(allRuns[1], newRest);
           for (let j = 2; j < allRuns.length; j++) {
             const laterTags = allRuns[j].getElementsByTagName('w:t');
@@ -715,7 +921,8 @@ export async function applyAstMutationsToDocx(
           return;
         }
       }
-      ensureBoldOnRun(firstRun, !!defaultBold);
+      setBoldOnRun(firstRun, effectiveDefaultBold, parsed.bold === false);
+      applyParsedStyleOverrides(firstRun, parsed);
       setParagraphTextClearTrailing(firstRun, rawText);
       for (let j = 1; j < allRuns.length; j++) {
         const laterTags = allRuns[j].getElementsByTagName('w:t');
@@ -798,22 +1005,43 @@ export async function applyAstMutationsToDocx(
       });
     }
 
-    const createCleanBodyParagraph = (rawText: string, isBold: boolean, anchorEl?: Element | null): Element => {
+    const createCleanBodyParagraph = (
+      rawInput: string,
+      defaultBold: boolean,
+      anchorEl?: Element | null,
+      useBodyStyleOnly = false
+    ): Element => {
+      const parsed = parseStyleTokens(rawInput, true);
+      const rawText = parsed.text;
+      const isBold = parsed.bold !== undefined ? parsed.bold : defaultBold;
+
       const p = xmlDoc.createElementNS(W_NS, 'w:p');
       let pPr: Element;
       let rPr: Element;
 
-      const anchorPPr = preserveCustomStyle && anchorEl ? anchorEl.getElementsByTagName('w:pPr')[0] : null;
+      const anchorText = anchorEl ? getElementText(anchorEl).trim() : '';
+      const anchorIsHeadingOrTitle =
+        Boolean(anchorEl) &&
+        (useBodyStyleOnly || anchorText.endsWith(':') || isLikelyStudyTitleLine(anchorText) || isVisualFooterLine(anchorText));
+
+      const anchorPPr = preserveCustomStyle && anchorEl && !anchorIsHeadingOrTitle
+        ? anchorEl.getElementsByTagName('w:pPr')[0]
+        : null;
       const clonedPPr = anchorPPr || (preserveCustomStyle ? templateBodyPPr : null);
       if (clonedPPr) {
         pPr = clonedPPr.cloneNode(true) as Element;
-        // Strip embedded rPr inside pPr so run-level rPr controls bold cleanly
+        // Strip embedded rPr inside pPr so run-level rPr controls bold/underline/italic cleanly
         const oldPPrRPr = pPr.getElementsByTagName('w:rPr')[0];
         if (oldPPrRPr) oldPPrRPr.parentNode?.removeChild(oldPPrRPr);
-        // Strip list numbering if cloning from a heading
+        // Strip list numbering if cloning from a heading or inserting Clinical Profile
         const oldNumPr = pPr.getElementsByTagName('w:numPr')[0];
-        if (oldNumPr && anchorEl && getElementText(anchorEl).trim().endsWith(':')) {
+        if (oldNumPr && anchorIsHeadingOrTitle) {
           oldNumPr.parentNode?.removeChild(oldNumPr);
+        }
+        // Never center body/Clinical Profile paragraphs even if template body sample happened to be centered
+        if (useBodyStyleOnly) {
+          const oldJc = pPr.getElementsByTagName('w:jc')[0];
+          if (oldJc) oldJc.parentNode?.removeChild(oldJc);
         }
       } else {
         pPr = xmlDoc.createElementNS(W_NS, 'w:pPr');
@@ -825,13 +1053,13 @@ export async function applyAstMutationsToDocx(
       }
 
       const anchorRPr =
-        preserveCustomStyle && anchorEl && !getElementText(anchorEl).trim().endsWith(':')
+        preserveCustomStyle && anchorEl && !anchorIsHeadingOrTitle
           ? extractFirstRunRPr(anchorEl)
           : null;
       const clonedRPr = anchorRPr || (preserveCustomStyle ? templateBodyRPr : null);
       if (clonedRPr) {
         rPr = clonedRPr.cloneNode(true) as Element;
-        // Strip underline inherited from headings/titles
+        // Strip underline inherited from headings/titles (explicit parsed.underline can re-apply below)
         const uTags = Array.from(rPr.getElementsByTagName('w:u'));
         for (const u of uTags) u.parentNode?.removeChild(u);
       } else {
@@ -860,6 +1088,7 @@ export async function applyAstMutationsToDocx(
           const r = xmlDoc.createElementNS(W_NS, 'w:r');
           r.appendChild(rPr.cloneNode(true));
           setBoldOnRun(r, isSegBold || isBold, !(isSegBold || isBold) && preserveCustomStyle);
+          applyParsedStyleOverrides(r, parsed);
           const t = xmlDoc.createElementNS(W_NS, 'w:t');
           t.textContent = cleanSeg;
           t.setAttribute('xml:space', 'preserve');
@@ -870,6 +1099,7 @@ export async function applyAstMutationsToDocx(
         const r = xmlDoc.createElementNS(W_NS, 'w:r');
         r.appendChild(rPr.cloneNode(true));
         setBoldOnRun(r, isBold, !isBold && preserveCustomStyle);
+        applyParsedStyleOverrides(r, parsed);
         const t = xmlDoc.createElementNS(W_NS, 'w:t');
         t.textContent = rawText;
         t.setAttribute('xml:space', 'preserve');
@@ -880,52 +1110,75 @@ export async function applyAstMutationsToDocx(
       return p;
     };
 
+    // Track last inserted node per anchor so consecutive items sharing the same anchor stay in exact top-to-bottom order
+    const lastInsertedAfterAnchor = new Map<Element, Element>();
+
     for (const item of insertedFindings) {
       let rawText = '';
       let isBold = false;
       let afterNodeId: string | undefined;
+      let beforeNodeId: string | undefined;
+      let isClinicalProfile = false;
 
       if (typeof item === 'string') {
-        isBold = item.startsWith('BOLD::') || item.includes('BOLD::');
-        rawText = item.replace(/^BOLD::\s*/, '').trim();
+        const parsed = parseStyleTokens(item, true);
+        isBold = Boolean(parsed.bold);
+        rawText = item;
+        isClinicalProfile = isClinicalProfileLine(parsed.text);
       } else if (item && typeof item === 'object') {
-        rawText = (item.text || '').replace(/^BOLD::\s*/, '').trim();
-        isBold = !!(item.bold || (item.text && item.text.startsWith('BOLD::')));
+        const parsed = parseStyleTokens(item.text || '', true);
+        rawText = item.text || '';
+        isBold = Boolean(item.bold || parsed.bold);
         afterNodeId = item.after_node_id;
+        beforeNodeId = item.before_node_id;
+        isClinicalProfile = Boolean(item.isClinicalProfile || isClinicalProfileLine(parsed.text));
       }
 
-      if (!rawText) continue;
+      if (!stripStyleTokensOnly(rawText)) continue;
 
       let anchorEl: Element | null = null;
       if (afterNodeId && pMap.has(afterNodeId)) {
         anchorEl = pMap.get(afterNodeId)!;
       }
+      let beforeEl: Element | null = null;
+      if (beforeNodeId && pMap.has(beforeNodeId)) {
+        beforeEl = pMap.get(beforeNodeId)!;
+      }
 
-      const newP = createCleanBodyParagraph(rawText, isBold, anchorEl);
+      const newP = createCleanBodyParagraph(rawText, isBold, anchorEl || beforeEl, isClinicalProfile);
 
       if (anchorEl && anchorEl.parentNode) {
-        // Check if anchorEl is followed by an empty spacer paragraph in the template
-        let next = anchorEl.nextSibling;
-        while (next && next.nodeType !== 1) next = next.nextSibling;
-        const nextIsBlank = next && ((next as Element).localName === 'p' || (next as Element).nodeName === 'w:p') && !getElementText(next as Element).trim();
-
-        // Create a matching spacer paragraph
-        const spacerP = xmlDoc.createElementNS(W_NS, 'w:p');
-        const spacerPPr = xmlDoc.createElementNS(W_NS, 'w:pPr');
-        const spacerSpacing = xmlDoc.createElementNS(W_NS, 'w:spacing');
-        spacerSpacing.setAttributeNS(W_NS, 'w:after', '0');
-        spacerPPr.appendChild(spacerSpacing);
-        spacerP.appendChild(spacerPPr);
-
-        if (nextIsBlank && next) {
-          // Insert after the existing blank spacer, and append a trailing blank spacer
-          anchorEl.parentNode.insertBefore(newP, (next as Element).nextSibling);
-          anchorEl.parentNode.insertBefore(spacerP, newP.nextSibling);
+        const prevInserted = lastInsertedAfterAnchor.get(anchorEl);
+        if (prevInserted && prevInserted.parentNode) {
+          prevInserted.parentNode.insertBefore(newP, prevInserted.nextSibling);
+          lastInsertedAfterAnchor.set(anchorEl, newP);
         } else {
-          // Insert spacer before newP
-          anchorEl.parentNode.insertBefore(spacerP, anchorEl.nextSibling);
-          anchorEl.parentNode.insertBefore(newP, spacerP.nextSibling);
+          // Check if anchorEl is followed by an empty spacer paragraph in the template
+          let next = anchorEl.nextSibling;
+          while (next && next.nodeType !== 1) next = next.nextSibling;
+          const nextIsBlank = next && ((next as Element).localName === 'p' || (next as Element).nodeName === 'w:p') && !getElementText(next as Element).trim();
+
+          // Create a matching spacer paragraph
+          const spacerP = xmlDoc.createElementNS(W_NS, 'w:p');
+          const spacerPPr = xmlDoc.createElementNS(W_NS, 'w:pPr');
+          const spacerSpacing = xmlDoc.createElementNS(W_NS, 'w:spacing');
+          spacerSpacing.setAttributeNS(W_NS, 'w:after', '0');
+          spacerPPr.appendChild(spacerSpacing);
+          spacerP.appendChild(spacerPPr);
+
+          if (nextIsBlank && next) {
+            anchorEl.parentNode.insertBefore(newP, (next as Element).nextSibling);
+            anchorEl.parentNode.insertBefore(spacerP, newP.nextSibling);
+          } else {
+            anchorEl.parentNode.insertBefore(spacerP, anchorEl.nextSibling);
+            anchorEl.parentNode.insertBefore(newP, spacerP.nextSibling);
+          }
+          lastInsertedAfterAnchor.set(anchorEl, newP);
         }
+      } else if (beforeEl && beforeEl.parentNode) {
+        beforeEl.parentNode.insertBefore(newP, beforeEl);
+        const spacerP = xmlDoc.createElementNS(W_NS, 'w:p');
+        beforeEl.parentNode.insertBefore(spacerP, beforeEl);
       } else if (headerEl && headerEl.parentNode) {
         const spacerP = xmlDoc.createElementNS(W_NS, 'w:p');
         headerEl.parentNode.insertBefore(spacerP, headerEl);
@@ -1003,7 +1256,11 @@ export async function applyAstMutationsToDocx(
     }
 
     const formatBulletParagraph = (p: Element, rawBullet: string, isSingleLineNormal = false) => {
-      const cleanBullet = rawBullet.replace(/^BOLD::\s*/, '').replace(/^[\s\u00a0\u200b\u2022\u2023\u2043\u2219\u25cf\u25cb\u25e6\u2013\u2014\-\u2022\*\d\.]+/gu, '').trim();
+      const parsedBullet = parseStyleTokens(rawBullet, true);
+      const cleanBullet = parsedBullet.text
+        .replace(/\*\*([^*]+)\*\*/g, '$1')
+        .replace(/^[\s\u00a0\u200b\u2022\u2023\u2043\u2219\u25cf\u25cb\u25e6\u2013\u2014\-\*\d\.]+/gu, '')
+        .trim();
 
       let pPr = p.getElementsByTagName('w:pPr')[0];
       if (!pPr) {
@@ -1012,10 +1269,11 @@ export async function applyAstMutationsToDocx(
       }
 
       // Ensure bold on runs unless custom template slot explicitly had non-bold styling
-      const shouldBold = preserveCustomStyle ? (templateImpIsBold || rawBullet.startsWith('BOLD::')) : true;
+      const shouldBold = preserveCustomStyle ? (templateImpIsBold || Boolean(parsedBullet.bold)) : true;
       const rTags = p.getElementsByTagName('w:r');
       for (let r_i = 0; r_i < rTags.length; r_i++) {
         setBoldOnRun(rTags[r_i], shouldBold, false);
+        applyParsedStyleOverrides(rTags[r_i], parsedBullet);
       }
 
       if (masterNumPr || masterPStyle) {
@@ -1095,6 +1353,12 @@ export async function applyAstMutationsToDocx(
       return newP;
     };
 
+    const normalizeImpressionItem = (raw: string): string =>
+      stripStyleTokensOnly(raw)
+        .replace(/\*\*([^*]+)\*\*/g, '$1')
+        .replace(/^[\s\u00a0\u200b\u2022\u2023\u2043\u2219\u25cf\u25cb\u25e6\u2013\u2014\-\*\d\.]+/gu, '')
+        .trim();
+
     // Clean up old slot elements and intermediate empty spacer paragraphs after headerEl
     // STOP at visual footer lines or tables so RADIOLOGIST/disclaimer footers are NEVER wiped!
     if (headerEl && headerEl.parentNode) {
@@ -1127,7 +1391,7 @@ export async function applyAstMutationsToDocx(
       }
 
       const validImpItems = impressionItems
-        .map(raw => raw.replace(/^BOLD::\s*/, '').replace(/^[\s\u00a0\u200b\u2022\u2023\u2043\u2219\u25cf\u25cb\u25e6\u2013\u2014\-\u2022\*\d\.]+/gu, '').trim())
+        .map(normalizeImpressionItem)
         .filter(Boolean);
       const singleFlush = validImpItems.length === 1;
 
@@ -1163,7 +1427,7 @@ export async function applyAstMutationsToDocx(
         }
 
         const validImpItems = impressionItems
-          .map(raw => raw.replace(/^BOLD::\s*/, '').replace(/^[\s\u00a0\u200b\u2022\u2023\u2043\u2219\u25cf\u25cb\u25e6\u2013\u2014\-\u2022\*\d\.]+/gu, '').trim())
+          .map(normalizeImpressionItem)
           .filter(Boolean);
         const singleFlush = validImpItems.length === 1;
 
@@ -1179,39 +1443,57 @@ export async function applyAstMutationsToDocx(
     }
   }
 
-  // 2.5 Post-Mutation DOM Reconciliation (opt-in; disabled by default when preserveCustomStyle=true)
+  // 2.5 Post-Mutation DOM Reconciliation (ON by default for patient safety on custom & standard templates!)
+  // Removes any superseded, stale, or intentionally dropped baseline paragraphs (e.g. old "Sequences:" lines
+  // or "No evidence of infarct, hemorrhage, mass lesion or demyelination is seen.") absent from displayFindings,
+  // while strictly protecting greeting, real study title, visual footer, bare section headings, media/textboxes, and tables.
   if (reconcileRemovedNodes && displayFindings && displayFindings.length > 0) {
     const displayTextsNorm = new Set<string>();
     for (const df of displayFindings) {
-      const cleaned = (df || '').replace(/^BOLD::\s*/, '').trim();
+      const cleaned = stripStyleTokensOnly(df || '');
       if (!cleaned) continue;
       if (cleaned.includes('|')) continue; // table row
-      const norm = cleaned.toLowerCase().replace(/[^a-z0-9]/g, '');
+      const norm = normalizeForReconcile(cleaned);
       if (norm) displayTextsNorm.add(norm);
     }
 
     const mutatedNodeIds = new Set(mutations.map(m => m.node_id));
+    const protectedIds = new Set(options?.protectedNodeIds || []);
 
     for (const [nodeId, pEl] of pMap) {
       if (!nodeId.startsWith('node_')) continue;
-      if (nodeId === 'node_0') continue;
+      if (protectedIds.has(nodeId)) continue;
       if (mutatedNodeIds.has(nodeId)) continue;
       if (!pEl.parentNode) continue;
       if (nodeId === impressionHeaderId) continue;
       if (impressionSlotIds.includes(nodeId)) continue;
 
+      // Never delete paragraphs containing embedded drawings, logos, images, or textboxes
+      if (
+        pEl.getElementsByTagName('w:drawing').length > 0 ||
+        pEl.getElementsByTagName('w:pict').length > 0 ||
+        pEl.getElementsByTagName('a:blip').length > 0 ||
+        pEl.getElementsByTagName('w:txbxContent').length > 0
+      ) {
+        continue;
+      }
+
       const nodeText = getElementText(pEl).trim();
       if (!nodeText) continue;
 
-      const upper = nodeText.toUpperCase();
-      if (upper.startsWith('IMPRESSION') || upper.startsWith('CONCLUSION')) continue;
-      if (upper.startsWith('CLINICAL PROFILE') || upper.startsWith('*CLINICAL PROFILE')) continue;
-      if (upper.startsWith('TECHNIQUE') || upper.startsWith('SCANNING TECHNIQUE') || upper.startsWith('PROTOCOL')) continue;
-      if (upper.startsWith('SERIAL ')) continue;
-      if (nodeText.endsWith(':')) continue;
+      // Protect greeting & visual footer lines (RADIOLOGIST, disclaimer, ***)
       if (isVisualFooterLine(nodeText)) continue;
+      // Protect impression header
+      if (isImpressionHeaderText(nodeText)) continue;
+      // Protect bare section headings (TECHNIQUE:, FINDINGS:, PROTOCOL:, etc.) — value-bearing lines are NOT protected!
+      if (isBareSectionHeading(nodeText)) continue;
+      // Protect real study title when near the top of document (never let mid-body ALL-CAPS lines like "WHOLE SPINE SCREENING" sneak by)
+      const nodeNum = parseInt(nodeId.replace(/^node_/, ''), 10);
+      if (Number.isFinite(nodeNum) && nodeNum <= 3 && isLikelyStudyTitleLine(nodeText)) continue;
+      // Protect template Clinical Profile line only if the caller didn't supply a new one
+      if (isClinicalProfileLine(nodeText)) continue;
 
-      const normNodeText = nodeText.toLowerCase().replace(/[^a-z0-9]/g, '');
+      const normNodeText = normalizeForReconcile(nodeText);
       if (!normNodeText) continue;
 
       if (!displayTextsNorm.has(normNodeText)) {
@@ -1225,13 +1507,34 @@ export async function applyAstMutationsToDocx(
     }
   }
 
-  // 2.7. Fill Dictated Demographics in Body Header Tables, Mail-Merge Tags, Plain-Text Headers & Remove Drifting Contd. Tables
+  // 2.7. Fill Dictated Demographics in Body Header Tables, Mail-Merge Tags, Plain-Text Headers & Remove Duplicate/Mid-Body Header Tables
   const bodyEl = xmlDoc.getElementsByTagName('w:body')[0];
   const demographics = options?.demographics || {};
   const hasDemographics = Object.keys(demographics).length > 0;
   let hasBodyPatientHeaderTable = false;
   let removedDriftingContdTable = false;
   const contdHeaderStyle: { colorHex?: string; fontFamily?: string; borderHex?: string } = {};
+
+  // Check section XML headers early so a duplicate body patient table is stripped even when the primary header lives in word/header*.xml
+  let existingSectionHeaderHasPatientTable = false;
+  const parserPrecheck = new DOMParser();
+  for (const [name, entry] of zipEntries) {
+    if (/^word\/header\d*\.xml$/i.test(name)) {
+      try {
+        const hdrDoc = parserPrecheck.parseFromString(new TextDecoder().decode(entry.data), 'application/xml');
+        const hdrTables = Array.from(hdrDoc.getElementsByTagName('w:tbl'));
+        for (const tbl of hdrTables) {
+          const rows = getDirectChildren(tbl, 'tr');
+          const plainRows = rows.map(tr => getDirectChildren(tr, 'tc').map(tc => getElementText(tc).trim()));
+          if (isPatientHeaderTableText(plainRows)) {
+            existingSectionHeaderHasPatientTable = true;
+          }
+        }
+      } catch {
+        // ignore unparseable header
+      }
+    }
+  }
 
   const captureHeaderTableStyle = (tbl: Element) => {
     if (!contdHeaderStyle.colorHex) {
@@ -1365,7 +1668,14 @@ export async function applyAstMutationsToDocx(
   if (bodyEl) {
     const bodyTables = getDirectChildren(bodyEl, 'tbl');
     for (const tbl of bodyTables) {
-      if (preserveCustomStyle && options?.enableContinuationHeader !== false && isContdTableElement(tbl)) {
+      const rows = getDirectChildren(tbl, 'tr');
+      const plainRows = rows.map(tr => getDirectChildren(tr, 'tc').map(tc => getElementText(tc).trim()));
+      const alreadySeenPrimaryHeader = hasBodyPatientHeaderTable || existingSectionHeaderHasPatientTable;
+      const isDuplicateOrContd =
+        isContdTableElement(tbl) ||
+        (alreadySeenPrimaryHeader && isDuplicateMidBodyHeaderTable(plainRows));
+
+      if (preserveCustomStyle && options?.enableContinuationHeader !== false && isDuplicateOrContd) {
         captureHeaderTableStyle(tbl);
         tbl.parentNode?.removeChild(tbl);
         removedDriftingContdTable = true;
@@ -1483,7 +1793,6 @@ export async function applyAstMutationsToDocx(
   const serializer = new XMLSerializer();
   const parserLocal = new DOMParser();
   const updatedHeaderXmlMap = new Map<string, string>();
-  let existingSectionHeaderHasPatientTable = false;
 
   for (const [name, entry] of zipEntries) {
     if (/^word\/header\d*\.xml$/i.test(name)) {
@@ -1655,7 +1964,7 @@ export async function mergeFindingsIntoDocxWithAstEngine(
   const mergedDemographics = { ...extractedDemographics, ...(options?.demographics || {}) };
 
   const titleNode = ast.find(n => n.type === 'title');
-  const templateTitleNormalized = (titleNode?.current_text || ast[0]?.current_text || '')
+  const templateTitleNormalized = stripStyleTokensOnly(titleNode?.current_text || ast[0]?.current_text || '')
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9]/g, '');
@@ -1669,7 +1978,7 @@ export async function mergeFindingsIntoDocxWithAstEngine(
     if (trimmed.startsWith('+-') || trimmed.startsWith('|-') || trimmed.startsWith('+=')) continue;
     if (trimmed.toLowerCase().startsWith('title:')) continue;
 
-    const strippedForTitle = trimmed.replace(/^BOLD::\s*/i, '').trim();
+    const strippedForTitle = stripStyleTokensOnly(trimmed).trim();
     const normalizedF = strippedForTitle.toLowerCase().replace(/[^a-z0-9]/g, '');
 
     // Skip unchanged document Title line; if updated (e.g. "MRI [SIDE] KNEE JOINT" -> "MRI – LEFT KNEE"), mutate titleNode in place
@@ -1695,33 +2004,38 @@ export async function mergeFindingsIntoDocxWithAstEngine(
       if (strippedForTitle.includes('###')) {
         const parts = strippedForTitle.split('###').slice(1);
         for (const p of parts) {
-          const cleanP = p.replace(/^BOLD::\s*/, '').replace(/^[\s\u00a0\u200b\u2022\u2023\u2043\u2219\u25cf\u25cb\u25e6\u2013\u2014\-\u2022\*\d\.]+/gu, '').trim();
+          const cleanP = stripStyleTokensOnly(p).replace(/^[\s\u00a0\u200b\u2022\u2023\u2043\u2219\u25cf\u25cb\u25e6\u2013\u2014\-\*\d\.]+/gu, '').trim();
           if (cleanP && !isVisualFooterLine(cleanP)) impressionItems.push(cleanP);
         }
       } else {
         // Fallback: extract text after "IMPRESSION:" / "IMPRESSION" / "IMPRESSION :" / "CONCLUSION:" / "OPINION:" directly
-        const textAfter = strippedForTitle.replace(/^(IMPRESSION|CONCLUSION|OPINION)\s*:?\s*(BOLD::)?\s*/i, '').trim();
+        const textAfter = strippedForTitle.replace(/^(IMPRESSION|CONCLUSION|OPINION)\s*:?\s*/i, '').trim();
         if (textAfter && !isVisualFooterLine(textAfter)) impressionItems.push(textAfter);
       }
       continue;
     }
 
     if (isInImpression) {
-      if (isVisualFooterLine(trimmed)) {
+      if (isVisualFooterLine(strippedForTitle)) {
         isInImpression = false;
         continue;
       }
-      const cleanP = trimmed.replace(/^BOLD::\s*/, '').replace(/^[\s\u00a0\u200b\u2022\u2023\u2043\u2219\u25cf\u25cb\u25e6\u2013\u2014\-\u2022\*\d\.]+/gu, '').trim();
+      const cleanP = stripStyleTokensOnly(trimmed).replace(/^[\s\u00a0\u200b\u2022\u2023\u2043\u2219\u25cf\u25cb\u25e6\u2013\u2014\-\*\d\.]+/gu, '').trim();
       if (cleanP) impressionItems.push(cleanP);
       continue;
     }
 
     // Never duplicate greeting / RADIOLOGIST footer lines that already exist in the original DOCX
-    if (options?.preserveCustomStyle && isVisualFooterLine(trimmed)) {
+    if (options?.preserveCustomStyle && isVisualFooterLine(strippedForTitle)) {
       continue;
     }
 
     if (trimmed.includes('|')) {
+      // Safety net: skip any stray mid-body demographic header row so it never mutates clinical tables
+      const cols = trimmed.split('|').map(c => stripStyleTokensOnly(c).trim());
+      if (isDuplicateMidBodyHeaderTable([cols])) {
+        continue;
+      }
       tableRowFindings.push(trimmed);
     } else {
       paragraphFindings.push(trimmed);
@@ -1738,7 +2052,8 @@ export async function mergeFindingsIntoDocxWithAstEngine(
   // A. Process Table Row Findings against table_cell nodes
   const tableCellNodes = ast.filter(n => n.type === 'table_cell');
   for (const rowStr of tableRowFindings) {
-    const cols = rowStr.split('|').map(c => c.replace(/^BOLD::\s*/, '').trim());
+    const rowParsed = parseStyleTokens(rowStr, false);
+    const cols = rowStr.split('|').map(c => stripStyleTokensOnly(c).trim());
     if (cols.length < 2) continue;
     const rowKey = cols[0].toLowerCase().replace(/[^a-z0-9]/g, '');
     if (!rowKey) continue;
@@ -1758,7 +2073,7 @@ export async function mergeFindingsIntoDocxWithAstEngine(
               mutations.push({
                 node_id: cell.id,
                 new_text: targetVal,
-                bold: rowStr.includes('BOLD::')
+                bold: Boolean(rowParsed.bold || rowStr.includes('BOLD::'))
               });
             }
           }
@@ -1775,6 +2090,11 @@ export async function mergeFindingsIntoDocxWithAstEngine(
     n.type !== 'title' &&
     !isVisualFooterLine(n.current_text) &&
     !(n.section === 'header' && n.current_text && isLikelyStudyTitleLine(n.current_text))
+  );
+  const firstSectionHeadingNode = paragraphNodes.find(n =>
+    /^(?:TECHNIQUE|PROTOCOL|SCANNING\s+TECHNIQUE|STUDY\s+PROTOCOL|FINDINGS|OBSERVATIONS)\s*:?\s*$/i.test(
+      stripStyleTokensOnly(n.current_text)
+    )
   );
   let lastMatchedNodeId: string | undefined;
   const insertions: AstInsertion[] = [];
@@ -1809,14 +2129,16 @@ function extractMedicalKeywords(text: string): Set<string> {
 
   // Pass 1: Exact / Colon-Key / Word Overlap Matching
   for (const finding of paragraphFindings) {
-    const isBold = finding.startsWith('BOLD::') || finding.includes('BOLD::');
-    const cleanFinding = finding.replace(/^BOLD::\s*/, '').trim();
+    const parsedFinding = parseStyleTokens(finding, false);
+    const isBold = Boolean(parsedFinding.bold || finding.includes('BOLD::'));
+    const cleanFinding = stripStyleTokensOnly(finding).trim();
+    const isClinProf = isClinicalProfileLine(cleanFinding);
 
     // Avoid injecting an empty "*Clinical Profile:*" placeholder when the custom template lacks one
     if (
       options?.preserveCustomStyle &&
       !templateHasClinicalProfile &&
-      /^\*?\s*clinical\s*(?:profile|history)\s*:\s*\*?$/i.test(cleanFinding)
+      /^\*?\s*clinical\s*(?:profile|history|information)\s*:\s*\*?$/i.test(cleanFinding)
     ) {
       continue;
     }
@@ -1861,7 +2183,7 @@ function extractMedicalKeywords(text: string): Set<string> {
       if (isHeading && !isNodeHeading) continue;
 
       // 2. Exact match
-      if (cleanFinding.toLowerCase() === nText.toLowerCase()) {
+      if (normalizeForReconcile(cleanFinding) && normalizeForReconcile(cleanFinding) === normalizeForReconcile(nText)) {
         bestScore = 90.0;
         bestNodeId = node.id;
         break;
@@ -1897,15 +2219,37 @@ function extractMedicalKeywords(text: string): Set<string> {
         new_text: finding,
         bold: isBold
       });
+    } else if (isClinProf) {
+      // ALWAYS place an unmatched Clinical Profile right after the study title (or before TECHNIQUE/FINDINGS), NEVER above IMPRESSION:
+      const insertAfterId = titleNode?.id;
+      const insertBeforeId = !insertAfterId ? firstSectionHeadingNode?.id : undefined;
+      insertions.push({
+        after_node_id: insertAfterId,
+        before_node_id: insertBeforeId,
+        isClinicalProfile: true,
+        text: finding,
+        bold: isBold
+      });
+      if (!lastMatchedNodeId && insertAfterId) {
+        lastMatchedNodeId = insertAfterId;
+      }
     } else {
       // Clean incidental finding insertion at its exact sequential position in report
       insertions.push({
         after_node_id: lastMatchedNodeId,
+        before_node_id: !lastMatchedNodeId ? firstSectionHeadingNode?.id : undefined,
         text: finding,
         bold: isBold
       });
     }
   }
+
+  const protectedNodeIds = Array.from(
+    new Set([
+      ...(titleNode ? [titleNode.id] : []),
+      ...Array.from(usedNodeIds).filter(id => id.startsWith('node_')),
+    ])
+  );
 
   return applyAstMutationsToDocx(
     xmlDoc,
@@ -1921,6 +2265,7 @@ function extractMedicalKeywords(text: string): Set<string> {
     {
       ...options,
       demographics: mergedDemographics,
+      protectedNodeIds,
       ...(options?.radiologistName !== undefined
         ? { radiologistName: options.radiologistName }
         : dictatedRadiologistName
@@ -2210,6 +2555,7 @@ function renderOoxmlTableToHtml(
 }
 
 function isPatientHeaderTableText(rows: string[][]): boolean {
+  if (rows.length === 0 || rows.length > 4) return false;
   const joined = rows.flat().join(' ').toUpperCase();
   if (!joined.trim()) return false;
   let hits = 0;
