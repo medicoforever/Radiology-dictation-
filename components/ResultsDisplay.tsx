@@ -52,7 +52,7 @@ import UploadIcon from './icons/UploadIcon';
 import SparklesIcon from './icons/SparklesIcon';
 import TemplateSelectionModal from './ui/TemplateSelectionModal';
 import { getTemplateDocxBase64 } from '../services/builtInTemplates';
-import { buildCombinedTemplateBundle, mergeTemplateImages } from '../services/upcomingTemplateService';
+import { buildCombinedTemplateBundle, replaceTemplateImages } from '../services/upcomingTemplateService';
 import ImageIcon from './icons/ImageIcon';
 import { mergeAudioBlobs, triggerAudioDownload } from '../services/audioMerger';
 import { generateDocxFromMarkdown, generateDocxFromHtml, generateWordHtmlDoc, downloadFile, isTableRowFinding, parseTableRow, parseMarkdownTable, tableToPlainText, isSummaryLeadIn, formatImpressionOutput, isReportTitle as isDocxReportTitle, isAnatomicalSubheading, isPureCorrelationOrRecommendation, sanitizeHtmlForClipboard, escapeHtml, findingsToRichHtml, generateRtfDocument, findingsToStandardHtml } from '../services/docxService';
@@ -705,8 +705,43 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
   const [copiedPatientId, setCopiedPatientId] = useState<string | null>(null);
   const [exportingPatientDocxIndex, setExportingPatientDocxIndex] = useState<number | null>(null);
   const [singleMergedTemplateName, setSingleMergedTemplateName] = useState<string | null>(null);
+  const [singlePreMergeFindings, setSinglePreMergeFindings] = useState<string[] | null>(null);
+  const [preMergeByPatientKey, setPreMergeByPatientKey] = useState<Record<string, string[]>>({});
   const [docxByPatientIndex, setDocxByPatientIndex] = useState<Record<number, DocxTemplateData | null>>({});
   const undoPatientSegmentsRef = useRef<PatientReportSegment[] | null>(null);
+  const activeTemplateImageDataRef = useRef<Set<string>>(new Set());
+  const preMergeCustomDocxRef = useRef<DocxTemplateData | null>(null);
+  const undoMetaRef = useRef<{
+    snapshotFindings: string[];
+    singleMergedTemplateName: string | null;
+    singlePreMergeFindings: string[] | null;
+    preMergeByPatientKey: Record<string, string[]>;
+    docxByPatientIndex: Record<number, DocxTemplateData | null>;
+    activeTemplateImageData: Set<string>;
+    restoreCustomDocx?: DocxTemplateData | null;
+    restoreCustomImages?: Array<{ data: string; mimeType: string }> | null;
+  } | null>(null);
+  const prevScopeKeyRef = useRef<string | undefined>(storageScopeKey);
+  const prevPrimaryAudioRef = useRef<Blob | null>(Array.isArray(audioBlob) ? (audioBlob[0] || null) : audioBlob);
+
+  const clearTemplateMergeSnapshots = useCallback(() => {
+    setSingleMergedTemplateName(null);
+    setSinglePreMergeFindings(null);
+    setPreMergeByPatientKey({});
+    setDocxByPatientIndex({});
+    activeTemplateImageDataRef.current = new Set();
+    preMergeCustomDocxRef.current = null;
+    undoMetaRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    const primaryAudio = Array.isArray(audioBlob) ? (audioBlob[0] || null) : audioBlob;
+    if (prevScopeKeyRef.current !== storageScopeKey || (prevPrimaryAudioRef.current !== primaryAudio && primaryAudio !== null)) {
+      prevScopeKeyRef.current = storageScopeKey;
+      prevPrimaryAudioRef.current = primaryAudio;
+      clearTemplateMergeSnapshots();
+    }
+  }, [storageScopeKey, audioBlob, clearTemplateMergeSnapshots]);
 
   const getDocxForPatient = useCallback((index: number): DocxTemplateData | null => {
     if (Object.prototype.hasOwnProperty.call(docxByPatientIndex, index)) {
@@ -1132,9 +1167,30 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
       resolvedTargetIdx !== null &&
       resolvedTargetIdx >= 0 &&
       resolvedTargetIdx < patientSegments.length;
-    const sourceFindings = isScopedToPatient
-      ? patientSegments[resolvedTargetIdx].findings
-      : findings;
+    const targetSeg = isScopedToPatient ? patientSegments[resolvedTargetIdx] : null;
+    const patientKey = isScopedToPatient && targetSeg ? (targetSeg.id || `pt_${resolvedTargetIdx}`) : '';
+    const existingPatientRaw = isScopedToPatient ? preMergeByPatientKey[patientKey] : undefined;
+    const existingSingleRaw = !isScopedToPatient ? singlePreMergeFindings : null;
+    const isTemplateSwap = isScopedToPatient
+      ? Boolean(existingPatientRaw && existingPatientRaw.length > 0)
+      : Boolean(existingSingleRaw && existingSingleRaw.length > 0);
+    const priorTemplateName = isScopedToPatient
+      ? (targetSeg?.templateName || null)
+      : singleMergedTemplateName;
+
+    // Always merge from the saved pre-merge raw dictation when swapping templates
+    // so content from Template A never leaks into Template B.
+    const rawSnapshotToStore = isScopedToPatient
+      ? (existingPatientRaw && existingPatientRaw.length > 0 ? existingPatientRaw : [...(targetSeg?.findings || [])])
+      : (existingSingleRaw && existingSingleRaw.length > 0 ? existingSingleRaw : [...findings]);
+    const sourceFindings = rawSnapshotToStore;
+
+    // Preserve previous assets so we can roll back on error or Undo cleanly
+    const prevDocxByPatientIndex = docxByPatientIndex;
+    const prevCustomDocx = customDocx || null;
+    const prevCustomImages = customImages ? [...customImages] : [];
+    const prevActiveTemplateImageData = new Set(activeTemplateImageDataRef.current);
+    const prevPreMergeCustomDocx = preMergeCustomDocxRef.current;
 
     setIsTemplateModalOpen(false);
     setPreviewTemplateTarget(null);
@@ -1150,6 +1206,16 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
     });
     setUndoState(findings); // Save snapshot for instant undo
     undoPatientSegmentsRef.current = hasMultiplePatients ? patientSegments.map(s => ({ ...s })) : null;
+    undoMetaRef.current = {
+      snapshotFindings: findings,
+      singleMergedTemplateName,
+      singlePreMergeFindings,
+      preMergeByPatientKey: { ...preMergeByPatientKey },
+      docxByPatientIndex: { ...docxByPatientIndex },
+      activeTemplateImageData: new Set(activeTemplateImageDataRef.current),
+      restoreCustomDocx: !isScopedToPatient ? prevCustomDocx : undefined,
+      restoreCustomImages: !isScopedToPatient ? prevCustomImages : undefined,
+    };
 
     const templates = Array.isArray(template) ? template : [template];
     const bundle = await buildCombinedTemplateBundle(templates);
@@ -1160,7 +1226,15 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
         : templateName
     );
 
-    const combinedImgs = mergeTemplateImages(customImages, bundle.images);
+    const { combinedImages: combinedImgs, nextTemplateImageData, removedCount: removedPrevTemplateImgs } =
+      replaceTemplateImages(customImages, activeTemplateImageDataRef.current, bundle.images);
+    const shouldSyncSingleImages =
+      !isScopedToPatient && onCustomImagesChange && (bundle.images.length > 0 || removedPrevTemplateImgs > 0);
+    const mergeReferenceImages = isScopedToPatient ? bundle.images : combinedImgs;
+
+    if (!isScopedToPatient && !existingSingleRaw) {
+      preMergeCustomDocxRef.current = prevCustomDocx;
+    }
 
     if (isScopedToPatient) {
       setDocxByPatientIndex(prev => ({
@@ -1170,7 +1244,8 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
     } else if (onCustomDocxChange) {
       onCustomDocxChange(bundle.docxData);
     }
-    if (!isScopedToPatient && onCustomImagesChange && bundle.images.length > 0) {
+    if (shouldSyncSingleImages) {
+      activeTemplateImageDataRef.current = nextTemplateImageData;
       onCustomImagesChange(combinedImgs);
     }
     setShowRtfEditor(true);
@@ -1184,7 +1259,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
         bundle.promptText,
         bundle.docxData,
         undefined,
-        combinedImgs,
+        mergeReferenceImages,
         {
           onRoutingUpdate: setMergeRoutingState,
           onFlexProgress: setMergeFlexProgress,
@@ -1200,6 +1275,12 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
         onAutoSyncModel?.(merged.winningModel, selectedModel);
       }
       if (isScopedToPatient) {
+        if (!existingPatientRaw) {
+          setPreMergeByPatientKey(prev => ({
+            ...prev,
+            [patientKey]: rawSnapshotToStore,
+          }));
+        }
         const updatedSegments = patientSegments.map((seg, idx) =>
           idx === resolvedTargetIdx
             ? { ...seg, findings: merged, templateName }
@@ -1207,14 +1288,39 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
         );
         onAllFindingsUpdate(joinMultiPatientFindings(updatedSegments), updatedSegments);
         setEditingPatientIndex(resolvedTargetIdx);
-        showNotification(`Merged ${patientSegments[resolvedTargetIdx].label} with ${templateName} — separate HTML, DOCX & RTF ready!`);
+        showNotification(
+          isTemplateSwap
+            ? `Switched ${patientSegments[resolvedTargetIdx].label} from ${priorTemplateName || 'previous template'} to ${templateName} using original dictation!`
+            : `Merged ${patientSegments[resolvedTargetIdx].label} with ${templateName} — separate HTML, DOCX & RTF ready!`
+        );
       } else {
+        if (!existingSingleRaw) {
+          setSinglePreMergeFindings(rawSnapshotToStore);
+        }
         setSingleMergedTemplateName(templateName);
         onAllFindingsUpdate(merged);
-        showNotification(`Merged with ${templateName} — HTML, DOCX & RTF ready!`);
+        showNotification(
+          isTemplateSwap
+            ? `Switched from ${priorTemplateName || 'previous template'} to ${templateName} using original dictation!`
+            : `Merged with ${templateName} — HTML, DOCX & RTF ready!`
+        );
       }
       setShowRtfEditor(true);
     } catch (err) {
+      // Roll back active template .docx & images so the previous report stays intact
+      if (isScopedToPatient) {
+        setDocxByPatientIndex(prevDocxByPatientIndex);
+      } else {
+        if (!existingSingleRaw) {
+          preMergeCustomDocxRef.current = prevPreMergeCustomDocx;
+        }
+        onCustomDocxChange?.(prevCustomDocx);
+        if (shouldSyncSingleImages) {
+          activeTemplateImageDataRef.current = prevActiveTemplateImageData;
+          onCustomImagesChange(prevCustomImages);
+        }
+      }
+      undoMetaRef.current = null;
       console.error("Failed to merge dictated findings with template:", err);
       showNotification(`Merge failed: ${err instanceof Error ? err.message : 'Unknown error'}`);
     } finally {
@@ -1224,6 +1330,84 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
       setMergingTemplateName(null);
       setMergeRoutingState(null);
     }
+  };
+
+  const handleRevertTemplateMerge = (explicitPatientIdx?: number | null) => {
+    const isScopedToPatient =
+      hasMultiplePatients &&
+      explicitPatientIdx !== undefined &&
+      explicitPatientIdx !== null &&
+      explicitPatientIdx >= 0 &&
+      explicitPatientIdx < patientSegments.length;
+
+    if (isScopedToPatient) {
+      const seg = patientSegments[explicitPatientIdx];
+      const patientKey = seg.id || `pt_${explicitPatientIdx}`;
+      const rawSnapshot = preMergeByPatientKey[patientKey];
+      if (!rawSnapshot || rawSnapshot.length === 0) return;
+
+      setUndoState(findings);
+      undoPatientSegmentsRef.current = patientSegments.map(s => ({ ...s }));
+      undoMetaRef.current = {
+        snapshotFindings: findings,
+        singleMergedTemplateName,
+        singlePreMergeFindings,
+        preMergeByPatientKey: { ...preMergeByPatientKey },
+        docxByPatientIndex: { ...docxByPatientIndex },
+        activeTemplateImageData: new Set(activeTemplateImageDataRef.current),
+      };
+
+      const nextDocxMap = { ...docxByPatientIndex };
+      delete nextDocxMap[explicitPatientIdx];
+      setDocxByPatientIndex(nextDocxMap);
+
+      const nextPreMerge = { ...preMergeByPatientKey };
+      delete nextPreMerge[patientKey];
+      setPreMergeByPatientKey(nextPreMerge);
+
+      const updatedSegments = patientSegments.map((s, idx) =>
+        idx === explicitPatientIdx
+          ? { ...s, findings: [...rawSnapshot], templateName: undefined }
+          : s
+      );
+      onAllFindingsUpdate(joinMultiPatientFindings(updatedSegments), updatedSegments);
+      showNotification(`Reverted ${seg.label} to original dictation!`);
+      return;
+    }
+
+    if (!singlePreMergeFindings || singlePreMergeFindings.length === 0) return;
+    const prevCustomDocx = customDocx || null;
+    const prevCustomImages = customImages ? [...customImages] : [];
+    const { combinedImages: userOnlyImages, removedCount } = replaceTemplateImages(
+      customImages,
+      activeTemplateImageDataRef.current,
+      []
+    );
+
+    setUndoState(findings);
+    undoPatientSegmentsRef.current = null;
+    undoMetaRef.current = {
+      snapshotFindings: findings,
+      singleMergedTemplateName,
+      singlePreMergeFindings,
+      preMergeByPatientKey: { ...preMergeByPatientKey },
+      docxByPatientIndex: { ...docxByPatientIndex },
+      activeTemplateImageData: new Set(activeTemplateImageDataRef.current),
+      restoreCustomDocx: prevCustomDocx,
+      restoreCustomImages: prevCustomImages,
+    };
+
+    const restored = [...singlePreMergeFindings];
+    setSinglePreMergeFindings(null);
+    setSingleMergedTemplateName(null);
+    onCustomDocxChange?.(preMergeCustomDocxRef.current);
+    preMergeCustomDocxRef.current = null;
+    if (onCustomImagesChange && removedCount > 0) {
+      activeTemplateImageDataRef.current = new Set();
+      onCustomImagesChange(userOnlyImages);
+    }
+    onAllFindingsUpdate(restored);
+    showNotification('Reverted to original dictation!');
   };
 
   // State for Edit Mode
@@ -2201,6 +2385,9 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
 
       // Process with Gemini continuation in background (App.tsx:handleContinueDictation handles pre-filtering once)
       setUndoState(findings);
+      undoMetaRef.current = null;
+      setSinglePreMergeFindings(null);
+      setPreMergeByPatientKey({});
       await onContinueDictation(
         newRecordedBlob,
         merged,
@@ -2933,11 +3120,30 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
       if (deleteUndoIntervalRef.current) clearInterval(deleteUndoIntervalRef.current);
       setDeleteUndoCountdown(0);
       setDeleteUndoToastVisible(false);
+      const meta = undoMetaRef.current && undoMetaRef.current.snapshotFindings === undoState
+        ? undoMetaRef.current
+        : null;
+      if (meta) {
+        setSingleMergedTemplateName(meta.singleMergedTemplateName);
+        setSinglePreMergeFindings(meta.singlePreMergeFindings);
+        setPreMergeByPatientKey(meta.preMergeByPatientKey);
+        setDocxByPatientIndex(meta.docxByPatientIndex);
+        activeTemplateImageDataRef.current = new Set(meta.activeTemplateImageData);
+        if (meta.restoreCustomDocx !== undefined) {
+          onCustomDocxChange?.(meta.restoreCustomDocx);
+        }
+        if (meta.restoreCustomImages !== undefined) {
+          onCustomImagesChange?.(meta.restoreCustomImages);
+        }
+        if (!meta.singlePreMergeFindings) {
+          preMergeCustomDocxRef.current = null;
+        }
+      }
+      undoMetaRef.current = null;
       if (undoPatientSegmentsRef.current) {
         onAllFindingsUpdate(undoState, undoPatientSegmentsRef.current);
         undoPatientSegmentsRef.current = null;
       } else {
-        setSingleMergedTemplateName(null);
         onAllFindingsUpdate(undoState);
       }
       setUndoState(null); // Can only undo once.
@@ -3148,33 +3354,67 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                 )}
               </button>
 
-              <button
-                type="button"
-                onClick={() => {
-                  if (hasMultiplePatients && activePatientTabIndex === null) {
-                    showNotification('Pick a patient tab (e.g. Patient 1 / Patient 2) or click Merge Template on a patient card below.');
-                    return;
-                  }
-                  setMergeTargetPatientIndex(hasMultiplePatients ? activePatientTabIndex : null);
-                  setPreviewTemplateTarget(null);
-                  setIsTemplateModalOpen(true);
-                }}
-                disabled={isMergingTemplate}
-                className="flex items-center justify-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-2.5 sm:py-2 px-3.5 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:ring-opacity-50 transition-colors w-full sm:w-auto flex-shrink-0 disabled:opacity-50 shadow-xs min-h-[42px] sm:min-h-0 touch-manipulation"
-                title="Select a normal report template and merge with the current dictation findings"
-              >
-                <SparklesIcon className="w-3.5 h-3.5 text-yellow-300" />
-                <span>
-                  {hasMultiplePatients && activePatientTabIndex !== null && patientSegments[activePatientTabIndex]
-                    ? `Merge ${patientSegments[activePatientTabIndex].label}`
-                    : 'Merge with Template'}
-                </span>
-              </button>
+              {(() => {
+                const activePt = hasMultiplePatients && activePatientTabIndex !== null ? patientSegments[activePatientTabIndex] : null;
+                const isAlreadyMerged = activePt ? Boolean(activePt.templateName) : Boolean(!hasMultiplePatients && singleMergedTemplateName);
+                const canRevert = activePt
+                  ? Boolean(activePt.templateName && preMergeByPatientKey[activePt.id || `pt_${activePatientTabIndex}`])
+                  : Boolean(!hasMultiplePatients && singlePreMergeFindings);
+                return (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (hasMultiplePatients && activePatientTabIndex === null) {
+                          showNotification('Pick a patient tab (e.g. Patient 1 / Patient 2) or click Merge Template on a patient card below.');
+                          return;
+                        }
+                        setMergeTargetPatientIndex(hasMultiplePatients ? activePatientTabIndex : null);
+                        setPreviewTemplateTarget(null);
+                        setIsTemplateModalOpen(true);
+                      }}
+                      disabled={isMergingTemplate}
+                      className={`flex items-center justify-center gap-1.5 text-white font-bold py-2.5 sm:py-2 px-3.5 rounded-lg focus:outline-none focus:ring-2 focus:ring-opacity-50 transition-colors w-full sm:w-auto flex-shrink-0 disabled:opacity-50 shadow-xs min-h-[42px] sm:min-h-0 touch-manipulation ${
+                        isAlreadyMerged
+                          ? 'bg-amber-600 hover:bg-amber-700 focus:ring-amber-500'
+                          : 'bg-emerald-600 hover:bg-emerald-700 focus:ring-emerald-500'
+                      }`}
+                      title={
+                        isAlreadyMerged
+                          ? 'Re-merge your original dictation with a different template (zero carryover from the previous template)'
+                          : 'Select a normal report template and merge with the current dictation findings'
+                      }
+                    >
+                      <SparklesIcon className="w-3.5 h-3.5 text-yellow-300" />
+                      <span>
+                        {activePt
+                          ? `${activePt.templateName ? 'Change' : 'Merge'} ${activePt.label}`
+                          : isAlreadyMerged
+                            ? 'Change Template'
+                            : 'Merge with Template'}
+                      </span>
+                    </button>
+                    {canRevert && (
+                      <button
+                        type="button"
+                        onClick={() => handleRevertTemplateMerge(activePt ? activePatientTabIndex : null)}
+                        disabled={isMergingTemplate}
+                        className="flex items-center justify-center gap-1 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-600 font-semibold py-2.5 sm:py-2 px-3 rounded-lg transition-colors w-full sm:w-auto flex-shrink-0 disabled:opacity-50 min-h-[40px] sm:min-h-0 touch-manipulation text-xs"
+                        title="Restore original dictation before template merge"
+                      >
+                        ↺ Revert Raw
+                      </button>
+                    )}
+                  </>
+                );
+              })()}
 
               <button
                 onClick={() => {
                   setExpertNotes(null);
                   setUndoState(findings);
+                  undoMetaRef.current = null;
+                  clearTemplateMergeSnapshots();
                   onReprocess(extraFiles.length > 0 ? extraFiles : undefined);
                   setExtraFiles([]);
                 }}
@@ -3664,6 +3904,17 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                       <SparklesIcon className="w-3.5 h-3.5 text-yellow-200" />
                       {seg.templateName ? 'Change Template' : 'Merge Template'}
                     </button>
+                    {seg.templateName && preMergeByPatientKey[seg.id || `pt_${idx}`] && (
+                      <button
+                        type="button"
+                        onClick={() => handleRevertTemplateMerge(idx)}
+                        disabled={isMergingTemplate}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-xs font-semibold bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-600 cursor-pointer disabled:opacity-50"
+                        title={`Restore ${seg.label} to original dictation before template merge`}
+                      >
+                        ↺ Revert
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => handleCopyPatientReport(seg)}
