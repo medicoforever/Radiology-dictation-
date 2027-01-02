@@ -1470,7 +1470,7 @@ const CustomPromptInput: React.FC<{
                           How to Add Custom Templates (Single or Bulk ZIP)
                         </h5>
                         <p className="text-[11px] sm:text-[10px] text-slate-600 dark:text-slate-300 mt-0.5 leading-relaxed">
-                          Pick the simplest option — single Word uploads work immediately, and bulk ZIPs can optionally include shared &amp; per-template AI rules.
+                          Pick the simplest option — single Word uploads work immediately (preserving embedded signatures), and bulk ZIPs can optionally include shared AI rules, per-template rules, and your radiologist name + signature image.
                         </p>
                       </div>
                       <button
@@ -1490,7 +1490,7 @@ const CustomPromptInput: React.FC<{
                           <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">Default</span>
                         </div>
                         <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                          Use <strong>+ New Template</strong> to add one Word file. All colors, tables &amp; fonts stay intact automatically.
+                          Use <strong>+ New Template</strong> to add one Word file. Colors, tables, fonts &amp; embedded signature/name stay intact automatically.
                         </p>
                       </div>
 
@@ -1500,7 +1500,7 @@ const CustomPromptInput: React.FC<{
                           <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded-full bg-blue-100 dark:bg-blue-900/50 text-blue-700 dark:text-blue-300">Fast</span>
                         </div>
                         <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                          Zip your clean normal <code>.docx</code> files together (any folder layout). Skills are optional.
+                          Zip your clean normal <code>.docx</code> files together (any folder layout). Skills &amp; signature assets are optional.
                         </p>
                       </div>
 
@@ -1510,7 +1510,7 @@ const CustomPromptInput: React.FC<{
                           <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded-full bg-indigo-600 text-white">Best</span>
                         </div>
                         <p className="text-[10px] text-indigo-800/90 dark:text-indigo-200/90 leading-relaxed">
-                          Include one <code>global_skill.txt</code> (shared rules) + <code>skills/*_skill.txt</code> only for unique/complex templates.
+                          Include <code>global_skill.txt</code> + optional <code>signature.png</code> / doctor name + <code>skills/*_skill.txt</code> only for unique templates.
                         </p>
                       </div>
                     </div>
@@ -1519,7 +1519,8 @@ const CustomPromptInput: React.FC<{
                       <div className="text-slate-400 mb-1 font-sans text-[9px] font-bold uppercase tracking-wider">Optional Smart ZIP Layout</div>
                       <pre className="m-0 whitespace-pre">{`my_scan_center_pack.zip
 ├── global_skill.txt                (optional — center-wide style & rules)
-├── pack_manifest.json              (optional — {"packName": "My Center"})
+├── signature.png                   (optional — cropped sign, ~1.4–1.6 in wide)
+├── pack_manifest.json              (optional — packName, radiologistName, signatureFile)
 ├── templates/CT/001_CT_BRAIN.docx  (original clean .docx files)
 └── skills/001_CT_BRAIN_skill.txt   (optional — unique rules/tables only)`}</pre>
                     </div>
@@ -1547,7 +1548,7 @@ const CustomPromptInput: React.FC<{
                         </button>
                       </div>
                       <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                        <strong>Don&apos;t want to organize files manually?</strong> Copy the prompt above, attach your raw Word reports to Gemini, ChatGPT, or Claude, and ask it to build the <code>.zip</code>. Verify no patient names remain before importing.
+                        <strong>Don&apos;t want to organize files manually?</strong> Copy the prompt above, attach your raw Word reports (+ optional <strong>signature image</strong> &amp; desired <strong>radiologist name</strong>) to Gemini, ChatGPT, or Claude, and ask it to build the <code>.zip</code>. Verify no patient names remain before importing.
                       </p>
                       {showFullAiPrompt && (
                         <textarea
@@ -1726,6 +1727,31 @@ const CustomPromptInput: React.FC<{
                               ? ` • ${activeSource.withSkillsCount} template skills`
                               : ' • no per-template skills'}
                           </p>
+                          {(inspectedPack.signatureFileName || inspectedPack.radiologistName) && (
+                            <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                              <span
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-200 border border-emerald-200/80 dark:border-emerald-700/70 max-w-full"
+                                title={[
+                                  inspectedPack.radiologistName ? `Radiologist: ${inspectedPack.radiologistName}` : '',
+                                  inspectedPack.signatureFileName ? `Signature file: ${inspectedPack.signatureFileName}` : '',
+                                ].filter(Boolean).join(' • ')}
+                              >
+                                <span aria-hidden="true">✍️</span>
+                                <span className="truncate">
+                                  {inspectedPack.signatureFileName && inspectedPack.radiologistName
+                                    ? 'Signature & Name included'
+                                    : inspectedPack.signatureFileName
+                                      ? `Signature included (${inspectedPack.signatureFileName})`
+                                      : 'Radiologist name included'}
+                                </span>
+                              </span>
+                              {inspectedPack.radiologistName && (
+                                <span className="text-[10px] font-semibold text-indigo-800 dark:text-indigo-200 truncate max-w-[220px] sm:max-w-[320px]">
+                                  {inspectedPack.radiologistName}
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </div>
                         {!isImportingPack && (
                           <button

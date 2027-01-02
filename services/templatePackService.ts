@@ -28,6 +28,9 @@ export interface InspectedTemplatePack {
   globalSkillPrompt?: string;
   globalSkillFileName?: string;
   packManifestName?: string;
+  hasSignature?: boolean;
+  signatureFileName?: string;
+  radiologistName?: string;
   /** Internal parsed entries reused on import without re-reading the file */
   _zipEntries?: Map<string, ZipEntry>;
   _skillByNum?: Map<string, string>;
@@ -51,12 +54,12 @@ export type ModalityCode = 'CT' | 'MRI' | 'DX' | 'US' | 'PROC' | 'CUSTOM';
  * Copy-paste prompt any user can give to Gemini, ChatGPT, or Claude alongside their raw
  * radiology Word templates to produce a clean, privacy-scrubbed, ready-to-import .zip pack.
  */
-export const AI_PACK_BUILDER_PROMPT = `You are a radiology template pack engineer. Convert the raw Word report files I attach into ONE clean, ready-to-import .zip pack for my radiology dictation app.
+export const AI_PACK_BUILDER_PROMPT = `You are a radiology template pack engineer. Convert the raw Word report files I attach (plus my optional signature image such as signature.png / sign.jpg and desired reporting radiologist name, if provided) into ONE clean, ready-to-import .zip pack for my radiology dictation app.
 
 CRITICAL RULES:
 1. PRIVACY & NORMALIZATION (every .docx):
-   - Preserve the ORIGINAL Word .docx file formatting (exact fonts, font sizes, red/blue/black colors, margins, logos/images, bordered header table, and footer line).
-   - Blank ONLY the patient demographic VALUES inside the top header table (Name, Age/Sex, Ref By, Date, ID-No) — keep the labels, borders, fonts, and colors intact. Also check inside textboxes (<w:txbxContent>).
+   - Preserve the ORIGINAL Word .docx file formatting (exact fonts, font sizes, red/blue/black colors, margins, logos/images, bordered header table, and footer layout).
+   - Blank ONLY the patient demographic VALUES inside the top header table (Name, Age/Sex, Ref By, Date, ID-No) — keep the labels, borders, fonts, and colors intact. Also check inside textboxes (<w:txbxContent>) and Word headers/footers.
    - Keep zero real patient names, phones, emails, dates, or old doctor names anywhere.
    - Remove abnormal findings from the normal baseline template body & IMPRESSION — move any removed abnormal phrasing into that template's per-template *_skill.txt instead.
    - Replace laterality placeholders with [SIDE] and measurement blanks with [___] (never produce "[SIDE] x").
@@ -65,8 +68,8 @@ CRITICAL RULES:
 2. TWO-TIER OPTIONAL SKILLS (ZERO BLOAT — DO NOT REPEAT SHARED RULES IN EVERY FILE):
    - Create ONE root file: \`global_skill.txt\` containing ONLY rules shared across my whole scan center:
      • Exact modality style matrix (e.g., CT = red #FF0000 titles/IMPRESSION & blue #0000FF normal impression; MRI = black; X-Ray = red; USG = colonless IMPRESSION)
-     • Greeting line (e.g., "Thanks for your reference.") & footer line style (or my preferred signature if I ask)
-     • House phrasing/spelling preferences, IMPRESSION style (non-verb, bulleted vs flush), and limited-protocol rules (e.g., DWI-only prunes unperformed sequences)
+     • Greeting line (e.g., "Thanks for your reference.") & footer/signature rules — explicitly keep the baked-in bottom signature image + reporting radiologist name untouched and NEVER emit or duplicate a generic "RADIOLOGIST" line (only override if a different doctor is explicitly dictated)
+     • House phrasing/spelling preferences, IMPRESSION style (non-verb, bulleted vs flush), and limited-protocol rules (e.g., DWI-only prunes unperformed sequences and contradicted "no infarct" lines)
      • Zero-fabrication demographics rule (fill only dictated header values; leave undictated fields blank)
    - Create \`skills/<NNN>_<template_name>_skill.txt\` ONLY for templates that actually have UNIQUE rules:
      • Moved abnormal phrasing / grading criteria from that source report
@@ -74,15 +77,24 @@ CRITICAL RULES:
      • Any template-specific pitfalls, exceptions, or typos to handle cleanly
      (Skip creating an empty/boilerplate *_skill.txt for simple normal templates!)
 
-3. PACK LAYOUT (inside ONE .zip):
+3. OPTIONAL SIGNATURE IMAGE & RADIOLOGIST NAME:
+   - If I attach a signature image (e.g., \`signature.png\` or \`sign.jpg\`) and/or specify my desired reporting radiologist name:
+     • Cleanly crop the signature to a tight white or transparent stamp (dark crisp ink, no borders/shadows), save a root copy as \`signature.png\`, and size it ~1.4–1.6 in wide (proportional height).
+     • Embed it immediately ABOVE the reporting radiologist name/credentials line at the bottom of EVERY \`.docx\`, with \`<w:keepNext/>\` on the signature image paragraph so Word never splits the signature from the name across a page break.
+     • Replace any old doctor names, credentials, or literal \`RADIOLOGIST\` placeholders at the bottom so ONLY my desired radiologist name + signature appear.
+     • Record \`radiologistName\` and \`signatureFile\` in \`pack_manifest.json\`.
+   - If I do NOT provide a signature image or radiologist name, remove any old doctor names and leave a clean \`RADIOLOGIST\` footer placeholder.
+
+4. PACK LAYOUT (inside ONE .zip):
    - \`global_skill.txt\` (optional — shared center rules)
-   - \`pack_manifest.json\` (optional): {"packName": "<My Scan Center>", "globalSkillFile": "global_skill.txt"}
+   - \`signature.png\` (optional — clean cropped signature image)
+   - \`pack_manifest.json\` (optional): {"packName": "<My Scan Center>", "globalSkillFile": "global_skill.txt", "radiologistName": "DR. <FULL NAME>, <QUALIFICATIONS>", "signatureFile": "signature.png"}
    - \`templates/<MODALITY>/<NNN>_<NAME>.docx\` (CT, MRI, DX, US, PROC)
    - \`skills/<NNN>_<NAME>_skill.txt\` (optional — only where unique rules exist)
 
-4. Verify before returning:
-   - Every .docx opens cleanly as a valid ZIP/XML with zero leftover patient PII and zero abnormal leaks.
-   - Output the final downloadable .zip plus a short index summary (total count per modality, which templates have unique skills, and any missing templates or quirks found).`;
+5. Verify before returning:
+   - Every .docx opens cleanly as a valid ZIP/XML with zero leftover patient PII, zero leftover old doctor names, zero abnormal leaks, and (if provided) the signature image properly linked right above the radiologist name with \`<w:keepNext/>\`.
+   - Output the final downloadable .zip plus a short index summary (total count per modality, which templates have unique skills, signature/name status, and any missing templates or quirks found).`;
 
 function isGlobalSkillPath(cleanPath: string): boolean {
   const lower = cleanPath.toLowerCase();
@@ -94,6 +106,13 @@ function isGlobalSkillPath(cleanPath: string): boolean {
 function isPackManifestJsonPath(cleanPath: string): boolean {
   const base = (cleanPath.split('/').pop() || '').toLowerCase();
   return base === 'pack_manifest.json' || base === 'manifest.json';
+}
+
+function isSignatureAssetPath(cleanPath: string): boolean {
+  const parts = cleanPath.split('/').filter(Boolean);
+  if (parts.length === 0 || parts.length > 2) return false;
+  const base = parts[parts.length - 1];
+  return /^(?:signature|sign)\.(?:png|jpe?g)$/i.test(base);
 }
 
 function uint8ToBase64(bytes: Uint8Array): string {
@@ -293,6 +312,7 @@ export async function inspectTemplatePack(file: File): Promise<InspectedTemplate
       totalSkillTxtCount: withSkills,
       globalSkillPrompt: jsonGlobalSkill,
       globalSkillFileName: jsonGlobalSkill ? file.name : undefined,
+      hasSignature: false,
       _jsonTemplates: templates,
     };
   }
@@ -313,6 +333,15 @@ export async function inspectTemplatePack(file: File): Promise<InspectedTemplate
   let packManifestName: string | undefined;
   let manifestGlobalSkillText: string | undefined;
   let manifestGlobalSkillFile: string | undefined;
+  let manifestRadiologistName: string | undefined;
+  let manifestSignatureFile: string | undefined;
+  let manifestDepth = Infinity;
+  let detectedSignatureFileName: string | undefined;
+  let detectedSignatureDepth = Infinity;
+  let detectedSignatureIsPreferred = false;
+
+  const normalizeManifestRelPath = (p: string): string =>
+    p.replace(/\\/g, '/').replace(/^\.\//, '').trim().toLowerCase();
 
   for (const [rawPath, entry] of entries.entries()) {
     const cleanPath = rawPath.replace(/\\/g, '/');
@@ -321,6 +350,19 @@ export async function inspectTemplatePack(file: File): Promise<InspectedTemplate
 
     if (lowerPath.endsWith('.docx')) {
       docxPaths.push(cleanPath);
+    } else if (isSignatureAssetPath(cleanPath)) {
+      const parts = cleanPath.split('/').filter(Boolean);
+      const depth = parts.length - 1;
+      const shortFile = parts[parts.length - 1] || cleanPath;
+      const isPreferred = /^signature\./i.test(shortFile);
+      if (
+        depth < detectedSignatureDepth ||
+        (depth === detectedSignatureDepth && isPreferred && !detectedSignatureIsPreferred)
+      ) {
+        detectedSignatureFileName = shortFile;
+        detectedSignatureDepth = depth;
+        detectedSignatureIsPreferred = isPreferred;
+      }
     } else if (isGlobalSkillPath(cleanPath)) {
       const globalText = decoder.decode(entry.data).trim();
       if (!globalText) continue;
@@ -335,19 +377,34 @@ export async function inspectTemplatePack(file: File): Promise<InspectedTemplate
       const shortFile = cleanPath.split('/').pop() || cleanPath;
       globalSkillByPrefix.set(prefix, { text: globalText, fileName: shortFile });
     } else if (isPackManifestJsonPath(cleanPath)) {
-      try {
-        const manifest = JSON.parse(decoder.decode(entry.data)) as Record<string, unknown>;
-        if (typeof manifest.packName === 'string' && manifest.packName.trim()) {
-          packManifestName = manifest.packName.trim();
+      const depth = cleanPath.split('/').filter(Boolean).length - 1;
+      if (depth < manifestDepth) {
+        try {
+          const manifest = JSON.parse(decoder.decode(entry.data)) as Record<string, unknown>;
+          manifestDepth = depth;
+          packManifestName =
+            typeof manifest.packName === 'string' && manifest.packName.trim()
+              ? manifest.packName.trim()
+              : undefined;
+          manifestGlobalSkillText =
+            typeof manifest.globalSkill === 'string' && manifest.globalSkill.trim()
+              ? manifest.globalSkill.trim()
+              : undefined;
+          manifestGlobalSkillFile =
+            typeof manifest.globalSkillFile === 'string' && manifest.globalSkillFile.trim()
+              ? manifest.globalSkillFile.trim()
+              : undefined;
+          manifestRadiologistName =
+            typeof manifest.radiologistName === 'string' && manifest.radiologistName.trim()
+              ? manifest.radiologistName.trim()
+              : undefined;
+          manifestSignatureFile =
+            typeof manifest.signatureFile === 'string' && manifest.signatureFile.trim()
+              ? manifest.signatureFile.trim()
+              : undefined;
+        } catch {
+          // Ignore malformed manifest
         }
-        if (typeof manifest.globalSkill === 'string' && manifest.globalSkill.trim()) {
-          manifestGlobalSkillText = manifest.globalSkill.trim();
-        }
-        if (typeof manifest.globalSkillFile === 'string' && manifest.globalSkillFile.trim()) {
-          manifestGlobalSkillFile = manifest.globalSkillFile.trim();
-        }
-      } catch {
-        // Ignore malformed manifest
       }
     } else if (lowerPath.endsWith('.json')) {
       jsonPaths.push(cleanPath);
@@ -367,9 +424,10 @@ export async function inspectTemplatePack(file: File): Promise<InspectedTemplate
 
   // If manifest referenced a specific globalSkillFile path and we haven't captured it yet, load it
   if (!manifestGlobalSkillText && manifestGlobalSkillFile) {
-    const targetLower = manifestGlobalSkillFile.replace(/\\/g, '/').toLowerCase();
+    const targetLower = normalizeManifestRelPath(manifestGlobalSkillFile);
     for (const [rawPath, entry] of entries.entries()) {
       const cleanPath = rawPath.replace(/\\/g, '/');
+      if (isIgnoredZipPath(cleanPath)) continue;
       if (cleanPath.toLowerCase() === targetLower || cleanPath.toLowerCase().endsWith(`/${targetLower}`)) {
         const text = decoder.decode(entry.data).trim();
         if (text) {
@@ -380,6 +438,23 @@ export async function inspectTemplatePack(file: File): Promise<InspectedTemplate
     }
   } else if (manifestGlobalSkillText && !globalSkillByPrefix.has('')) {
     globalSkillByPrefix.set('', { text: manifestGlobalSkillText, fileName: 'pack_manifest.json' });
+  }
+
+  // Resolve signatureFile from pack_manifest.json first, falling back to any root/wrapper signature image
+  let resolvedSignatureFileName: string | undefined;
+  if (manifestSignatureFile) {
+    const targetLower = normalizeManifestRelPath(manifestSignatureFile);
+    for (const rawPath of entries.keys()) {
+      const cleanPath = rawPath.replace(/\\/g, '/');
+      if (isIgnoredZipPath(cleanPath)) continue;
+      if (cleanPath.toLowerCase() === targetLower || cleanPath.toLowerCase().endsWith(`/${targetLower}`)) {
+        resolvedSignatureFileName = cleanPath.split('/').pop() || cleanPath;
+        break;
+      }
+    }
+  }
+  if (!resolvedSignatureFileName && detectedSignatureFileName) {
+    resolvedSignatureFileName = detectedSignatureFileName;
   }
 
   const resolveGlobalSkillForPrefix = (folderPrefix: string): { text: string; fileName: string } | undefined => {
@@ -499,6 +574,9 @@ export async function inspectTemplatePack(file: File): Promise<InspectedTemplate
     globalSkillPrompt: defaultGlobal?.text,
     globalSkillFileName: defaultGlobal?.fileName,
     packManifestName,
+    hasSignature: Boolean(resolvedSignatureFileName),
+    signatureFileName: resolvedSignatureFileName,
+    radiologistName: manifestRadiologistName,
     _zipEntries: entries,
     _skillByNum: skillByNum,
     _skillByStem: skillByStem,
@@ -728,8 +806,10 @@ export async function exportCustomTemplatesAsZip(): Promise<{ blob: Blob; count:
       [
         'RADDOC Custom Template Pack Format',
         '==================================',
-        '- global_skill.txt (optional): Shared rules applied to every template in this pack.',
-        '- templates/<MODALITY>/<NNN>_<NAME>.docx: Original style-preserved Word templates.',
+        '- global_skill.txt (optional): Shared rules applied to every template in this pack (including keeping baked-in bottom signature images + radiologist names intact and never duplicating RADIOLOGIST).',
+        '- signature.png (optional): Clean cropped signature image (or signature.jpg / sign.png / sign.jpg), sized ~1.4–1.6 in wide and placed immediately above the radiologist name with <w:keepNext/> in each .docx.',
+        '- pack_manifest.json (optional): Supports "packName", "globalSkillFile", "radiologistName", and "signatureFile".',
+        '- templates/<MODALITY>/<NNN>_<NAME>.docx: Original style-preserved Word templates (embedded signature images are preserved byte-for-byte on import).',
         '- skills/<NNN>_<NAME>_skill.txt (optional): Template-specific abnormal phrasing / table rules.',
         '- raddoc_custom_templates.json: Lossless backup manifest for fast 1-click re-import.',
       ].join('\n')
