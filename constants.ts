@@ -746,6 +746,7 @@ export interface ReportTemplate {
   fileName?: string;
   docxBase64?: string;
   skillPrompt?: string;
+  globalSkillPrompt?: string;
 }
 
 export const REPORT_TEMPLATES: ReportTemplate[] = ALL_RADNITO_TEMPLATES;

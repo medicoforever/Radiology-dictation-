@@ -835,6 +835,7 @@ export async function executeAutonomousPlan(
           fileName: t.docxFile?.name || `${t.name}.docx`,
           docxBase64: t.docxFile?.data,
           skillPrompt: t.skillPrompt,
+          globalSkillPrompt: t.globalSkillPrompt,
           content: t.text || (t.lines ? t.lines.join('\n') : '')
         }));
     } catch (e) {

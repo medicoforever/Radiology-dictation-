@@ -92,10 +92,22 @@ export const setUpcomingTemplate = async (template: ReportTemplate | ReportTempl
       }
     }
 
+    const uniqueGlobalSkills: string[] = [];
+    for (const t of template) {
+      const g = typeof t.globalSkillPrompt === 'string' ? t.globalSkillPrompt.trim() : '';
+      if (g && !uniqueGlobalSkills.includes(g)) uniqueGlobalSkills.push(g);
+    }
     const skillNotes = template
       .map(t => (typeof t.skillPrompt === 'string' && t.skillPrompt.trim() ? `[TEMPLATE INSTRUCTIONS FOR "${t.name}"]: ${t.skillPrompt.trim()}` : ''))
       .filter(Boolean);
-    const combinedSkill = skillNotes.join('\n\n') || undefined;
+    const combinedSkillParts: string[] = [];
+    if (uniqueGlobalSkills.length > 0) {
+      combinedSkillParts.push(`=== GLOBAL PACK SKILL RULES ===\n${uniqueGlobalSkills.join('\n\n')}`);
+    }
+    if (skillNotes.length > 0) {
+      combinedSkillParts.push(skillNotes.join('\n\n'));
+    }
+    const combinedSkill = combinedSkillParts.join('\n\n') || undefined;
 
     const docxData: DocxTemplateData = {
       name: `${combinedName}.docx`,
@@ -156,7 +168,12 @@ export const setUpcomingTemplate = async (template: ReportTemplate | ReportTempl
 
   const extractedText = template.lines ? template.lines.join('\n') : (template.docxFile?.extractedText || template.text || template.content || '');
   const tagToken = normalizeTemplateTagId({ ...template, id: cleanId });
-  const singleSkill = typeof template.skillPrompt === 'string' && template.skillPrompt.trim() ? template.skillPrompt.trim() : undefined;
+  const singleGlobal = typeof template.globalSkillPrompt === 'string' && template.globalSkillPrompt.trim() ? template.globalSkillPrompt.trim() : undefined;
+  const rawSingleSkill = typeof template.skillPrompt === 'string' && template.skillPrompt.trim() ? template.skillPrompt.trim() : undefined;
+  const singleSkill =
+    singleGlobal && rawSingleSkill && singleGlobal !== rawSingleSkill
+      ? `=== GLOBAL PACK SKILL RULES ===\n${singleGlobal}\n\n=== TEMPLATE-SPECIFIC SKILL RULES ===\n${rawSingleSkill}`
+      : (rawSingleSkill || singleGlobal);
   const docxData: DocxTemplateData = {
     name: template.fileName || template.docxFile?.name || `${template.name}.docx`,
     data: docx || '',
@@ -384,6 +401,7 @@ export async function buildCombinedTemplateBundle(
   const names: string[] = [];
   const allLines: string[] = [];
   const sectionBlocks: string[] = [];
+  const globalSkills: string[] = [];
   const skillNotes: string[] = [];
   const combinedImages: Array<{ data: string; mimeType: string }> = [];
   const seenImageData = new Set<string>();
@@ -406,6 +424,10 @@ export async function buildCombinedTemplateBundle(
         : blockText
     );
 
+    if (typeof t.globalSkillPrompt === 'string' && t.globalSkillPrompt.trim()) {
+      const g = t.globalSkillPrompt.trim();
+      if (!globalSkills.includes(g)) globalSkills.push(g);
+    }
     if (typeof t.skillPrompt === 'string' && t.skillPrompt.trim()) {
       skillNotes.push(
         items.length > 1
@@ -445,7 +467,20 @@ export async function buildCombinedTemplateBundle(
   const combinedId = tagIds.join(',');
   const combinedName = names.join(' + ');
   const combinedExtractedText = sectionBlocks.filter(Boolean).join('\n\n').trim();
-  const combinedSkillPrompt = skillNotes.join('\n\n').trim();
+  const skillParts: string[] = [];
+  if (globalSkills.length > 0 && skillNotes.length > 0) {
+    if (globalSkills.length === 1 && skillNotes.length === 1 && globalSkills[0] === skillNotes[0]) {
+      skillParts.push(globalSkills[0]);
+    } else {
+      skillParts.push(`=== GLOBAL PACK SKILL RULES ===\n${globalSkills.join('\n\n')}`);
+      skillParts.push(`=== TEMPLATE-SPECIFIC SKILL RULES ===\n${skillNotes.join('\n\n')}`);
+    }
+  } else if (globalSkills.length > 0) {
+    skillParts.push(`=== GLOBAL PACK SKILL RULES ===\n${globalSkills.join('\n\n')}`);
+  } else if (skillNotes.length > 0) {
+    skillParts.push(skillNotes.join('\n\n'));
+  }
+  const combinedSkillPrompt = skillParts.join('\n\n').trim();
   const skillSuffix = combinedSkillPrompt ? `\n\n${combinedSkillPrompt}` : '';
 
   const promptText =

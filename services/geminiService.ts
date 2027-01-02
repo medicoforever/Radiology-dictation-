@@ -3284,6 +3284,7 @@ export type TemplateMergeInput =
       content?: string;
       lines?: string[];
       skillPrompt?: string;
+      globalSkillPrompt?: string;
       id?: string;
       fileName?: string;
       docxBase64?: string;
@@ -3358,12 +3359,18 @@ STRICT ORIGINAL-TEMPLATE FIDELITY & SURGICAL EDITING RULES:
       `BASELINE COMBINED TEMPLATES FOR "${templateName}":\n"""\n${templateContent}\n"""`
     );
 
-    const anyTemplateSkill = templates.some(t => Boolean(t.skillPrompt && t.skillPrompt.trim()));
+    const anyTemplateSkill = templates.some(t => Boolean((t.skillPrompt && t.skillPrompt.trim()) || (t.globalSkillPrompt && t.globalSkillPrompt.trim())));
     const fallbackMultiSkill = !anyTemplateSkill && customDocxSkill ? customDocxSkill : '';
+    const uniqueGlobalSkills: string[] = [];
+    for (const t of templates) {
+      const g = (t.globalSkillPrompt || '').trim();
+      if (g && !uniqueGlobalSkills.includes(g)) uniqueGlobalSkills.push(g);
+    }
 
     templateContextPrompt = `
 ================================================================================
 ACTIVE COMBINED RADIOLOGY REPORT TEMPLATES (${templates.length} TEMPLATES COMBINED):
+${uniqueGlobalSkills.length > 0 ? `=== GLOBAL PACK SKILL RULES (APPLY TO ALL TEMPLATES IN THIS PACK) ===\n${uniqueGlobalSkills.join('\n\n')}\n` : ''}
 ${templates.map((t, idx) => {
   const content = t.lines && t.lines.length > 0 ? t.lines.join('\n') : (t.content || '');
   return `--------------------------------------------------------------------------------
@@ -3399,7 +3406,12 @@ CRITICAL MULTI-TEMPLATE COMBINATION & MERGE DIRECTIVES:
       : (singleT.lines && singleT.lines.length > 0
         ? singleT.lines.join('\n')
         : (singleT.content || ''));
-    const skillPrompt = singleT.skillPrompt || customDocxSkill || '';
+    const rawGlobal = (singleT.globalSkillPrompt || '').trim();
+    const rawSpecific = (singleT.skillPrompt || '').trim();
+    const skillPrompt =
+      rawGlobal && rawSpecific && rawGlobal !== rawSpecific
+        ? `=== GLOBAL PACK SKILL RULES ===\n${rawGlobal}\n\n=== TEMPLATE-SPECIFIC SKILL RULES ===\n${rawSpecific}`
+        : (rawSpecific || rawGlobal || customDocxSkill || '');
 
     templateBasePrompt = activeBaseTemplatePrompt.replace(
       '[INSERT_TEMPLATE_HERE]',
@@ -5421,6 +5433,7 @@ function userTemplateToReportTemplate(tpl: UserTemplate): ReportTemplate {
     fileName: tpl.docxFile?.name,
     docxBase64: tpl.docxFile?.data,
     skillPrompt: tpl.skillPrompt,
+    globalSkillPrompt: tpl.globalSkillPrompt,
   };
 }
 
