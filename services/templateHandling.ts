@@ -73,6 +73,272 @@ export function stripTemplateTagsFromCustomInstructions(prompt?: string): string
   return cleanedLines.join('\n').trim();
 }
 
+const CLINICAL_TABLE_GUARD_REGEX =
+  /\b(?:ovary|ovaries|follicle|endometrial|podfluid|kidney|renal|coronary|artery|arteries|aorta|tavi|ventricle|ventricular|volume|diameter|remarks|impression|lesion|nodule|cyst|calculus|thickness|measurement|normal|right\s+side|left\s+side)\b/i;
+
+const STYLE_TAG_REGEX = /\[STYLE:([^\]]+)\]/gi;
+
+/**
+ * Detects greeting lines commonly embedded in custom scan-center templates
+ * (e.g., "Thanks for your reference.", "Thank you for your kind referral.").
+ */
+export function isGreetingTemplateLine(line: string): boolean {
+  const clean = (line || '')
+    .replace(/^(?:(?:BOLD|UNDERLINE|UNITALIC|NOITALIC)::\s*)+/i, '')
+    .replace(STYLE_TAG_REGEX, '')
+    .replace(/^[*_\s]+|[*_\s]+$/g, '')
+    .trim();
+  if (!clean || clean.length > 90) return false;
+  return /^thank(?:s|\s+you)\s+for\s+(?:your\s+)?(?:kind\s+)?refer/i.test(clean);
+}
+
+/**
+ * Detects a pipe-delimited patient-demographics header table row
+ * (e.g. "| NAME |  | AGE/SEX |  | |" or "NAME | AGE/SEX | 58Y / F" or "| REF.BY |  | DATE |  |").
+ * Guards against clinical measurement tables (follicular study, kidneys, TAVI, etc.).
+ */
+export function isPatientHeaderTableRow(line: string): boolean {
+  const clean = (line || '')
+    .replace(/^(?:(?:BOLD|UNDERLINE|UNITALIC|NOITALIC)::\s*)+/i, '')
+    .replace(STYLE_TAG_REGEX, '')
+    .trim();
+  if (!clean || clean.length > 200 || !clean.includes('|')) return false;
+  if (CLINICAL_TABLE_GUARD_REGEX.test(clean)) return false;
+
+  const cells = clean
+    .split('|')
+    .map(c => c.replace(/[*_:\s]+/g, ' ').trim())
+    .filter(Boolean);
+  if (cells.length === 0) return false;
+
+  const joined = clean.toUpperCase();
+  const hasName = /\b(?:NAME|PATIENT\s*NAME|PT\.?\s*NAME)\b/.test(joined);
+  const hasAgeSex = /\b(?:AGE\s*\/?\s*SEX|AGE|SEX|GENDER)\b/.test(joined);
+  const hasRef = /\b(?:REF\.?\s*BY|REFERRED\s*BY)\b/.test(joined);
+  const hasDate = /\bDATE\b/.test(joined);
+  const hasId = /\b(?:ID[\s\-]*NO\.?|UHID|MRN|REG\.?\s*NO\.?)\b/.test(joined);
+
+  if (hasName && (hasAgeSex || hasRef || hasDate || hasId)) return true;
+  if (hasRef && hasDate) return true;
+  return false;
+}
+
+/**
+ * Strips duplicate/mid-body continuation patient-header table rows (e.g. page-2
+ * "| NAME |  | AGE/SEX |  | |" right above "IMPRESSION:") and duplicate greeting
+ * lines from extracted baseline .docx template text while leaving the top-of-document
+ * header table and all clinical measurement tables intact.
+ */
+export function stripDuplicatePatientHeaderTablesFromTemplateText(text: string): string {
+  if (!text || !text.trim()) return text || '';
+  const lines = text.split(/\r?\n/);
+  const out: string[] = [];
+  let sawBodyContent = false;
+  let sawGreeting = false;
+  let prevWasBlank = false;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      if (!prevWasBlank && out.length > 0) {
+        out.push('');
+      }
+      prevWasBlank = true;
+      continue;
+    }
+
+    if (isGreetingTemplateLine(trimmed)) {
+      if (sawGreeting) {
+        continue;
+      }
+      sawGreeting = true;
+      out.push(rawLine);
+      prevWasBlank = false;
+      continue;
+    }
+
+    if (isPatientHeaderTableRow(trimmed)) {
+      if (sawBodyContent) {
+        // Mid-body / page-2 continuation row (e.g. right above IMPRESSION:) — drop it.
+        continue;
+      }
+      out.push(rawLine);
+      prevWasBlank = false;
+      continue;
+    }
+
+    // Any non-header, non-empty line means we have moved past the top demographics header table.
+    const isSingleFieldHeaderPipeRow =
+      trimmed.includes('|') &&
+      trimmed.length <= 160 &&
+      !CLINICAL_TABLE_GUARD_REGEX.test(trimmed) &&
+      /\b(?:NAME|PATIENT\s*NAME|PT\.?\s*NAME|AGE\s*\/?\s*SEX|AGE|SEX|GENDER|REF\.?\s*BY|REFERRED\s*BY|DATE|ID[\s\-]*NO\.?|UHID|MRN|REG\.?\s*NO\.?)\b/i.test(
+        trimmed
+      );
+    if (!isSingleFieldHeaderPipeRow) {
+      sawBodyContent = true;
+    }
+    out.push(rawLine);
+    prevWasBlank = false;
+  }
+
+  while (out.length > 0 && !out[out.length - 1].trim()) {
+    out.pop();
+  }
+  return out.join('\n');
+}
+
+/**
+ * Converts accidental `[STYLE:bold,underline,unitalic]` tags cleanly into
+ * `BOLD::` / `UNDERLINE::` / `UNITALIC::` prefixes and strips any remaining
+ * `[STYLE:...]` tokens so literal `[STYLE:...]` text never reaches the UI or Word.
+ */
+export function convertStyleTokensToPrefixes(line: string): string {
+  if (!line || typeof line !== 'string') return line;
+  if (!/\[STYLE:/i.test(line)) return line;
+
+  let wantBold = false;
+  let wantUnderline = false;
+  let wantUnitalic = false;
+
+  let working = line.replace(STYLE_TAG_REGEX, (_match, rawTags: string) => {
+    const parts = String(rawTags || '')
+      .toLowerCase()
+      .split(/[,\s;|]+/)
+      .map(s => s.trim())
+      .filter(Boolean);
+    for (const part of parts) {
+      if (part === 'bold' || part === 'b' || part === 'strong') wantBold = true;
+      else if (part === 'underline' || part === 'underlined' || part === 'u') wantUnderline = true;
+      else if (part === 'unitalic' || part === 'un-italic' || part === 'noitalic' || part === 'notitalic' || part === 'normal') {
+        wantUnitalic = true;
+      }
+    }
+    return '';
+  });
+
+  // Collect any existing prefixes so we don't duplicate them
+  const prefixMatch = working.match(/^((?:(?:BOLD|UNDERLINE|UNITALIC|NOITALIC)::\s*)+)/i);
+  let hasBold = false;
+  let hasUnderline = false;
+  let hasUnitalic = false;
+  if (prefixMatch) {
+    const existing = prefixMatch[1].toUpperCase();
+    if (existing.includes('BOLD::')) hasBold = true;
+    if (existing.includes('UNDERLINE::')) hasUnderline = true;
+    if (existing.includes('UNITALIC::') || existing.includes('NOITALIC::')) hasUnitalic = true;
+    working = working.slice(prefixMatch[0].length);
+  }
+
+  const prefixes: string[] = [];
+  if (wantBold || hasBold) prefixes.push('BOLD::');
+  if (wantUnderline || hasUnderline) prefixes.push('UNDERLINE::');
+  if (wantUnitalic || hasUnitalic) prefixes.push('UNITALIC::');
+
+  const cleanedBody = working.replace(/^\s+/, '');
+  return prefixes.join('') + cleanedBody;
+}
+
+/**
+ * Lightweight post-AI normalizer for merged custom-template findings:
+ * 1. Converts any accidental `[STYLE:...]` tags to `BOLD::`/`UNDERLINE::`/`UNITALIC::`
+ *    (and strips unknown `[STYLE:...]` tags so they never render literally).
+ * 2. Deduplicates greeting lines (e.g. "Thanks for your reference.") per patient block.
+ * 3. Strips any mid-body/trailing patient-header continuation rows (`NAME | AGE/SEX | ...`)
+ *    above `IMPRESSION:` (including when grouped inside `###`-joined table strings), while
+ *    preserving top-of-report dictated demographics (`NAME: ...`, `AGE/SEX: ...`) and clinical tables.
+ */
+export function normalizeTemplateMergedFindings(findings: string[]): string[] {
+  if (!Array.isArray(findings) || findings.length === 0) return findings || [];
+
+  const out: string[] = [];
+  let sawGreeting = false;
+  let sawBodyContent = false;
+
+  for (const rawLine of findings) {
+    if (typeof rawLine !== 'string') continue;
+    let line = rawLine.trim();
+    if (!line) continue;
+
+    // Reset per-patient state on explicit multi-patient separator lines
+    if (parsePatientSeparatorLine(line).isSeparator) {
+      sawGreeting = false;
+      sawBodyContent = false;
+      out.push(convertStyleTokensToPrefixes(line));
+      continue;
+    }
+
+    // 1. Convert any [STYLE:...] tags (both leading and embedded inside ###-joined parts)
+    if (/\[STYLE:/i.test(line)) {
+      if (line.includes('###')) {
+        const isImpression = /^(?:BOLD::\s*)?IMPRESSION:/i.test(line);
+        if (isImpression) {
+          line = line
+            .split('###')
+            .map((part, idx) => (idx === 0 ? convertStyleTokensToPrefixes(part) : part.replace(STYLE_TAG_REGEX, '').trim()))
+            .join('###');
+        } else {
+          line = line
+            .split('###')
+            .map(part => convertStyleTokensToPrefixes(part))
+            .join('###');
+        }
+      } else {
+        line = convertStyleTokensToPrefixes(line);
+      }
+    }
+
+    // 2. Deduplicate greeting lines ("Thanks for your reference.")
+    if (isGreetingTemplateLine(line)) {
+      if (sawGreeting) continue;
+      sawGreeting = true;
+      out.push(line);
+      continue;
+    }
+
+    // 3. Strip mid-body / trailing patient header table rows (single line or inside ### table group)
+    const isImpression = /^(?:(?:BOLD|UNDERLINE|UNITALIC|NOITALIC)::\s*)*IMPRESSION:/i.test(line);
+    if (!isImpression && line.includes('|')) {
+      if (line.includes('###')) {
+        const rows = line.split('###').map(r => r.trim()).filter(Boolean);
+        const hasHeaderRow = sawBodyContent && rows.some(r => isPatientHeaderTableRow(r));
+        if (hasHeaderRow) {
+          const isSingleDemoRow = (r: string) =>
+            r.length <= 160 &&
+            r.includes('|') &&
+            !CLINICAL_TABLE_GUARD_REGEX.test(r) &&
+            /\b(?:NAME|PATIENT\s*NAME|PT\.?\s*NAME|AGE\s*\/?\s*SEX|AGE|SEX|GENDER|REF\.?\s*BY|REFERRED\s*BY|DATE|ID[\s\-]*NO\.?|UHID|MRN|REG\.?\s*NO\.?)\b/i.test(r);
+          const keptRows = rows.filter(r => !isPatientHeaderTableRow(r) && !isSingleDemoRow(r));
+          if (keptRows.length === 0) continue;
+          line = keptRows.join('###');
+        }
+      } else if (sawBodyContent && isPatientHeaderTableRow(line)) {
+        continue;
+      }
+    }
+
+    // Top-of-report simple dictated key-value demographic lines do not mark "body started"
+    const isTopDemographicKV =
+      /^(?:(?:BOLD|UNDERLINE|UNITALIC|NOITALIC)::\s*)*(?:NAME|PATIENT\s*NAME|AGE\s*\/?\s*SEX|AGE|SEX|REF\.?\s*BY|REFERRED\s*BY|DATE|ID[\s\-]*NO\.?|UHID|MRN|REG\.?\s*NO\.?)\s*:/i.test(
+        line
+      );
+    const isSingleFieldTopPipeRow =
+      line.includes('|') &&
+      line.length <= 160 &&
+      !CLINICAL_TABLE_GUARD_REGEX.test(line) &&
+      /\b(?:NAME|PATIENT\s*NAME|PT\.?\s*NAME|AGE\s*\/?\s*SEX|AGE|SEX|GENDER|REF\.?\s*BY|REFERRED\s*BY|DATE|ID[\s\-]*NO\.?|UHID|MRN|REG\.?\s*NO\.?)\b/i.test(
+        line
+      );
+    if (!isTopDemographicKV && !isPatientHeaderTableRow(line) && !isSingleFieldTopPipeRow) {
+      sawBodyContent = true;
+    }
+
+    out.push(line);
+  }
+
+  return out;
+}
+
 export interface PatientReportSegment {
   id: string;
   label: string;
@@ -195,7 +461,8 @@ export function detectAndExtractTemplate(
   customImages?: Array<{ data: string; mimeType: string }> | null,
   customDocx?: CustomDocxInput
 ): DetectedTemplateInfo {
-  const docxText = ((customDocx?.text || customDocx?.extractedText || '')).trim();
+  const rawDocxText = ((customDocx?.text || customDocx?.extractedText || '')).trim();
+  const docxText = stripDuplicatePatientHeaderTablesFromTemplateText(rawDocxText).trim();
   const docxHtml = customDocx?.html || customDocx?.extractedHtml;
   const effectiveTemplateTagSource = [customDocx?.templatePrompt, customPrompt].filter(Boolean).join('\n').trim();
   const pureUserInstructions = stripTemplateTagsFromCustomInstructions(customPrompt);

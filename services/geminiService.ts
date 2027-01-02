@@ -83,12 +83,15 @@ import {
   DetectedTemplateInfo,
   PatientReportSegment,
   canonicalizeTemplateIdToken,
+  convertStyleTokensToPrefixes,
   detectAndExtractTemplate,
   extractSpokenTemplateDirective,
   findBuiltinTemplate,
   findBuiltinTemplates,
   joinMultiPatientFindings,
+  normalizeTemplateMergedFindings,
   splitMultiPatientFindings,
+  stripDuplicatePatientHeaderTablesFromTemplateText,
   stripTemplateTagsFromCustomInstructions,
 } from "./templateHandling";
 
@@ -387,7 +390,7 @@ export function sanitizeReportFindings(findings: string[]): string[] {
   for (let idx = 0; idx < findings.length; idx++) {
     const raw = findings[idx];
     if (typeof raw !== 'string') continue;
-    const trimmed = raw.trim();
+    const trimmed = convertStyleTokensToPrefixes(raw.trim());
     if (!trimmed) continue;
 
     // Check if line 0 has "Clinical profile:" glued to the scan title
@@ -421,9 +424,12 @@ export function sanitizeReportFindings(findings: string[]): string[] {
       }
     }
 
-    // Clean and normalize Clinical Profile at any index
-    if (/^\*?\s*Clinical\s*(Profile|History):/i.test(trimmed)) {
-      let inner = trimmed.replace(/^BOLD::/i, '').trim();
+    // Clean and normalize Clinical Profile at any index (preserving any converted style prefixes)
+    const profilePrefixMatch = trimmed.match(/^((?:(?:BOLD|UNDERLINE|UNITALIC|NOITALIC)::\s*)*)(.*)$/i);
+    const stylePrefix = (profilePrefixMatch?.[1] || '').replace(/\s+/g, '');
+    const bodyWithoutPrefix = (profilePrefixMatch?.[2] || trimmed).trim();
+    if (/^\*?\s*Clinical\s*(Profile|History):/i.test(bodyWithoutPrefix)) {
+      let inner = bodyWithoutPrefix;
       inner = inner.replace(/^[*_\s]+/, '');
       inner = inner.replace(/[*_\s]+$/, '');
       inner = inner.replace(/\.\*+$/, '.');
@@ -434,7 +440,7 @@ export function sanitizeReportFindings(findings: string[]): string[] {
       inner = inner.replace(/^Clinical Profile:\s*\*+/i, 'Clinical Profile: ');
       inner = inner.replace(/[*_\s]+$/, '').trim();
 
-      result.push(inner);
+      result.push(`${stylePrefix}${inner}`);
       continue;
     }
 
@@ -3104,23 +3110,50 @@ export const processAudio = async (
 export function applySpokenHeadingModifications(findings: string[], directives?: string): string[] {
   if (!findings || findings.length === 0) return findings;
 
-  const allDirectivesText = [directives || '', ...findings].join(' ');
+  const stripStyleMarkersForMatch = (s: string) =>
+    (s || '')
+      .replace(/(?:BOLD|UNDERLINE|UNITALIC|NOITALIC)::/gi, ' ')
+      .replace(/\[STYLE:[^\]]+\]/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const allDirectivesText = [
+    stripStyleMarkersForMatch(directives || ''),
+    ...findings.map(stripStyleMarkersForMatch),
+  ].join(' ');
 
   // 1. Detect Clinical Profile spoken styling directives (e.g. "keep clinical profile sentence underlined bold and unitalic")
+  // CRITICAL: Only inspect explicit user directives or command-like sentences mentioning "clinical profile"
+  // alongside a style modifier — NEVER match "BOLD::" prefixes from unrelated abnormal findings!
   let profileBold = false;
   let profileUnderline = false;
   let profileUnitalic = false;
   let hasProfileStyleDirective = false;
+  let matchedProfileCommandPhrase: string | null = null;
 
-  const profDirectiveMatch = allDirectivesText.match(/(?:keep\s+)?(?:clinical\s*profile\s*(?:sentence\s*)?)?(?:to\s+be\s+)?(?:underlined|underline|bold|bolded|unitalic|un-italic|not\s+italic|non-italic|no\s+italic|italic)(?:[\s,]+(?:and\s+)?(?:underlined|underline|bold|bolded|unitalic|un-italic|not\s+italic|non-italic|no\s+italic|italic))*(?:\s*like\s+that)?/i);
-  if (profDirectiveMatch && /clinical\s*profile/i.test(allDirectivesText) && /(?:underlined|underline|bold|bolded|unitalic|not italic|non-italic)/i.test(profDirectiveMatch[0])) {
-    const dStr = profDirectiveMatch[0].toLowerCase();
-    if (dStr.includes('bold')) profileBold = true;
-    if (dStr.includes('underline') || dStr.includes('underlined')) profileUnderline = true;
-    if (dStr.includes('unitalic') || dStr.includes('un-italic') || dStr.includes('not italic') || dStr.includes('non-italic') || dStr.includes('no italic')) {
-      profileUnitalic = true;
+  const explicitProfileCommandRegex =
+    /(?:(?:please\s+)?(?:keep|make|set|format)\s+(?:the\s+)?clinical\s*profile(?:\s+sentence)?\s*(?:to\s+be|as|in)?\s+|clinical\s*profile(?:\s+sentence)?\s+(?:to\s+be|should\s+be|must\s+be)\s+)((?:(?:and|,|\s)*(?:underlined|underline|bold|bolded|unitalic|un-italic|not\s+italic|non-italic|no\s+italic|italic))+)(?:\s*like\s+that)?/i;
+
+  const profileDirectiveSources = [
+    stripStyleMarkersForMatch(directives || ''),
+    ...findings
+      .map(stripStyleMarkersForMatch)
+      .filter(f => /\bclinical\s*profile\b/i.test(f) && /\b(?:keep|make|set|format|should\s+be|must\s+be|to\s+be)\b/i.test(f)),
+  ].filter(Boolean);
+
+  for (const src of profileDirectiveSources) {
+    const m = src.match(explicitProfileCommandRegex);
+    if (m && m[1] && /(?:underlined|underline|bold|bolded|unitalic|un-italic|not\s+italic|non-italic|no\s+italic)/i.test(m[1])) {
+      const dStr = m[1].toLowerCase();
+      if (/\bbold(?:ed)?\b/.test(dStr)) profileBold = true;
+      if (/\bunderlined?\b/.test(dStr)) profileUnderline = true;
+      if (/\b(?:unitalic|un-italic|not\s+italic|non-italic|no\s+italic)\b/.test(dStr)) {
+        profileUnitalic = true;
+      }
+      hasProfileStyleDirective = profileBold || profileUnderline || profileUnitalic;
+      matchedProfileCommandPhrase = m[0];
+      break;
     }
-    hasProfileStyleDirective = true;
   }
 
   // 2. Detect Spoken Impression "without bullet" directives
@@ -3181,19 +3214,29 @@ export function applySpokenHeadingModifications(findings: string[], directives?:
     }
   }
 
-  // Apply Clinical Profile styling tag if commanded
+  // Always normalize any accidental [STYLE:...] tags emitted by the AI
+  modified = modified.map(line => convertStyleTokensToPrefixes(line));
+
+  // Apply Clinical Profile styling prefix if explicitly commanded (NEVER emit [STYLE:...])
   if (hasProfileStyleDirective) {
+    const escapedPhrase = matchedProfileCommandPhrase
+      ? matchedProfileCommandPhrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      : '';
+    const cmdPhraseRegex = escapedPhrase ? new RegExp(escapedPhrase, 'gi') : null;
     modified = modified.map(line => {
-      const clean = line.replace(/^BOLD::/i, '').replace(/^UNDERLINE::/i, '').replace(/^UNITALIC::/i, '').replace(/\[STYLE:[^\]]+\]/i, '').trim();
+      const clean = line
+        .replace(/^(?:(?:BOLD|UNDERLINE|UNITALIC|NOITALIC)::\s*)+/i, '')
+        .replace(/\[STYLE:[^\]]+\]/gi, '')
+        .trim();
       if (/^clinical\s*(?:profile|history):/i.test(clean.replace(/^[*_\s]+/, ''))) {
-        const tags: string[] = [];
-        if (profileBold) tags.push('bold');
-        if (profileUnderline) tags.push('underline');
-        if (profileUnitalic) tags.push('unitalic');
-        const prefix = tags.length > 0 ? `[STYLE:${tags.join(',')}]` : '';
-        // Clean out any spoken directive phrase from the profile text
-        const cleanedText = clean.replace(/(?:keep\s+)?(?:clinical\s*profile\s*(?:sentence\s*)?)?(?:to\s+be\s+)?(?:underlined|underline|bold|bolded|unitalic|un-italic|not\s+italic|non-italic|no\s+italic|italic)(?:[\s,]+(?:and\s+)?(?:underlined|underline|bold|bolded|unitalic|un-italic|not\s+italic|non-italic|no\s+italic|italic))*(?:\s*like\s+that)?/gi, '').trim();
-        return `${prefix}${cleanedText}`;
+        const prefixes: string[] = [];
+        if (profileBold) prefixes.push('BOLD::');
+        if (profileUnderline) prefixes.push('UNDERLINE::');
+        if (profileUnitalic) prefixes.push('UNITALIC::');
+        const cleanedText = cmdPhraseRegex
+          ? clean.replace(cmdPhraseRegex, '').replace(/\s{2,}/g, ' ').replace(/:\s*[.,;]+/, ': ').trim()
+          : clean;
+        return `${prefixes.join('')}${cleanedText}`;
       }
       return line;
     });
@@ -3274,7 +3317,8 @@ export const mergeDictatedFindingsWithTemplate = async (
   const templates: TemplateMergeInput[] = Array.isArray(template) ? template : [template];
   const templateName = templates.map(t => t.name).join(' + ');
 
-  const docxText = ((customDocx?.text || customDocx?.extractedText || '')).trim();
+  const rawDocxText = ((customDocx?.text || customDocx?.extractedText || '')).trim();
+  const docxText = stripDuplicatePatientHeaderTablesFromTemplateText(rawDocxText).trim();
   const customDocxSkill = (customDocx?.skillPrompt || '').trim();
   const isStrictCustomDocx = Boolean(customDocx?.isUserCustomTemplate);
 
@@ -3283,12 +3327,12 @@ export const mergeDictatedFindingsWithTemplate = async (
 STRICT ORIGINAL-TEMPLATE FIDELITY & SURGICAL EDITING RULES:
 1. DICTATED DEMOGRAPHICS (ZERO FABRICATION): If the doctor dictates patient demographics (Name, Age/Sex, Ref By, Date, ID-No), emit ONLY the dictated fields at the very top as simple key-value lines (e.g. "NAME: Karthik", "AGE/SEX: 32Y / M", "REF BY: Dr. Arun", "DATE: 01/01/2027", "ID-NO: 12345"). NEVER invent, guess, or include undictated demographics.
 2. STUDY TITLE & SIDEDNESS: Update the study title (e.g. "MRI [SIDE] KNEE JOINT" -> "MRI – LEFT KNEE") and any sided references ("left"/"right"/"bilateral") to match the dictated side while keeping the template's native title style.
-3. VERBATIM BASELINE PRESERVATION: Preserve the EXACT original wording, sentence structure, punctuation, hyphenation, capitalization, greeting line (e.g. "Thanks for your reference."), section headings, measurement tables, and footer line verbatim for every unmodified anatomical structure.
-4. NO UNREQUESTED SECTIONS: Do NOT add or invent "*Clinical Profile:*" or "Technique:" unless that section already exists in the template OR the doctor explicitly dictated it.
-5. SURGICAL ABNORMALITY REPLACEMENT: Only when the doctor dictates specific abnormal findings, replace the corresponding normal baseline sentence(s) with concise consultant-grade pathology phrasing and prefix ONLY those modified/abnormal lines with 'BOLD::' (or wrap only the abnormal phrase in '**...**' when keeping a normal companion sentence regular weight). Never bold untouched normal lines.
-6. IMPRESSION RULES: If the study is completely normal (no abnormal findings dictated), keep the template's exact original IMPRESSION verbatim. If abnormal findings are dictated, replace the default normal impression with concise, non-verb, prioritized points in the format 'IMPRESSION:###point 1###point 2' (omit redundant leading bullet symbols when listing points).
+3. VERBATIM BASELINE PRESERVATION (NO DUPLICATE HEADERS/GREETINGS): Preserve the EXACT original wording, sentence structure, punctuation, hyphenation, capitalization, section headings, clinical measurement tables, and footer line verbatim for every unmodified anatomical structure. Emit any greeting line (e.g. "Thanks for your reference.") AT MOST ONCE per report (never duplicate it). NEVER emit any mid-body or page-2 continuation patient header table row (e.g. "NAME | AGE/SEX | ...") inside the body or right above "IMPRESSION:".
+4. CLINICAL PROFILE PLACEMENT (NO UNREQUESTED SECTIONS): Do NOT add or invent "Clinical Profile:" or "Technique:" unless that section already exists in the template OR the doctor explicitly dictated it. Whenever "Clinical Profile:" IS present or dictated, place it as its own clean line IMMEDIATELY AFTER the study title and BEFORE "TECHNIQUE:" / "FINDINGS:" (plain "Clinical Profile: ..." or with \`BOLD::\`/\`UNDERLINE::\`/\`UNITALIC::\` ONLY if explicitly commanded by the doctor).
+5. SURGICAL ABNORMALITY & LIMITED-SEQUENCE REPLACEMENT: Only when the doctor dictates specific abnormal findings or a limited protocol, replace OR REMOVE every contradicted normal baseline sentence/exclusion line (for example, remove/replace "No evidence of infarct, hemorrhage, mass lesion or demyelination is seen.", "No evidence of lacunar infarct...", or "in all the sequences" when pathology is present OR when only limited sequences were acquired!). When the doctor dictates a limited sequence protocol (e.g. "DWI only", "plain only", "screening only"), update or prune the "TECHNIQUE:" / "Sequences:" lines so ONLY the actually performed sequence(s) are listed — NEVER falsely list unperformed sequences (like T1, T2, FLAIR, or post-contrast) or keep normal exclusion claims that require unperformed sequences. Prefix ONLY modified/abnormal lines with 'BOLD::' (or wrap only the abnormal phrase in '**...**' when keeping a normal companion sentence regular weight). Never bold untouched normal lines.
+6. IMPRESSION RULES: If the study is completely normal (no abnormal findings dictated), keep the template's exact original IMPRESSION verbatim (unless protocol limitations require qualification). If abnormal findings are dictated, replace the default normal impression with concise, non-verb, prioritized points in the format 'IMPRESSION:###point 1###point 2' (omit redundant leading bullet symbols when listing points).
 7. OPTIONAL RADIOLOGIST SIGNATURE: Only if the doctor explicitly dictates a reporting radiologist name/signature, emit "RADIOLOGIST: <name>" near the bottom. Never invent a name.
-8. NO EXTRA MARKDOWN: Use only 'BOLD::' or inline '**...**' for abnormal/modified text. Return ONLY a valid JSON object: {"findings": ["line 1", "line 2", ...]}.
+8. NO \`[STYLE:...]\` TOKENS OR EXTRA MARKDOWN: NEVER emit \`[STYLE:...]\` tags anywhere in the output (no \`[STYLE:bold]\`, no \`[STYLE:bold,underline,unitalic]\`). Use only \`BOLD::\` (or \`UNDERLINE::\`/\`UNITALIC::\` if explicitly commanded) or inline \`**...**\` for abnormal/modified text. Return ONLY a valid JSON object: {"findings": ["line 1", "line 2", ...]}.
 
 ---
 [INSERT_TEMPLATE_HERE]
@@ -3365,9 +3409,11 @@ CRITICAL MULTI-TEMPLATE COMBINATION & MERGE DIRECTIVES:
     const strictFidelityNote = isStrictCustomDocx
       ? `
 STRICT SCAN-CENTER TEMPLATE FIDELITY (HIGHEST PRIORITY):
-- Preserve exact original wording, greeting (e.g., "Thanks for your reference."), header table fields, hyphenation, footer line (e.g., "RADIOLOGIST"), and default normal impression when no abnormalities are dictated.
-- Do NOT invent or insert "*Clinical Profile:*" if the template does not contain one and none was dictated.
-- Do NOT replace the template's original wording with generic phrases or textbook templates.
+- Preserve exact original wording, hyphenation, footer line (e.g., "RADIOLOGIST"), and default normal impression when no abnormalities are dictated.
+- Emit any greeting line (e.g., "Thanks for your reference.") AT MOST ONCE per report, and NEVER emit any mid-body or page-2 continuation patient header table row (e.g., "NAME | AGE/SEX | ...") above "IMPRESSION:".
+- Do NOT invent or insert "Clinical Profile:" if the template does not contain one and none was dictated. If present or dictated, place "Clinical Profile: ..." IMMEDIATELY AFTER the study title and BEFORE "TECHNIQUE:" / "FINDINGS:".
+- NEVER emit \`[STYLE:...]\` tokens anywhere in the output.
+- Do NOT replace untouched normal sections with generic phrases or textbook templates, EXCEPT remove/replace any normal exclusion sentence or "Sequences:"/"TECHNIQUE:" line that contradicts the dictated pathology or limited protocol (e.g., "DWI only").
 `
       : '';
 
@@ -3384,7 +3430,10 @@ ${skillPrompt}
 ` : (isStrictCustomDocx ? `
 UNIVERSAL CUSTOM TEMPLATE SURGICAL REPORTING RULES (AUTO-APPLIED WHEN NO PER-TEMPLATE SKILL IS ATTACHED):
 - Edit this custom template surgically: keep every untouched normal line verbatim without bolding, and replace only the affected anatomical structure(s) with formal consultant terminology prefixed with 'BOLD::' (or inline '**...**' for only the abnormal phrase).
-- Extract only explicitly dictated patient demographics (NAME, AGE/SEX, REF BY, DATE, ID-NO) at the top; leave undictated demographics blank.
+- Extract only explicitly dictated patient demographics (NAME, AGE/SEX, REF BY, DATE, ID-NO) once at the top; leave undictated demographics blank. NEVER emit duplicate greeting lines or mid-body "NAME | AGE/SEX" continuation rows above "IMPRESSION:".
+- Place "Clinical Profile: ..." (only if dictated or already in the template) IMMEDIATELY AFTER the study title and BEFORE "TECHNIQUE:" / "FINDINGS:".
+- When dictated sequences are limited (e.g., "DWI only", "plain only"), update or prune "TECHNIQUE:" / "Sequences:" lines to list ONLY the performed sequence(s), and cleanly remove or replace contradicted normal exclusion lines (e.g., "No evidence of infarct, hemorrhage, mass lesion or demyelination is seen.", "in all the sequences").
+- NEVER emit \`[STYLE:...]\` tags anywhere in the output (use only \`BOLD::\`, \`UNDERLINE::\`, \`UNITALIC::\`, or inline \`**...**\`).
 - Adapt sidedness (LEFT / RIGHT / BILATERAL) consistently across the study title, findings, and impression.
 - Keep the IMPRESSION concise, non-verb, prioritized by clinical significance, and strictly grounded in the dictated findings (never invent unmentioned pathology or recommendations).
 ` : '')}${strictFidelityNote}
@@ -3430,12 +3479,17 @@ Carefully integrate these dictated findings into the "${templateName}" baseline 
 - Any anatomical sections from the template that were normal or not mentioned in the dictation must remain present verbatim without 'BOLD::'.
 - TECHNIQUE / PROTOCOL DIRECTIVE:
   * If the template lacks a Technique / Protocol section or sentence, do NOT add or invent "Standard imaging protocol was performed." or any placeholder. Omit it completely unless explicitly present in the template or dictated.
+  * If the doctor dictates a limited protocol (e.g., "DWI only", "plain only", "screening only"), update/prune any existing "TECHNIQUE:" / "Sequences:" lines so ONLY the performed sequence(s) are listed, and remove or replace contradicted normal exclusion lines (e.g. "No evidence of infarct, hemorrhage, mass lesion or demyelination is seen.", "in all the sequences").
 - CLINICAL PROFILE FORMATTING & SPOKEN STYLE DIRECTIVES:
-  * Default style: wrapped in single asterisks (*Clinical Profile: ...*).
-  * If the radiologist dictates formatting instructions (e.g. "keep clinical profile sentence underlined bold and unitalic", "bold and underline clinical profile", "make clinical profile not italic", "underline clinical profile"):
+  * Place "Clinical Profile: ..." (when present in template or dictated) IMMEDIATELY AFTER the study title and BEFORE "TECHNIQUE:" / "FINDINGS:".
+  * Default style: clean plain text "Clinical Profile: ..." (no literal \`[STYLE:...]\` tokens, no stray asterisks).
+  * If the radiologist explicitly dictates formatting instructions (e.g. "keep clinical profile sentence underlined bold and unitalic", "bold and underline clinical profile", "make clinical profile not italic", "underline clinical profile"):
     1. Obey the requested formatting commands strictly!
-    2. Encode the requested styles at the beginning of the line: e.g. BOLD::UNDERLINE::UNITALIC::*Clinical Profile: ...* or [STYLE:bold,underline,unitalic]*Clinical Profile: ...*.
+    2. Encode the requested styles at the beginning of the line using ONLY \`BOLD::\` / \`UNDERLINE::\` / \`UNITALIC::\` prefixes (e.g. \`BOLD::UNDERLINE::UNITALIC::Clinical Profile: ...\`). NEVER emit \`[STYLE:...]\` tokens!
     3. REMOVE the spoken instruction phrase completely from the clinical text so only the clinical history remains.
+- NO DUPLICATE GREETINGS OR MID-BODY HEADERS:
+  * Emit any greeting line (e.g., "Thanks for your reference.") AT MOST ONCE per report.
+  * NEVER emit a mid-body or page-2 continuation patient header table row (e.g., "NAME | AGE/SEX | ...") inside findings or right above "IMPRESSION:".
 - IMPRESSION & SPOKEN NO-BULLET DIRECTIVES:
   * If the radiologist dictates to add a point without bullet (e.g. "add this point without bullet in impression", "in impression add without bullet: ...", "no bullet for this point"):
     1. YOU MUST OBEY: Incorporate the dictated point into the IMPRESSION.
@@ -3520,7 +3574,9 @@ Carefully integrate these dictated findings into the "${templateName}" baseline 
     const mergedFindings = extractFindingsFromResponse(rawResponseText);
 
     if (mergedFindings && mergedFindings.length > 0) {
-      const modified = applySpokenHeadingModifications(mergedFindings, customPrompt);
+      const modified = normalizeTemplateMergedFindings(
+        applySpokenHeadingModifications(mergedFindings, customPrompt)
+      );
       options?.onModelResolved?.({ requestedModel: targetModel, winningModel });
       return attachResultMetadata(modified, { winningModel, requestedModel: targetModel });
     }
@@ -3572,7 +3628,9 @@ Carefully integrate these dictated findings into the "${templateName}" baseline 
       );
       const parsed = extractFindingsFromResponse(retryText);
       if (parsed && parsed.length > 0) {
-        const modified = applySpokenHeadingModifications(parsed, customPrompt);
+        const modified = normalizeTemplateMergedFindings(
+          applySpokenHeadingModifications(parsed, customPrompt)
+        );
         options?.onModelResolved?.({ requestedModel: targetModel, winningModel });
         return attachResultMetadata(modified, { winningModel, requestedModel: targetModel });
       }
@@ -3588,13 +3646,15 @@ Carefully integrate these dictated findings into the "${templateName}" baseline 
       const allLines = templates.flatMap(t => t.lines || []);
       const filteredDictated = dictatedFindings.filter(f => !f.toLowerCase().includes('normal') && !f.startsWith('IMPRESSION'));
       return attachResultMetadata(
-        applySpokenHeadingModifications([
-          `COMBINED REPORT: ${templateName}`,
-          "*Clinical Profile: Multi-region evaluation.*",
-          ...allLines.filter(l => !l.startsWith('IMPRESSION') && !l.toLowerCase().startsWith('clinical profile')),
-          ...filteredDictated.map(f => f.startsWith('BOLD::') ? f : `BOLD::${f}`),
-          "IMPRESSION:###Multi-region examination evaluated."
-        ], customPrompt),
+        normalizeTemplateMergedFindings(
+          applySpokenHeadingModifications([
+            `COMBINED REPORT: ${templateName}`,
+            ...(isStrictCustomDocx ? [] : ["Clinical Profile: Multi-region evaluation."]),
+            ...allLines.filter(l => !l.startsWith('IMPRESSION') && !l.toLowerCase().startsWith('clinical profile')),
+            ...filteredDictated.map(f => f.startsWith('BOLD::') ? f : `BOLD::${f}`),
+            "IMPRESSION:###Multi-region examination evaluated."
+          ], customPrompt)
+        ),
         { winningModel: targetModel, requestedModel: targetModel }
       );
     }
@@ -3604,13 +3664,15 @@ Carefully integrate these dictated findings into the "${templateName}" baseline 
       const title = singleFirst.lines[0] || templateName;
       const filteredDictated = dictatedFindings.filter(f => !f.toLowerCase().includes('normal') && !f.startsWith('IMPRESSION'));
       return attachResultMetadata(
-        applySpokenHeadingModifications([
-          title,
-          "*Clinical Profile: Routine evaluation.*",
-          ...singleFirst.lines.slice(1, -2),
-          ...filteredDictated.map(f => f.startsWith('BOLD::') ? f : `BOLD::${f}`),
-          singleFirst.lines[singleFirst.lines.length - 1] || "IMPRESSION:###Study evaluated."
-        ], customPrompt),
+        normalizeTemplateMergedFindings(
+          applySpokenHeadingModifications([
+            title,
+            ...(isStrictCustomDocx ? [] : ["Clinical Profile: Routine evaluation."]),
+            ...singleFirst.lines.slice(1, -2),
+            ...filteredDictated.map(f => f.startsWith('BOLD::') ? f : `BOLD::${f}`),
+            singleFirst.lines[singleFirst.lines.length - 1] || "IMPRESSION:###Study evaluated."
+          ], customPrompt)
+        ),
         { winningModel: targetModel, requestedModel: targetModel }
       );
     }
